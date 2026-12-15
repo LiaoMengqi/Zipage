@@ -27,6 +27,14 @@ from zipage.kernel.utils import topk_mask
 import torch.nn.functional as F
 
 
+class _NoopCudaEvent:
+    def record(self, *args, **kwargs):
+        pass
+
+    def elapsed_time(self, *args, **kwargs):
+        return 0.0
+
+
 class ModelRunner:
 
     def __init__(
@@ -80,7 +88,8 @@ class ModelRunner:
         self.sink_len = config.sink_len
         self.layer_stride = config.layer_stride
 
-        self.pooling_size = 5
+        self.pooling_size = config.pooling_size
+        self.profile_compression = getattr(config, "profile_compression", False)
 
         min_pages = (
             self.min_cache_pages
@@ -285,8 +294,11 @@ class ModelRunner:
         available_bytes = int(
             total * config.gpu_memory_utilization - used - peak + current
         )
+        kv_pages_per_seq = max(self.max_blocks_per_seq, self.min_cache_pages)
+        if self.dynamic_cache_ratio > 0:
+            kv_pages_per_seq = max(kv_pages_per_seq, self.min_cache_pages)
         max_concurrency = available_bytes // (
-            block_bytes * max_block_perseq + query_cache_bytes + linear_state_bytes
+            block_bytes * kv_pages_per_seq + query_cache_bytes + linear_state_bytes
         )
         config.max_concurrency = min(config.max_num_seqs, max_concurrency)
 
@@ -416,28 +428,43 @@ class ModelRunner:
             q_base = cu_seqlens_q[-1]
             # Only the last block touched by this chunk can contribute to the
             # per-request query cache (avoid duplicate slot writes when a
-            # chunk spans multiple pages).
-            if chunk_len > 0:
+            # chunk spans multiple pages). Only the final query_cache_len
+            # slots of that block are eligible, so iterate at most that many
+            # tokens instead of the whole chunk.
+            if chunk_len > 0 and seq.query_id != -1:
                 last_logical = kv_start + chunk_len - 1
                 last_block_idx = last_logical // self.block_size
-                first_i = max(0, last_block_idx * self.block_size - kv_start)
-                for i in range(first_i, chunk_len):
-                    mapping = self.get_query_slot_mapping(seq, q_base + i, kv_start + i)
-                    if mapping is not None:
-                        query_slot_mapping.append(mapping)
+                block_start = last_block_idx * self.block_size
+                qcache_start = (
+                    block_start + self.block_size - self.query_cache_len
+                )
+                start_logical = max(kv_start, qcache_start)
+                end_logical = kv_start + chunk_len
+                for logical in range(start_logical, end_logical):
+                    query_slot_mapping.append(
+                        (
+                            q_base + logical - kv_start,
+                            seq.query_id,
+                            logical - qcache_start,
+                        )
+                    )
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
 
             if seq.block_table:  # skip for warmup (no allocated KV cache)
-                for i in range(chunk_len):
-                    logical = kv_start + i
+                logical = kv_start
+                logical_end = kv_start + chunk_len
+                while logical < logical_end:
                     block_idx = logical // self.block_size
                     slot = logical % self.block_size
-                    slot_mapping.append(
+                    take = min(self.block_size - slot, logical_end - logical)
+                    phys_start = (
                         seq.block_table[block_idx] * self.block_size + slot
                     )
+                    slot_mapping.extend(range(phys_start, phys_start + take))
+                    logical += take
             seq.prefill_pos = end_pos
             seq.kv_len = seqlen_k
             seq.num_cached_tokens = seq.kv_len
@@ -615,9 +642,8 @@ class ModelRunner:
                     redudancy = redudancy.reshape(
                         num_layers, bsz, num_kv_heads, num_blocks, block_size
                     )
-                scores = scores * self.redudancy_lambda - redudancy * (
-                    1 - self.redudancy_lambda
-                )
+                scores.mul_(self.redudancy_lambda)
+                scores.add_(redudancy, alpha=-(1 - self.redudancy_lambda))
                 ed.record(self.compress_stream)
                 times.append((name, st, ed))
 
@@ -683,6 +709,9 @@ class ModelRunner:
 
     def compress(self, seqs: list[Sequence]):
         def record(name):
+            if not self.profile_compression:
+                event = _NoopCudaEvent()
+                return event, event, name
             st = torch.cuda.Event(enable_timing=True)
             ed = torch.cuda.Event(enable_timing=True)
             st.record(self.compress_stream)
@@ -690,6 +719,10 @@ class ModelRunner:
 
         groups: dict[int, list[Sequence]] = {}
         for seq in seqs:
+            if seq.query_id == -1:
+                raise RuntimeError(
+                    "KV compression requires an allocated query id for the query cache"
+                )
             pages = seq.compress_pages or self.max_pages_for(seq)
             groups.setdefault(pages, []).append(seq)
 
@@ -698,13 +731,14 @@ class ModelRunner:
             for max_pages, group in groups.items():
                 times.extend(self._compress_group(group, max_pages, record))
         self.compress_stream.synchronize()
-        avg_time = defaultdict(list)
-        for name, st, ed in times:
-            t = st.elapsed_time(ed) / 1000
-            avg_time[name].append(t)
-            self.time_record[name + "_sum"] += t
-        for name in avg_time:
-            self.time_record[name] = sum(avg_time[name]) / len(avg_time[name])
+        if self.profile_compression:
+            avg_time = defaultdict(list)
+            for name, st, ed in times:
+                t = st.elapsed_time(ed) / 1000
+                avg_time[name].append(t)
+                self.time_record[name + "_sum"] += t
+            for name in avg_time:
+                self.time_record[name] = sum(avg_time[name]) / len(avg_time[name])
         return seqs
 
     def prepare_decode(self, seqs: list[Sequence]):

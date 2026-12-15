@@ -63,42 +63,41 @@ def attention_score_kernel(
         + layer_id * stride_qy
     )
 
-    num_q_blocks = tl.cdiv(QUERY_CACHE_LEN, BLOCK_M)
-
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_d = tl.arange(0, BLOCK_DMODEL)
-    dmask = offs_d < ACTUAL_BLOCK_DMODEL
-    for q_id in range(num_q_blocks):
-        q_rows = q_id * BLOCK_M + offs_m
-        q_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & dmask[None, :]
-        q = tl.load(
-            Q_base
-            + q_rows[:, None] * stride_qc
-            + offs_d[None, :] * stride_qd,
-            mask=q_mask,
-            other=0.0,
+    block_id = tl.load(block_table_ptr + bsz * stride_tb + block_idx * stride_tn)
+    if not block_id == -1:
+        if block_id < 0:
+            block_id = -block_id - 2
+            last_block = True
+        else:
+            last_block = False
+        qk_base = (
+            qk_buffer_ptr
+            + bsz * stride_sb
+            + head_id * stride_sh
+            + block_idx * stride_sm
+            + layer_id * stride_sy
+        )
+        k_base = (
+            k_cache_ptr
+            + block_id * stride_kb
+            + k_head_idx * stride_kh
+            + layer_id * stride_ky
         )
 
-        block_id = tl.load(block_table_ptr + bsz * stride_tb + block_idx * stride_tn)
-        if not block_id == -1:
-            if block_id < 0:
-                block_id = -block_id - 2
-                last_block = True
-            else:
-                last_block = False
-            qk_base = (
-                qk_buffer_ptr
-                + bsz * stride_sb
-                + head_id * stride_sh
-                + block_idx * stride_sm
-                + layer_id * stride_sy
-            )
-            k_base = (
-                k_cache_ptr
-                + block_id * stride_kb
-                + k_head_idx * stride_kh
-                + layer_id * stride_ky
+        num_q_blocks = tl.cdiv(QUERY_CACHE_LEN, BLOCK_M)
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, BLOCK_DMODEL)
+        dmask = offs_d < ACTUAL_BLOCK_DMODEL
+        for q_id in range(num_q_blocks):
+            q_rows = q_id * BLOCK_M + offs_m
+            q_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & dmask[None, :]
+            q = tl.load(
+                Q_base
+                + q_rows[:, None] * stride_qc
+                + offs_d[None, :] * stride_qd,
+                mask=q_mask,
+                other=0.0,
             )
             for K_OFFSET in range(0, BLOCK_SIZE, BLOCK_N):
                 cols = K_OFFSET + offs_n
@@ -130,6 +129,133 @@ def attention_score_kernel(
                     qk.to(q.dtype),
                     mask=qk_mask,
                 )
+
+
+@triton.jit
+def attention_lse_kernel(
+    qk_buffer_ptr,
+    lse_ptr,
+    total_keys: tl.int32,
+    stride_y: tl.int64,
+    stride_b,
+    stride_h,
+    stride_q,
+    stride_k,
+    lse_stride_y: tl.int64,
+    lse_stride_b,
+    lse_stride_h,
+    lse_stride_q,
+    QUERY_CACHE_LEN: tl.constexpr,
+    H_q: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    layer_id = tl.program_id(1)
+    q_idx = row % QUERY_CACHE_LEN
+    rem = row // QUERY_CACHE_LEN
+    head_idx = rem % H_q
+    batch_idx = rem // H_q
+    base = (
+        qk_buffer_ptr
+        + layer_id * stride_y
+        + batch_idx * stride_b
+        + head_idx * stride_h
+        + q_idx * stride_q
+    )
+    offs = tl.arange(0, BLOCK_K)
+    running_max = -float("inf")
+    running_sum = 0.0
+    for k_start in range(0, total_keys, BLOCK_K):
+        cols = k_start + offs
+        mask = cols < total_keys
+        vals = tl.load(base + cols * stride_k, mask=mask, other=-float("inf")).to(tl.float32)
+        chunk_max = tl.max(vals, axis=0)
+        new_max = tl.maximum(running_max, chunk_max)
+        safe_new_max = tl.where(new_max == -float("inf"), 0.0, new_max)
+        alpha = tl.where(
+            running_max == -float("inf"),
+            0.0,
+            tl.exp(running_max - safe_new_max),
+        )
+        running_sum = running_sum * alpha + tl.sum(tl.exp(vals - safe_new_max), axis=0)
+        running_max = new_max
+    safe_max = tl.where(running_max == -float("inf"), 0.0, running_max)
+    lse = safe_max + tl.log(tl.maximum(running_sum, 1e-30))
+    lse = tl.where(running_sum == 0.0, 0.0, lse)
+    tl.store(
+        lse_ptr
+        + layer_id * lse_stride_y
+        + batch_idx * lse_stride_b
+        + head_idx * lse_stride_h
+        + q_idx * lse_stride_q,
+        lse,
+    )
+
+
+@triton.jit
+def attention_reduce_kernel_v2(
+    qk_buffer_ptr,
+    lse_ptr,
+    out_ptr,
+    total_keys: tl.int32,
+    stride_y: tl.int64,
+    stride_b,
+    stride_h,
+    stride_q,
+    stride_k,
+    lse_stride_y: tl.int64,
+    lse_stride_b,
+    lse_stride_h,
+    lse_stride_q,
+    out_stride_y: tl.int64,
+    out_stride_b,
+    out_stride_h,
+    out_stride_k,
+    QUERY_CACHE_LEN: tl.constexpr,
+    H_q: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_k = tl.program_id(0)
+    batch_head = tl.program_id(1)
+    layer_id = tl.program_id(2)
+    kv_head = batch_head % (H_q // GROUP_SIZE)
+    batch_idx = batch_head // (H_q // GROUP_SIZE)
+    cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = cols < total_keys
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for q_idx in range(QUERY_CACHE_LEN):
+        best = tl.full((BLOCK_K,), -float("inf"), dtype=tl.float32)
+        for g in range(GROUP_SIZE):
+            head_idx = kv_head * GROUP_SIZE + g
+            qk_base = (
+                qk_buffer_ptr
+                + layer_id * stride_y
+                + batch_idx * stride_b
+                + head_idx * stride_h
+                + q_idx * stride_q
+            )
+            logits = tl.load(
+                qk_base + cols * stride_k, mask=mask, other=-float("inf")
+            ).to(tl.float32)
+            lse = tl.load(
+                lse_ptr
+                + layer_id * lse_stride_y
+                + batch_idx * lse_stride_b
+                + head_idx * lse_stride_h
+                + q_idx * lse_stride_q
+            )
+            prob = tl.exp(logits - lse)
+            best = tl.maximum(best, prob)
+        acc += best
+    acc = acc / QUERY_CACHE_LEN
+    out_base = (
+        out_ptr
+        + layer_id * out_stride_y
+        + batch_idx * out_stride_b
+        + kv_head * out_stride_h
+    )
+    tl.store(out_base + cols * out_stride_k, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def attention_score(
@@ -219,9 +345,81 @@ def attention_score(
     qk_buffer = qk_buffer.reshape(
         num_layers, batch_size, num_attention_heads, query_cache_len, -1
     )
+    if reduced not in ("mean", "max"):
+        raise ValueError(f"Invalid reduction method: {reduced}")
+    if not return_logits and reduced == "mean":
+        total_keys = max_num_blocks_per_seq * block_size
+        lse = torch.empty(
+            (num_layers, batch_size, num_attention_heads, query_cache_len),
+            dtype=torch.float32,
+            device=k_cache.device,
+        )
+        rows = batch_size * num_attention_heads * query_cache_len
+        attention_lse_kernel[(rows, num_layers)](
+            qk_buffer,
+            lse,
+            total_keys,
+            qk_buffer.stride(0),
+            qk_buffer.stride(1),
+            qk_buffer.stride(2),
+            qk_buffer.stride(3),
+            qk_buffer.stride(4),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            lse.stride(3),
+            QUERY_CACHE_LEN=query_cache_len,
+            H_q=num_attention_heads,
+            BLOCK_K=256,
+            num_warps=4,
+        )
+        reduced_scores = torch.empty(
+            (
+                num_layers,
+                batch_size,
+                num_kv_heads,
+                max_num_blocks_per_seq,
+                block_size,
+            ),
+            dtype=k_cache.dtype,
+            device=k_cache.device,
+        )
+        out_flat = reduced_scores.view(
+            num_layers, batch_size, num_kv_heads, total_keys
+        )
+        grid = (
+            triton.cdiv(total_keys, 256),
+            batch_size * num_kv_heads,
+            num_layers,
+        )
+        attention_reduce_kernel_v2[grid](
+            qk_buffer,
+            lse,
+            out_flat,
+            total_keys,
+            qk_buffer.stride(0),
+            qk_buffer.stride(1),
+            qk_buffer.stride(2),
+            qk_buffer.stride(3),
+            qk_buffer.stride(4),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            lse.stride(3),
+            out_flat.stride(0),
+            out_flat.stride(1),
+            out_flat.stride(2),
+            out_flat.stride(3),
+            QUERY_CACHE_LEN=query_cache_len,
+            H_q=num_attention_heads,
+            GROUP_SIZE=G_q,
+            BLOCK_K=256,
+            num_warps=4,
+        )
+        return reduced_scores
+
     if return_logits:
         logits = qk_buffer.clone()
-    qk_buffer = qk_buffer - qk_buffer.max(dim=-1, keepdim=True).values
     score = torch.softmax(qk_buffer, dim=-1)
     del qk_buffer
     if IS_GQA:
@@ -243,10 +441,8 @@ def attention_score(
 
     if reduced == "mean":
         reduced_scores = reduced_scores.mean(dim=3)
-    elif reduced == "max":
-        reduced_scores = reduced_scores.max(dim=3).values
     else:
-        raise ValueError(f"Invalid reduction method: {reduced}")
+        reduced_scores = reduced_scores.max(dim=3).values
     if return_logits:
         return reduced_scores, logits
     return reduced_scores

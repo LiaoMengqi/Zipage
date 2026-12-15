@@ -66,8 +66,12 @@ class Scheduler:
         allow_prefill = not (
             self.running and self.waiting and self._last_was_prefill
         )
+        scheduled_ids = set()
         while allow_prefill and self.waiting and len(prefilling_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
+            if seq.request_id in scheduled_ids:
+                # Only partially prefilled sequences remain; next step continues.
+                break
             if seq.require_compress:
                 # A previous compression is still pending; wait for the engine.
                 break
@@ -98,6 +102,10 @@ class Scheduler:
 
             need_compress = False
             if seq.kv_len >= page_capacity:
+                # Compression scoring needs the per-request query cache slot.
+                # A hybrid no-query-id sequence cannot compress; wait for one.
+                if seq.query_id == -1:
+                    break
                 # All max pages are full: compress before prefilling next chunk.
                 if not self.block_manager.may_compress(seq):
                     break
@@ -131,10 +139,13 @@ class Scheduler:
             if is_final:
                 self.waiting.popleft()
                 self.running.append(seq)
+            else:
+                # Round-robin chunked prefill across waiting requests so one
+                # long prompt does not monopolize all prefill steps.
+                self.waiting.rotate(-1)
+            scheduled_ids.add(seq.request_id)
             num_batched_tokens += chunk_len
             prefilling_seqs.append(seq)
-            if not is_final:
-                break
         if prefilling_seqs:
             self._last_was_prefill = True
             return prefilling_seqs, True

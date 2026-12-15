@@ -1,7 +1,7 @@
 import triton
 import triton.language as tl
 import torch
-from zipage.kernel.utils import _strides
+from zipage.kernel.utils import _strides, get_padded_headsize
 
 
 @triton.jit
@@ -22,10 +22,12 @@ def norm_kernel(
     stride_tz,
     stride_tb,
     BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     max_num_blocks_per_seq: tl.int32,
     block_size: tl.constexpr,
     batch_size: tl.int32,
     head_dim: tl.constexpr,
+    norm_epsilon: tl.float32,
 ):
     pid = tl.program_id(0)
     layer_id = tl.program_id(1)
@@ -38,7 +40,8 @@ def norm_kernel(
         if block_id < 0:
             block_id = -block_id - 2
         offs_s = tl.arange(0, BLOCK_S)
-        offs_d = tl.arange(0, head_dim)
+        offs_d = tl.arange(0, BLOCK_D)
+        dmask = offs_d < head_dim
         for block_offset in range(0, block_size, BLOCK_S):
             rows = block_offset + offs_s
             rm = rows < block_size
@@ -49,12 +52,13 @@ def norm_kernel(
                 + layer_id * stride_ky
                 + rows[:, None] * stride_kl
                 + offs_d[None, :] * stride_kd,
-                mask=rm[:, None],
+                mask=rm[:, None] & dmask[None, :],
                 other=0.0,
             )
             raw_dtype = key.dtype
             key = key.to(tl.float32)
-            norm_val = tl.sqrt(tl.sum(key * key, axis=1)).to(raw_dtype)
+            norm_val = tl.sqrt(tl.sum(key * key, axis=1))
+            norm_val = tl.maximum(norm_val, norm_epsilon).to(raw_dtype)
             tl.store(
                 key_norm_ptr
                 + batch_idx * stride_nz
@@ -85,9 +89,11 @@ def key_norm(
 
     num_layers, _, block_size, num_kv_heads, head_dim = key_cache.shape
     batch_size, max_num_blocks_per_seq = block_table.shape
+    BLOCK_D = get_padded_headsize(head_dim)
 
-    key_norm = torch.zeros(
+    key_norm = torch.full(
         (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq, block_size),
+        norm_epsilon,
         device=key_cache.device,
         dtype=key_cache.dtype,
     )
@@ -102,10 +108,11 @@ def key_norm(
         **_strides(block_table, "tz", "tb"),
         max_num_blocks_per_seq=max_num_blocks_per_seq,
         BLOCK_S=BLOCK_S,
+        BLOCK_D=BLOCK_D,
         block_size=block_size,
         batch_size=batch_size,
         head_dim=head_dim,
+        norm_epsilon=norm_epsilon,
         num_warps=1,
     )
-    key_norm = torch.clamp(key_norm, min=norm_epsilon)
     return key_norm

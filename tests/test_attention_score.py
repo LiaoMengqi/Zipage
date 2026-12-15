@@ -1,6 +1,6 @@
 import os
 
-os.environ["TRITON_INTERPRET"] = "1"
+# os.environ["TRITON_INTERPRET"] = "1"
 import torch
 import numpy as np
 import sys

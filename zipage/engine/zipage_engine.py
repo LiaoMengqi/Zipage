@@ -23,6 +23,8 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        if kwargs.get("enable_log", False):
+            config.profile_compression = True
         self.max_compress_blocks = config.max_compress_blocks
         self.ps = []
         self.events = []

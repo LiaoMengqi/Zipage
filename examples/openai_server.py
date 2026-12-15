@@ -144,6 +144,7 @@ def build_app(llm: ZipLLM, model_name: str) -> FastAPI:
                 ],
             }
 
+        completed = False
         try:
             while True:
                 event = await _next_event(handle)
@@ -157,6 +158,7 @@ def build_app(llm: ZipLLM, model_name: str) -> FastAPI:
                         yield _sse(chunk(delta))
                     if stop_hit:
                         llm.abort(request_id, reason="stop")
+                        completed = True
                         yield _sse(chunk("", "stop"))
                         yield "data: [DONE]\n\n"
                         return
@@ -165,12 +167,17 @@ def build_app(llm: ZipLLM, model_name: str) -> FastAPI:
                         tail = detokenizer.finish()
                         if tail:
                             yield _sse(chunk(tail))
+                    completed = True
                     yield _sse(chunk("", _finish_reason(event.finish_reason)))
                     yield "data: [DONE]\n\n"
                     return
         except Exception as exc:
             yield _sse({"error": str(exc)})
             yield "data: [DONE]\n\n"
+        finally:
+            if not completed:
+                # Client disconnected or stream cancelled: free the request.
+                llm.abort(request_id, reason="abort")
 
     async def _handle_completion(body: dict, prompt, chat: bool):
         if prompt is None:

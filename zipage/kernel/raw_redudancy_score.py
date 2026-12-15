@@ -2,7 +2,7 @@ import triton
 import triton.language as tl
 import torch
 
-from zipage.kernel.utils import _strides
+from zipage.kernel.utils import _strides, get_padded_headsize
 from zipage.kernel.key_norm import key_norm
 
 
@@ -32,6 +32,7 @@ def raw_redudancy_score_kernel(
     stride_tb,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     max_num_blocks_per_seq: tl.int32,
     block_size: tl.constexpr,
     batch_size: tl.int32,
@@ -50,7 +51,8 @@ def raw_redudancy_score_kernel(
     if not n_block_id == -1:
         if n_block_id < 0:
             n_block_id = -n_block_id - 2
-        offs_d = tl.arange(0, head_dim)
+        offs_d = tl.arange(0, BLOCK_D)
+        dmask = offs_d < head_dim
         offs_m = tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
         n_key_base = (
@@ -73,7 +75,7 @@ def raw_redudancy_score_kernel(
                 n_key_base
                 + offs_d[:, None] * stride_kd
                 + n_cols[None, :] * stride_kl,
-                mask=n_mask[None, :],
+                mask=n_mask[None, :] & dmask[:, None],
                 other=0.0,
             )
             n_norm = tl.load(
@@ -116,7 +118,7 @@ def raw_redudancy_score_kernel(
                             m_key_base
                             + m_rows[:, None] * stride_kl
                             + offs_d[None, :] * stride_kd,
-                            mask=m_mask[:, None],
+                            mask=m_mask[:, None] & dmask[None, :],
                             other=0.0,
                         )
                         raw_dtype = m_key.dtype
@@ -171,8 +173,10 @@ def raw_redudancy_score(
     """
     BLOCK_M = 64
     BLOCK_N = 16
+    assert temperature > 0, "temperature must be positive"
 
     num_layers, _, block_size, num_kv_heads, head_dim = key_cache.shape
+    BLOCK_D = get_padded_headsize(head_dim)
     batch_size, max_num_blocks_per_seq = block_table.shape
 
     norm = key_norm(key_cache, block_table)
@@ -204,6 +208,7 @@ def raw_redudancy_score(
         max_num_blocks_per_seq=max_num_blocks_per_seq,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
+        BLOCK_D=BLOCK_D,
         block_size=block_size,
         batch_size=batch_size,
         head_dim=head_dim,

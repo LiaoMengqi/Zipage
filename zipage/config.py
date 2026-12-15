@@ -47,6 +47,8 @@ class Config:
     enable_hybrid_engine: bool = False
     strict_max_blocks: bool = False
     enable_prefix_cache: bool = False
+    # Collect per-kernel CUDA timing events during compression (debug/profiling).
+    profile_compression: bool = False
     # others
     layer_stride: int = 8
     use_attention_sink: bool = False
@@ -96,6 +98,8 @@ class Config:
         assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
+        assert 1 <= self.query_cache_len <= self.kvcache_block_size
+        assert self.redudancy_temperature > 0
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2

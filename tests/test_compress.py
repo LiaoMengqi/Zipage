@@ -44,7 +44,9 @@ def test():
     score = score.reshape(batch_size, num_kv_heads, -1)
     total_slots = block_size * kept_blocks
     flag = topk_mask(score, total_slots)
-    flag = flag.reshape(batch_size, num_kv_heads, max_num_blocks_per_seq, block_size)
+    flag = flag.reshape(
+        1, batch_size, num_kv_heads, max_num_blocks_per_seq, block_size
+    )
 
     for _ in range(2):
         # loop 2 times to warm up
@@ -57,8 +59,11 @@ def test():
         ).reshape(num_kvcache_blocks, block_size, 1, 1)
         value = value.repeat(1, 1, num_kv_heads, head_dim).contiguous()
 
+        target_block_table = torch.tensor(
+            [[0, 1, 2, 3], [5, 6, 7, 4]], device="cuda", dtype=torch.int32
+        )
         start_time = time.time()
-        compress_kv(key, value, flag, block_table)
+        compress_kv(key, value, flag, block_table, target_block_table)
         end_time = time.time()
     print("key: ", key[:4, :, 0, 0])
     print("key: ", key[4:8, :, 0, 0])
@@ -71,8 +76,11 @@ def test():
             num_kvcache_blocks * block_size, device="cuda", dtype=torch.float16
         ).reshape(num_kvcache_blocks, block_size, 1)
         score_cache = score_cache.repeat(1, 1, num_kv_heads).contiguous()
+        target_block_table = torch.tensor(
+            [[0, 1, 2, 3], [5, 6, 7, 4]], device="cuda", dtype=torch.int32
+        )
         start_time = time.time()
-        compress_score(score_cache, flag, block_table)
+        compress_score(score_cache, flag, block_table, target_block_table)
         end_time = time.time()
     print("compress score time: ", end_time - start_time)
     print("score: ", score_cache[:4, :, 0])

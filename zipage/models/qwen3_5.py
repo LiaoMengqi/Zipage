@@ -151,7 +151,13 @@ class Qwen3_5Attention(nn.Module):
         )
         q = self.q_norm(q)
         k = self.k_norm(k)
-        cos, sin = rotary(positions, q.dtype)
+        if isinstance(rotary, tuple):
+            cos, sin = rotary
+            if cos.dtype != q.dtype:
+                cos = cos.to(q.dtype)
+                sin = sin.to(q.dtype)
+        else:
+            cos, sin = rotary(positions, q.dtype)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         o = self.attn(q, k, v)
         o = o.reshape(n_tokens, self.num_heads * self.head_dim)
@@ -260,21 +266,99 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         query = query.reshape(-1, self.num_k_heads, self.head_k_dim)
         key = key.reshape(-1, self.num_k_heads, self.head_k_dim)
         value = value.reshape(-1, self.num_v_heads, self.head_v_dim)
-        beta = b.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
         core_attn_out, new_state = chunk_gated_delta_rule(
             q=query.unsqueeze(0),
             k=key.unsqueeze(0),
             v=value.unsqueeze(0),
-            g=g.unsqueeze(0),
-            beta=beta.unsqueeze(0),
+            g=a.unsqueeze(0),
+            beta=b.unsqueeze(0),
             initial_state=state["recurrent"].unsqueeze(0),
             output_final_state=True,
             use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            use_beta_sigmoid_in_kernel=True,
         )
         core_attn_out = core_attn_out.squeeze(0)
         state["recurrent"] = new_state.squeeze(0)
         core = core_attn_out.reshape(-1, self.head_v_dim)
+        z_flat = z.reshape(-1, self.head_v_dim)
+        core = self.norm(core, z_flat).reshape(-1, self.value_dim)
+        return self.out_proj(core)
+
+    def _linear_attn_prefill_packed(self, hidden_states, cu_list, seq_ids):
+        total = hidden_states.shape[0]
+        mixed_qkv = self.in_proj_qkv(hidden_states)
+        z = self.in_proj_z(hidden_states).reshape(
+            total, self.num_v_heads, self.head_v_dim
+        )
+        b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
+
+        k_state = self.conv_kernel_size - 1
+        conv_outputs = []
+        states = []
+        for i, rid in enumerate(seq_ids):
+            start, end = cu_list[i], cu_list[i + 1]
+            state = self._init_state(rid, hidden_states.device, hidden_states.dtype)
+            states.append(state)
+            chunk_qkv = mixed_qkv[start:end]
+            if k_state > 0:
+                conv_state_t = state["conv"].transpose(0, 1)
+                x_in = torch.cat([conv_state_t, chunk_qkv], dim=0)
+                conv_out = F.conv1d(
+                    x_in.transpose(0, 1).unsqueeze(0).to(self.conv1d.weight.dtype),
+                    self.conv1d.weight,
+                    bias=None,
+                    groups=self.conv_dim,
+                )[:, :, : chunk_qkv.shape[0]]
+                state["conv"] = x_in[-k_state:].transpose(0, 1).to(
+                    state["conv"].dtype
+                )
+                conv_out = conv_out.squeeze(0).transpose(0, 1)
+            else:
+                conv_out = F.conv1d(
+                    chunk_qkv.transpose(0, 1).unsqueeze(0).to(
+                        self.conv1d.weight.dtype
+                    ),
+                    self.conv1d.weight,
+                    bias=None,
+                    groups=self.conv_dim,
+                ).squeeze(0).transpose(0, 1)
+            conv_outputs.append(F.silu(conv_out.to(chunk_qkv.dtype)))
+
+        conv_out = torch.cat(conv_outputs, dim=0)
+        query, key, value = torch.split(
+            conv_out,
+            [self.key_dim, self.key_dim, self.value_dim],
+            dim=-1,
+        )
+        query = query.reshape(total, self.num_k_heads, self.head_k_dim)
+        key = key.reshape(total, self.num_k_heads, self.head_k_dim)
+        value = value.reshape(total, self.num_v_heads, self.head_v_dim)
+        init_states = torch.stack([s["recurrent"] for s in states], dim=0)
+        cu_seqlens = torch.tensor(
+            cu_list, dtype=torch.long, device=hidden_states.device
+        )
+        core_attn_out, new_states = chunk_gated_delta_rule(
+            q=query.unsqueeze(0),
+            k=key.unsqueeze(0),
+            v=value.unsqueeze(0),
+            g=a.unsqueeze(0),
+            beta=b.unsqueeze(0),
+            initial_state=init_states,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            use_beta_sigmoid_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+        )
+        for i, state in enumerate(states):
+            state["recurrent"] = new_states[i]
+        core = core_attn_out.squeeze(0).reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
         return self.out_proj(core)
@@ -292,10 +376,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             for rid in seq_ids
         ]
         k_state = self.conv_kernel_size - 1
+        single = len(states) == 1
         if k_state > 0:
-            conv_stack = torch.stack(
-                [s["conv"] for s in states], dim=0
-            )                                           # [B, conv_dim, k-1]
+            if single:
+                conv_stack = states[0]["conv"].unsqueeze(0)
+            else:
+                conv_stack = torch.stack([s["conv"] for s in states], dim=0)
             window = torch.cat(
                 [conv_stack, mixed_qkv.unsqueeze(-1)], dim=-1
             ).to(self.conv1d.weight.dtype)              # [B, conv_dim, k]
@@ -303,8 +389,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 window, self.conv1d.weight, bias=None, groups=self.conv_dim
             ).squeeze(-1)
             new_conv = window[:, :, -k_state:]
-            for i, s in enumerate(states):
-                s["conv"] = new_conv[i].to(s["conv"].dtype)
+            if single:
+                states[0]["conv"] = new_conv[0].to(states[0]["conv"].dtype)
+            else:
+                for i, s in enumerate(states):
+                    s["conv"] = new_conv[i].to(s["conv"].dtype)
         else:
             conv_out = F.conv1d(
                 mixed_qkv.unsqueeze(-1).to(self.conv1d.weight.dtype),
@@ -319,22 +408,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         query = query.reshape(batch, self.num_k_heads, self.head_k_dim)
         key = key.reshape(batch, self.num_k_heads, self.head_k_dim)
         value = value.reshape(batch, self.num_v_heads, self.head_v_dim)
-        beta = b.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
-        rec_stack = torch.stack([s["recurrent"] for s in states], dim=0)
+        if single:
+            rec_stack = states[0]["recurrent"].unsqueeze(0)
+        else:
+            rec_stack = torch.stack([s["recurrent"] for s in states], dim=0)
         out, new_rec = fused_recurrent_gated_delta_rule(
             q=query.unsqueeze(1),
             k=key.unsqueeze(1),
             v=value.unsqueeze(1),
-            g=g.unsqueeze(1),
-            beta=beta.unsqueeze(1),
+            g=a.unsqueeze(1),
+            beta=b.unsqueeze(1),
             initial_state=rec_stack,
             output_final_state=True,
             use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            use_beta_sigmoid_in_kernel=True,
         )
         out = out.squeeze(1)
-        for i, s in enumerate(states):
-            s["recurrent"] = new_rec[i]
+        if single:
+            states[0]["recurrent"] = new_rec[0]
+        else:
+            for i, s in enumerate(states):
+                s["recurrent"] = new_rec[i]
         core = self.norm(
             out.reshape(-1, self.head_v_dim),
             z.reshape(-1, self.head_v_dim),
@@ -351,6 +448,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             cu_list = cu.tolist()
             if seq_ids is None:
                 seq_ids = list(range(len(cu_list) - 1))
+            if len(seq_ids) == 1:
+                return self._linear_attn_prefill_seq(
+                    hidden_states, seq_ids[0]
+                )
+            if all(cu_list[i + 1] > cu_list[i] for i in range(len(seq_ids))):
+                return self._linear_attn_prefill_packed(
+                    hidden_states, cu_list, seq_ids
+                )
             outputs = []
             for i in range(len(cu_list) - 1):
                 s, e = cu_list[i], cu_list[i + 1]
@@ -440,9 +545,14 @@ class Qwen3_5Model(nn.Module):
     def forward(self, input_ids, positions):
         hidden_states = self.embed_tokens(input_ids)
         residual = None
+        rotary = (
+            self.rotary_emb(positions, hidden_states.dtype)
+            if positions.numel() > 0
+            else self.rotary_emb
+        )
         for layer in self.layers:
             hidden_states, residual = layer(
-                positions, hidden_states, residual, self.rotary_emb
+                positions, hidden_states, residual, rotary
             )
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
