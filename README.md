@@ -35,6 +35,14 @@ While achieving over 95% of the performance of vLLM, Zipage more than doubled it
 
 
 
+## Experiment Overview
+
+<p align="center">
+<img width="500" src="assets/tps_cmp_exp.png">
+</p>
+
+While achieving over 95% of the performance of vLLM, Zipage more than doubled its TPS.
+
 ## Installation
 
 Environment
