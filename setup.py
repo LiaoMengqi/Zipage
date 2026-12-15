@@ -19,6 +19,11 @@ setup(
         "": ["*.so", "*.pyi", "*.typed"],
     },
     python_requires=">=3.12",
+    entry_points={
+        "console_scripts": [
+            "zipage-chat=zipage.cli:main",
+        ],
+    },
     install_requires=[
         "torch>=2.6.0",
         "triton>=3.9.0",

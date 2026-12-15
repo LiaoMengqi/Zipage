@@ -31,6 +31,8 @@ class BlockManager:
         block_size: int,
         max_blocks_per_seq: int = 4,
         enable_prefix_cache: bool = False,
+        dynamic_ratio: float = 0.0,
+        min_cache_pages: int = 0,
     ):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
@@ -39,6 +41,8 @@ class BlockManager:
         self.used_block_ids: set[int] = set()
 
         self.max_blocks_per_seq = max_blocks_per_seq
+        self.dynamic_ratio = float(dynamic_ratio)
+        self.min_cache_pages = int(min_cache_pages)
         self.enable_prefix_cache = enable_prefix_cache
         self.block_lock = threading.Lock()
 
@@ -49,6 +53,12 @@ class BlockManager:
             h.update(prefix.to_bytes(8, "little"))
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
+
+    def max_pages_for(self, seq: Sequence) -> int:
+        if self.dynamic_ratio > 0:
+            dynamic_pages = int(seq.num_tokens * self.dynamic_ratio) // self.block_size
+            return max(self.min_cache_pages, dynamic_pages)
+        return self.max_blocks_per_seq
 
     @property
     def block_occupancy(self):
@@ -77,7 +87,11 @@ class BlockManager:
         return len(self.free_block_ids) >= seq.num_blocks
 
     def _register_block_hash(self, seq: Sequence, block_idx: int):
-        if not self.enable_prefix_cache or seq.compressed:
+        if (
+            not self.enable_prefix_cache
+            or seq.compressed
+            or seq.session_id is not None
+        ):
             return
         if block_idx < 0 or block_idx >= len(seq.block_table):
             return
@@ -158,14 +172,16 @@ class BlockManager:
         """
         if (
             not self.enable_prefix_cache
+            or seq.session_id is not None
             or seq.block_table
             or seq.prefill_pos != 0
             or seq.kv_len != 0
         ):
             return
+        limit = self.max_pages_for(seq)
         h = -1
         for i in range(seq.num_blocks):
-            if len(seq.block_table) >= self.max_blocks_per_seq:
+            if len(seq.block_table) >= limit:
                 break
             # Never share the final full block; the caller still needs to run
             # its queries to obtain logits for the next token.
@@ -177,7 +193,7 @@ class BlockManager:
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
             may_save_query = (
-                i == seq.num_blocks - 1 and seq.num_blocks >= self.max_blocks_per_seq
+                i == seq.num_blocks - 1 and seq.num_blocks >= limit
             )
             if (
                 block_id == -1
@@ -202,7 +218,7 @@ class BlockManager:
     def ensure_prefill_blocks(self, seq: Sequence, target_kv_len: int) -> bool:
         """Incrementally allocate blocks needed for target_kv_len cached tokens."""
         needed_blocks = (target_kv_len + self.block_size - 1) // self.block_size
-        if needed_blocks > self.max_blocks_per_seq:
+        if needed_blocks > self.max_pages_for(seq):
             return False
         while len(seq.block_table) < needed_blocks:
             if not self.free_block_ids:
@@ -237,9 +253,11 @@ class BlockManager:
         seq.block_to_release.clear()
 
     def may_compress(self, seq: Sequence) -> bool:
+        limit = self.max_pages_for(seq)
         if seq.compressed:
-            seq.new_block_table = seq.block_table[: self.max_blocks_per_seq]
-            seq.block_to_release = seq.block_table[self.max_blocks_per_seq :]
+            seq.new_block_table = seq.block_table[:limit]
+            seq.block_to_release = seq.block_table[limit:]
+            seq.compress_pages = limit
             seq.require_compress = True
         else:
             # preserve share prefix
@@ -250,7 +268,7 @@ class BlockManager:
                 else:
                     break
             assert len(seq.block_table) - non_prefix_start >= 1
-            num_new_blocks = min(non_prefix_start, self.max_blocks_per_seq - 1)
+            num_new_blocks = min(non_prefix_start, limit - 1)
             if num_new_blocks > len(self.free_block_ids):
                 return False
             seq.new_block_table = []
@@ -260,21 +278,21 @@ class BlockManager:
                 seq.new_block_table.append(block_id)
             seq.new_block_table += seq.block_table[
                 non_prefix_start : non_prefix_start
-                + self.max_blocks_per_seq
+                + limit
                 - num_new_blocks
             ]
-            assert len(seq.new_block_table) == self.max_blocks_per_seq
+            assert len(seq.new_block_table) == limit
             seq.block_to_release = seq.block_table[:non_prefix_start]
             seq.block_to_release += seq.block_table[
-                non_prefix_start + self.max_blocks_per_seq - num_new_blocks :
+                non_prefix_start + limit - num_new_blocks :
             ]
             for block_id in seq.block_table[
                 non_prefix_start : non_prefix_start
-                + self.max_blocks_per_seq
+                + limit
                 - num_new_blocks
             ]:
                 self.blocks[block_id].reset()
-
+            seq.compress_pages = limit
             seq.require_compress = True
         return True
 
@@ -283,10 +301,11 @@ class BlockManager:
             # asynchronous compression not finished, this step's compression will be skipped
             return True
         block_table = seq.block_table
+        limit = self.max_pages_for(seq)
         block_idx = seq.kv_len // self.block_size
         if block_idx < len(block_table):
             return True
-        if len(block_table) < self.max_blocks_per_seq:
+        if len(block_table) < limit:
             return len(self.free_block_ids) > 0
         return self.may_compress(seq)
 
@@ -294,7 +313,7 @@ class BlockManager:
         block_idx = seq.kv_len // self.block_size
         if block_idx < len(seq.block_table):
             return True
-        if len(seq.block_table) < self.max_blocks_per_seq:
+        if len(seq.block_table) < self.max_pages_for(seq):
             return len(self.free_block_ids) > 0
         return False
 

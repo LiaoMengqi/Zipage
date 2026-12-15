@@ -17,6 +17,8 @@ class Scheduler:
             config.kvcache_block_size,
             config.max_cache_blocks_per_seq + 1,
             config.enable_prefix_cache,
+            dynamic_ratio=config.dynamic_cache_ratio,
+            min_cache_pages=config.min_cache_pages,
         )
         self.enable_prefix_cache = config.enable_prefix_cache
         self.waiting: deque[Sequence] = deque()
@@ -26,6 +28,7 @@ class Scheduler:
         self.enable_hybrid_engine = config.enable_hybrid_engine
         self.query_cache_len = config.query_cache_len
         self.block_size = self.block_manager.block_size
+        self._last_was_prefill = False
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -58,9 +61,12 @@ class Scheduler:
         # prefill (chunked)
         prefilling_seqs = []
         num_batched_tokens = 0
-        max_pages = self.block_manager.max_blocks_per_seq
-        page_capacity = max_pages * self.block_size
-        while self.waiting and len(prefilling_seqs) < self.max_num_seqs:
+        # When both prefill and decode work are pending, alternate between them
+        # so a long chunked prefill does not starve running decode requests.
+        allow_prefill = not (
+            self.running and self.waiting and self._last_was_prefill
+        )
+        while allow_prefill and self.waiting and len(prefilling_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             if seq.require_compress:
                 # A previous compression is still pending; wait for the engine.
@@ -77,6 +83,8 @@ class Scheduler:
                 seq.prefill_pos -= 1
                 seq.kv_len = min(seq.kv_len, seq.prefill_pos)
                 remaining = 1
+            max_pages = self.block_manager.max_pages_for(seq)
+            page_capacity = max_pages * self.block_size
 
             if len(self.free_query_ids) == 0:
                 if not self.enable_hybrid_engine:
@@ -128,7 +136,9 @@ class Scheduler:
             if not is_final:
                 break
         if prefilling_seqs:
+            self._last_was_prefill = True
             return prefilling_seqs, True
+        self._last_was_prefill = False
 
         # decode
         running_seqs = []
@@ -172,14 +182,14 @@ class Scheduler:
         return decoding_and_compressing_seqs, False
 
     def can_decode_without_query_id(self, seq: Sequence) -> bool:
-        if seq.num_blocks < self.block_manager.max_blocks_per_seq:
+        if seq.num_blocks < self.block_manager.max_pages_for(seq):
             return True
         else:
             return seq.last_block_num_tokens <= self.block_size - self.query_cache_len
 
     def can_allocate_query_id(self, seq: Sequence, is_prefill: bool) -> bool:
         return len(self.free_query_ids) > 0 and (
-            len(seq.block_table) < self.block_manager.max_blocks_per_seq
+            len(seq.block_table) < self.block_manager.max_pages_for(seq)
             or seq.last_block_num_tokens <= self.block_size - self.query_cache_len + 1
         )
 
@@ -190,11 +200,35 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
+    def release(self, seq: Sequence):
+        if seq.require_compress:
+            self.block_manager.deallocate_block_to_release(seq)
+            if seq.new_block_table:
+                seq.block_table = seq.new_block_table
+                seq.new_block_table = []
+            seq.require_compress = False
+        for queue in (self.waiting, self.running):
+            try:
+                queue.remove(seq)
+            except ValueError:
+                pass
+        self.block_manager.deallocate(seq)
+        self._deallocate_query_id(seq)
+
+    def abort(self, seq: Sequence) -> bool:
+        if seq.is_finished:
+            return False
+        self.release(seq)
+        seq.finish_reason = seq.finish_reason or "abort"
+        seq.status = SequenceStatus.FINISHED
+        return True
+
     def postprocess(
         self,
         seqs: list[Sequence],
         token_ids: Optional[list[int]] = None,
-    ) -> list[bool]:
+    ) -> list[tuple[Sequence, int]]:
+        events: list[tuple[Sequence, int]] = []
         for seq in seqs:
             if seq.require_compress:
                 self.block_manager.deallocate_block_to_release(seq)
@@ -211,11 +245,18 @@ class Scheduler:
                 token_id = token_ids.pop(0)
                 if token_id is not None:
                     seq.append_token(token_id)
-                    if (
-                        not seq.ignore_eos and token_id == self.eos
-                    ) or seq.num_completion_tokens == seq.max_tokens:
+                    hit_eos = not seq.ignore_eos and token_id == self.eos
+                    hit_stop = token_id in getattr(seq, "stop_token_ids", ())
+                    hit_len = seq.num_completion_tokens == seq.max_tokens
+                    if hit_eos or hit_stop or hit_len:
+                        seq.finish_reason = (
+                            "stop" if (hit_eos or hit_stop) else "length"
+                        )
                         seq.time_finished = time.time()
                         seq.status = SequenceStatus.FINISHED
-                        self.block_manager.deallocate(seq)
                         self.running.remove(seq)
-                        self._deallocate_query_id(seq)
+                        if seq.session_id is None:
+                            self.block_manager.deallocate(seq)
+                            self._deallocate_query_id(seq)
+                    events.append((seq, token_id))
+        return events

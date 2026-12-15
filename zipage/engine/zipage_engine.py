@@ -9,11 +9,13 @@ import threading
 
 from zipage.config import Config
 from zipage.sampling_params import SamplingParams
-from zipage.engine.sequence import Sequence
+from zipage.engine.sequence import Sequence, SequenceStatus
 from zipage.engine.scheduler import Scheduler
 from zipage.engine.model_runner import ModelRunner
+from zipage.engine.request import RequestHandle, StreamEvent
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from itertools import count
 
 
 class LLMEngine:
@@ -68,23 +70,287 @@ class LLMEngine:
         self.compress_task_event = threading.Event()
         self.time_record = defaultdict(int)
 
+        # Online serving state: commands are applied between engine steps.
+        self._command_lock = threading.RLock()
+        self._condition = threading.Condition(self._command_lock)
+        self._pending_commands: deque = deque()
+        self._request_handles: dict[str, RequestHandle] = {}
+        self._seq_handles: dict[int, RequestHandle] = {}
+        self._sessions: dict[str, Sequence] = {}
+        self._session_active: dict[str, str | None] = {}
+        self._request_counter = count()
+        self._serve_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._serve_error: Exception | None = None
+
         atexit.register(self.exit)
 
     def exit(self):
         if getattr(self, "_exited", False):
             return
         self._exited = True
+        self.stop()
         self.executor.shutdown(wait=True)
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
             p.join()
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def add_request(
+        self,
+        prompt: str | list[int],
+        sampling_params: SamplingParams,
+        request_id: str | None = None,
+        stream: bool = True,
+        session_id: str | None = None,
+    ) -> RequestHandle | None:
+        """Register an online request and return a streaming handle.
+
+        If session_id is given, the request is a turn on a persistent session.
+        Prompt tokens are appended as the new user turn's suffix and the
+        compressed KV cache / recurrent state from previous turns is reused.
+        """
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params)
-        self.scheduler.add(seq)
+        if not prompt:
+            raise ValueError("prompt must contain at least one token")
+        if session_id is not None and not stream:
+            raise ValueError("persistent session requests require stream=True")
+        token_ids = list(prompt)
+        if request_id is None:
+            request_id = str(next(self._request_counter))
+        with self._condition:
+            if stream and request_id in self._request_handles:
+                raise ValueError(f"duplicate request_id: {request_id}")
+            if session_id is not None:
+                if session_id in self._sessions:
+                    seq = self._sessions[session_id]
+                    if self._session_active.get(session_id) is not None:
+                        raise ValueError(
+                            f"session {session_id!r} already has an active request"
+                        )
+                    handle = RequestHandle(request_id, seq, self)
+                    self._request_handles[request_id] = handle
+                    self._seq_handles[seq.request_id] = handle
+                    self._session_active[session_id] = request_id
+                    self._pending_commands.append(
+                        ("add_turn", session_id, token_ids, sampling_params)
+                    )
+                    self._condition.notify_all()
+                    return handle
+                seq = Sequence(token_ids, sampling_params)
+                seq.session_id = session_id
+                seq.persistent = True
+                self._sessions[session_id] = seq
+                self._session_active[session_id] = request_id
+                handle = RequestHandle(request_id, seq, self)
+                self._request_handles[request_id] = handle
+                self._seq_handles[seq.request_id] = handle
+                self._pending_commands.append(("add", seq))
+                self._condition.notify_all()
+                return handle
+            seq = Sequence(token_ids, sampling_params)
+            handle = RequestHandle(request_id, seq, self) if stream else None
+            if stream:
+                self._request_handles[request_id] = handle
+                self._seq_handles[seq.request_id] = handle
+            self._pending_commands.append(("add", seq))
+            self._condition.notify_all()
+        return handle
+
+    def abort(self, request_id: str, reason: str = "abort") -> bool:
+        with self._condition:
+            handle = self._request_handles.get(request_id)
+            if handle is None or handle.finished:
+                return False
+            self._pending_commands.append(("abort", request_id, reason))
+            self._condition.notify_all()
+        return True
+
+    def close_session(self, session_id: str, reason: str = "abort") -> bool:
+        with self._condition:
+            seq = self._sessions.pop(session_id, None)
+            if seq is None:
+                return False
+            active_turn = self._session_active.pop(session_id, None)
+            self._pending_commands.append(
+                ("close_session", seq, active_turn, reason)
+            )
+            self._condition.notify_all()
+        return True
+
+    def _wait_compress_future(self):
+        if self.compress_future is not None and not self.compress_future.done():
+            self.compress_future.result()
+            self.compress_future = None
+            self.compress_task_event.clear()
+
+    def _pop_handle(self, handle: RequestHandle):
+        with self._condition:
+            if self._request_handles.get(handle.request_id) is handle:
+                del self._request_handles[handle.request_id]
+            if self._seq_handles.get(handle.seq.request_id) is handle:
+                del self._seq_handles[handle.seq.request_id]
+
+    def _apply_pending_commands(self):
+        with self._condition:
+            commands = list(self._pending_commands)
+            self._pending_commands.clear()
+        for command in commands:
+            if command[0] == "add":
+                self.scheduler.add(command[1])
+                continue
+            if command[0] == "add_turn":
+                _, session_id, token_ids, sampling_params = command
+                seq = self._sessions.get(session_id)
+                if seq is None:
+                    continue
+                seq.append_prompt_tokens(token_ids)
+                seq.temperature = sampling_params.temperature
+                seq.max_tokens = sampling_params.max_tokens
+                seq.ignore_eos = sampling_params.ignore_eos
+                seq.stop_token_ids = set(sampling_params.stop_token_ids or [])
+                seq.status = SequenceStatus.WAITING
+                self.scheduler.add(seq)
+                continue
+            if command[0] == "close_session":
+                _, seq, active_turn, reason = command
+                self._wait_compress_future()
+                self.scheduler.release(seq)
+                seq.status = SequenceStatus.FINISHED
+                seq.finish_reason = reason
+                if hasattr(self.model_runner, "free_request_states"):
+                    self.model_runner.free_request_states([seq.request_id])
+                if active_turn is not None:
+                    with self._condition:
+                        handle = self._request_handles.get(active_turn)
+                    if handle is not None and not handle.finished:
+                        handle.put(
+                            StreamEvent(
+                                request_id=active_turn,
+                                token_ids=[],
+                                finished=True,
+                                finish_reason=reason,
+                            )
+                        )
+                        self._pop_handle(handle)
+                continue
+
+            _, request_id, reason = command
+            with self._condition:
+                handle = self._request_handles.get(request_id)
+            if handle is None or handle.finished:
+                continue
+            seq = handle.seq
+            # Do not free KV blocks while a background compression may use them.
+            self._wait_compress_future()
+            if seq.session_id is not None:
+                with self._condition:
+                    self._sessions.pop(seq.session_id, None)
+                    self._session_active.pop(seq.session_id, None)
+                self.scheduler.release(seq)
+                seq.status = SequenceStatus.FINISHED
+                seq.finish_reason = reason
+                if hasattr(self.model_runner, "free_request_states"):
+                    self.model_runner.free_request_states([seq.request_id])
+            elif not seq.is_finished:
+                self.scheduler.abort(seq)
+                if hasattr(self.model_runner, "free_request_states"):
+                    self.model_runner.free_request_states([seq.request_id])
+            handle.put(
+                StreamEvent(
+                    request_id=request_id,
+                    token_ids=[],
+                    finished=True,
+                    finish_reason=reason,
+                )
+            )
+            self._pop_handle(handle)
+
+    def _dispatch_events(self, events: list[tuple[Sequence, int]]):
+        if not events:
+            return
+        with self._condition:
+            items = [
+                (seq, self._seq_handles.get(seq.request_id), token_id)
+                for seq, token_id in events
+            ]
+        for seq, handle, token_id in items:
+            if handle is None or handle.finished:
+                continue
+            finished = seq.is_finished
+            reason = seq.finish_reason if finished else None
+            if finished and seq.session_id is not None:
+                # Release the session for its next turn before waking the
+                # consumer, so the caller can immediately add_request().
+                with self._condition:
+                    if self._session_active.get(seq.session_id) == handle.request_id:
+                        self._session_active[seq.session_id] = None
+            handle.put(
+                StreamEvent(
+                    request_id=handle.request_id,
+                    token_ids=[token_id],
+                    finished=finished,
+                    finish_reason=reason,
+                )
+            )
+            if finished:
+                self._pop_handle(handle)
+
+    def start(self):
+        """Start the background online serving loop."""
+        with self._condition:
+            if self._serve_thread is not None and self._serve_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._serve_thread = threading.Thread(
+                target=self._serve_loop, name="zipage-serve", daemon=True
+            )
+            self._serve_thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        with self._condition:
+            self._condition.notify_all()
+        thread = self._serve_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=10)
+
+    def _serve_loop(self):
+        try:
+            while not self._stop_event.is_set():
+                with self._condition:
+                    while not self._stop_event.is_set() and not (
+                        self._pending_commands or not self.scheduler.is_finished()
+                    ):
+                        self._condition.wait(timeout=0.1)
+                    if self._stop_event.is_set():
+                        break
+                if self.enable_async_compress:
+                    self.async_step()
+                else:
+                    self.step()
+        except Exception as exc:
+            self._serve_error = exc
+            with self._condition:
+                handles = list(self._request_handles.values())
+                self._request_handles.clear()
+                self._seq_handles.clear()
+            for handle in handles:
+                if not handle.finished:
+                    handle.put(
+                        StreamEvent(
+                            request_id=handle.request_id,
+                            token_ids=[],
+                            finished=True,
+                            finish_reason="error",
+                            error=str(exc),
+                        )
+                    )
 
     def _compress_task(self, compress_seqs: list[Sequence]):
         start_time = perf_counter()
@@ -97,10 +363,15 @@ class LLMEngine:
 
     def _run_task(self, run_seqs: list[Sequence], is_prefill: bool):
         token_ids = self.model_runner.call("run", run_seqs, is_prefill)
-        self.scheduler.postprocess(run_seqs, token_ids)
+        return self.scheduler.postprocess(run_seqs, token_ids)
 
     def step(self):
+        self._apply_pending_commands()
+        if self.scheduler.is_finished():
+            return [], 0
         seqs, is_prefill = self.scheduler.schedule()
+        if not seqs:
+            return [], 0
         compress_seqs: list[Sequence] = []
         for seq in seqs:
             if seq.require_compress:
@@ -117,7 +388,7 @@ class LLMEngine:
             self.time_record["decode_reqs"] = len(seqs)
         start_time = perf_counter()
         token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids)
+        events = self.scheduler.postprocess(seqs, token_ids)
         end_time = perf_counter()
         if is_prefill:
             self.time_record["prefill"] = end_time - start_time
@@ -132,19 +403,30 @@ class LLMEngine:
                 seq.time_finished - seq.time_prefilled,
             )
             for seq in seqs
-            if seq.is_finished
+            if seq.is_finished and seq.session_id is None
         ]
         if outputs and hasattr(self.model_runner, "free_request_states"):
             self.model_runner.free_request_states([o[0] for o in outputs])
+        self._dispatch_events(events)
         num_tokens = (
             sum(seq.prefill_chunk_len for seq in seqs) if is_prefill else -len(seqs)
         )
         return outputs, num_tokens
 
     def async_step(self):
+        self._apply_pending_commands()
+        if self.scheduler.is_finished():
+            return [], 0
         compress_task_completed = not self.compress_task_event.is_set()
 
         seqs, is_prefill = self.scheduler.schedule()
+        if not seqs:
+            # A background compression may still be finishing.
+            if self.compress_future is not None and not self.compress_future.done():
+                self.compress_future.result()
+                self.compress_future = None
+                self.compress_task_event.clear()
+            return [], 0
         compress_seqs: list[Sequence] = []
         run_seqs: list[Sequence] = []
         max_compress_blocks = 1
@@ -189,8 +471,7 @@ class LLMEngine:
             else None
         )
 
-        if self.run_future is not None:
-            self.run_future.result()
+        events = self.run_future.result() if self.run_future is not None else []
         end_time = perf_counter()
 
         if is_prefill:
@@ -207,10 +488,11 @@ class LLMEngine:
                 seq.time_finished - seq.time_prefilled,
             )
             for seq in run_seqs
-            if seq.is_finished
+            if seq.is_finished and seq.session_id is None
         ]
         if outputs and hasattr(self.model_runner, "free_request_states"):
             self.model_runner.free_request_states([o[0] for o in outputs])
+        self._dispatch_events(events)
         num_tokens = (
             sum(seq.prefill_chunk_len for seq in run_seqs)
             if is_prefill
@@ -219,7 +501,8 @@ class LLMEngine:
         return outputs, num_tokens
 
     def is_finished(self):
-        return self.scheduler.is_finished()
+        with self._condition:
+            return self.scheduler.is_finished() and not self._pending_commands
 
     def reset_logger(self):
         self.logger.clear()
@@ -280,7 +563,8 @@ class LLMEngine:
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
         for prompt, sp in zip(prompts, sampling_params):
-            self.add_request(prompt, sp)
+            self.add_request(prompt, sp, stream=False)
+        self._apply_pending_commands()
         outputs = {}
         prefill_throughput = decode_throughput = 0.0
         start_time = perf_counter()

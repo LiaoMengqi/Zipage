@@ -22,6 +22,11 @@ class Config:
     num_kvcache_blocks: int = -1
     # compress config
     max_cache_blocks_per_seq: int = 8
+    # Dynamic KV budget: total page limit = max(min_cache_pages,
+    # floor(num_tokens * dynamic_cache_ratio / kvcache_block_size)).
+    # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.
+    dynamic_cache_ratio: float = 0.0
+    min_cache_pages: int = 0
     # query cache config
     query_cache_len: int = 16
     # global score config
@@ -90,4 +95,8 @@ class Config:
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
+        assert 0.0 <= self.dynamic_cache_ratio <= 1.0
+        if self.min_cache_pages <= 0:
+            self.min_cache_pages = self.max_cache_blocks_per_seq + 1
+        assert self.min_cache_pages >= 2
         assert self.pooling_size % 2 == 1

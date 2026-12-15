@@ -37,12 +37,17 @@ class Sequence:
         self.block_to_release = []
         self.require_compress = False
         self.compressed = False
+        self.compress_pages = 0
         self.prefilled = False
         self.time_prefilled=0
         self.time_finished=0
+        self.finish_reason: str | None = None
+        self.session_id: str | None = None
+        self.persistent = False
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.stop_token_ids = set(sampling_params.stop_token_ids or [])
 
     def __len__(self):
         return self.num_tokens
@@ -96,6 +101,16 @@ class Sequence:
         if self.num_completion_tokens==1:
             self.time_prefilled=time.time()
 
+    def append_prompt_tokens(self, token_ids: list[int]):
+        """Append a new user turn's tokens to a persistent session sequence."""
+        self.token_ids.extend(token_ids)
+        self.num_tokens += len(token_ids)
+        self.num_prompt_tokens = self.num_tokens
+        self.prefilled = False
+        self.finish_reason = None
+        self.time_prefilled = 0
+        self.time_finished = 0
+
     def __getstate__(self):
         return (
             self.num_tokens,
@@ -109,6 +124,7 @@ class Sequence:
             self.prefilled,
             self.new_block_table,
             self.compressed,
+            self.compress_pages,
             self.query_id,
             self.last_token if self.prefilled else self.token_ids,
         )
@@ -126,6 +142,7 @@ class Sequence:
             self.prefilled,
             self.new_block_table,
             self.compressed,
+            self.compress_pages,
             self.query_id,
         ) = state[:-1]
         if self.prefilled:

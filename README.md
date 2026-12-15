@@ -22,7 +22,7 @@ GatedDeltaNet layers through `flash-linear-attention`, require `tensor_parallel_
 `enforce_eager=True`, and disable prefix caching. Vision inputs are not supported yet.
 
 TODO
-- [ ] Online engine.
+- [x] Online engine (streaming request API + OpenAI-compatible example server).
 - [x] Support chunked prefilling (compress KV once all pages are full before the next prefill chunk).
 - [ ] Adaptive KV cache budget.
 - [ ] More sampling algorithms.
@@ -112,6 +112,75 @@ prompts=['hello, zipage.']
 outputs = llm.generate(prompts, sampling_params)
 print(outputs[0]['text'])
 ```
+
+## Online Serving
+
+```python
+from zipage import ZipLLM as LLM, SamplingParams
+
+llm = LLM(path, gpu_memory_utilization=0.9)
+llm.start()  # background serving loop
+
+sp = SamplingParams(temperature=0.7, max_tokens=128)
+handle = llm.add_request("hello, zipage.", sp, request_id="req-1")
+for event in handle:
+    if event.token_ids:
+        print(event.token_ids, end=" ", flush=True)
+    if event.finished:
+        print(event.finish_reason)
+        break
+
+llm.abort("req-1")  # cancel an active request
+
+# Persistent multi-turn session: KV cache (including compressed KV and
+# recurrent state) is kept across turns, and each new prompt is appended as
+# a suffix prefill instead of re-prefilling the whole history.
+sp_turn = SamplingParams(temperature=0.7, max_tokens=128)
+handle1 = llm.add_request("hello, zipage. tell me about Paris.", sp_turn, session_id="chat-1")
+for _ in handle1: pass
+handle2 = llm.add_request("and what about its history?", sp_turn, session_id="chat-1")
+for _ in handle2: pass
+llm.close_session("chat-1")  # release KV blocks, query cache, and hybrid state
+
+llm.stop()
+```
+
+For sessions, the prompt passed to a subsequent `add_request(..., session_id=...)`
+should contain only the new user turn's tokens (the tokenized delta), not the full
+conversation history. `abort()` on a session turn destroys that session's state.
+
+An OpenAI-compatible streaming server example is in `examples/openai_server.py`
+(requires `pip install fastapi uvicorn`):
+
+```shell
+python examples/openai_server.py --model /path/to/model --port 8000
+```
+
+## Terminal Chat CLI
+
+`zipage-chat` starts a multi-turn terminal chat session backed by the
+persistent session engine (compressed KV cache and recurrent state are reused
+between turns; only the new user turn is suffix-prefilled).
+
+```shell
+zipage-chat Qwen3.5-0.8B
+zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
+```
+
+- `model` can be a path or a short name looked up in `./models`, `/mnt/e/models`,
+  `~/models`, or colon-separated `ZIPAGE_MODEL_DIR`.
+- Default KV budget is dynamic: `total_pages = max(min_pages, floor(L * ratio / block_size))`,
+  with `ratio=0.2` (`--kv-ratio`) and minimum 9 pages (`--min-pages`, derived from
+  `--kv-budget 2048` = 8 compressed blocks + 1 active page). Set `--kv-ratio 0`
+  to use a fixed budget.
+- Common options: `--temperature`, `--max-tokens`, `--max-model-len`,
+  `--max-num-batched-tokens`, `--system-prompt`, `--no-chat-template`,
+  `--enable-async-compress`, `--use-global-score`, `--use-redundancy`,
+  `--enable-pooling`, `--use-attention-sink`, `--gpu-memory-utilization`,
+  `--debug` (print KV page usage after each reply), `--color auto|always|never`
+  (terminal colors; respect `NO_COLOR`).
+- In-chat commands: `/clear` resets the session, `/help`, `/exit` or `/quit`.
+- Run `zipage-chat --help` for all options.
 
 ## Benchmark
 

@@ -52,6 +52,8 @@ class ModelRunner:
             )
         self.block_size = config.kvcache_block_size
         self.max_blocks_per_seq = config.max_cache_blocks_per_seq + 1
+        self.dynamic_cache_ratio = config.dynamic_cache_ratio
+        self.min_cache_pages = config.min_cache_pages
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
@@ -80,7 +82,12 @@ class ModelRunner:
 
         self.pooling_size = 5
 
-        assert self.sink_len < self.block_size * (self.max_blocks_per_seq - 1)
+        min_pages = (
+            self.min_cache_pages
+            if self.dynamic_cache_ratio > 0
+            else self.max_blocks_per_seq
+        )
+        assert self.sink_len < self.block_size * (min_pages - 1)
 
         dist.init_process_group(
             "nccl", f"tcp://localhost:{port}", world_size=self.world_size, rank=rank
@@ -346,6 +353,14 @@ class ModelRunner:
         ):
             self.model.model.clear_request_states(request_ids)
 
+    def max_pages_for(self, seq: Sequence) -> int:
+        if self.dynamic_cache_ratio > 0:
+            dynamic_pages = (
+                int(seq.num_tokens * self.dynamic_cache_ratio) // self.block_size
+            )
+            return max(self.min_cache_pages, dynamic_pages)
+        return self.max_blocks_per_seq
+
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [
@@ -463,13 +478,11 @@ class ModelRunner:
         )
         return input_ids, positions
 
-    def compress(self, seqs: list[Sequence]):
-        def record(name):
-            st = torch.cuda.Event(enable_timing=True)
-            ed = torch.cuda.Event(enable_timing=True)
-            st.record(self.compress_stream)
-            return st, ed, name
-
+    def _compress_group(
+        self, seqs: list[Sequence], max_pages: int, record
+    ):
+        if not seqs:
+            return []
         # prepare
         max_len_block_table = 0
         block_tables = []
@@ -483,185 +496,207 @@ class ModelRunner:
             block_tables.append(seq.block_table[:-1] + [-seq.block_table[-1] - 2])
             compressed.append(seq.compressed)
             target_block_tables.append(seq.new_block_table)
+        max_len_target_table = max(len(t) for t in target_block_tables)
+        assert max_len_target_table >= max_pages
 
         times = []
-
-        with torch.cuda.stream(self.compress_stream):
-            query_ids = torch.tensor(query_ids, dtype=torch.int32, pin_memory=True).cuda(
-                non_blocking=True
+        query_ids = torch.tensor(query_ids, dtype=torch.int32, pin_memory=True).cuda(
+            non_blocking=True
+        )
+        compressed = torch.tensor(
+            compressed, dtype=torch.bool, pin_memory=True
+        ).cuda(non_blocking=True)
+        for i in range(len(target_block_tables)):
+            target_block_tables[i] = target_block_tables[i] + [-1] * (
+                max_len_target_table - len(target_block_tables[i])
             )
-            compressed = torch.tensor(
-                compressed, dtype=torch.bool, pin_memory=True
-            ).cuda(non_blocking=True)
-            target_block_tables = torch.tensor(
-                target_block_tables, dtype=torch.int32, pin_memory=True
-            ).cuda(non_blocking=True)
-            for i in range(len(block_tables)):
-                block_tables[i] = block_tables[i] + [-1] * (
-                    max_len_block_table - len(block_tables[i])
-                )
-            block_tables = torch.tensor(
-                block_tables, dtype=torch.int32, pin_memory=True
-            ).cuda(non_blocking=True)
-            # self.compress_stream.synchronize()
+        target_block_tables = torch.tensor(
+            target_block_tables, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        for i in range(len(block_tables)):
+            block_tables[i] = block_tables[i] + [-1] * (
+                max_len_block_table - len(block_tables[i])
+            )
+        block_tables = torch.tensor(
+            block_tables, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        # self.compress_stream.synchronize()
 
-            for layer_id in range(0, self.num_kv_layers, self.layer_stride):
-                k_cache = self.kv_cache[0, layer_id : layer_id + self.layer_stride]
-                v_cache = self.kv_cache[1, layer_id : layer_id + self.layer_stride]
-                query_cache = self.query_cache[layer_id : layer_id + self.layer_stride]
+        for layer_id in range(0, self.num_kv_layers, self.layer_stride):
+            k_cache = self.kv_cache[0, layer_id : layer_id + self.layer_stride]
+            v_cache = self.kv_cache[1, layer_id : layer_id + self.layer_stride]
+            query_cache = self.query_cache[layer_id : layer_id + self.layer_stride]
 
-                # attention score
-                st, ed, name = record("attention_score")
-                scores = attention_score(k_cache, query_cache, query_ids, block_tables)
-                ed.record(self.compress_stream)
-                times.append((name, st, ed))
+            # attention score
+            st, ed, name = record("attention_score")
+            scores = attention_score(k_cache, query_cache, query_ids, block_tables)
+            ed.record(self.compress_stream)
+            times.append((name, st, ed))
 
-                num_layers, bsz, num_kv_heads, num_blocks, block_size = scores.shape
+            num_layers, bsz, num_kv_heads, num_blocks, block_size = scores.shape
 
-                # global score
-                if self.use_global_score:
-                    st, ed, name = record("global_score")
-                    if self.max_norm:
-                        scores = scores.view(num_layers, bsz, num_kv_heads, -1)
-                        scores = scores.div_(scores.max(dim=-1, keepdim=True).values)
-                        scores = scores.view(
-                            num_layers, bsz, num_kv_heads, num_blocks, block_size
-                        )
-                    scores = global_score(
-                        scores,
-                        self.score_cache[layer_id : layer_id + self.layer_stride],
-                        block_tables,
-                        compressed,
-                        self.decay_factor,
-                    )
-                    ed.record(self.compress_stream)
-                    times.append((name, st, ed))
-
-                # seqnence dimension max pooling
-                scores = scores.view(num_layers * bsz, num_kv_heads, -1)
-                if self.enable_pooling:
-                    if not self.continues_pooling and torch.all(compressed):
-                        pass
-                    else:
-                        st, ed, name = record("pooling")
-                        pooledscores = F.max_pool1d(
-                            scores,
-                            kernel_size=self.pooling_size,
-                            stride=1,
-                            padding=self.pooling_size // 2,
-                        )
-                        if not self.continues_pooling:
-                            compressed_mask = (
-                                compressed.unsqueeze(0)
-                                .expand(num_layers, bsz)
-                                .unsqueeze(-1)
-                                .unsqueeze(-1)
-                            )
-                            compressed_mask = compressed_mask.reshape(
-                                num_layers * bsz, 1, 1
-                            )
-
-                            scores = torch.where(
-                                compressed_mask,
-                                scores,
-                                pooledscores,
-                            )
-                        else:
-                            scores = pooledscores
-                        ed.record(self.compress_stream)
-                        times.append((name, st, ed))
-
-                scores = scores.view(
-                    num_layers, bsz, num_kv_heads, num_blocks, block_size
-                )
-
-                # redudancy score
-                if self.use_redudancy:
-                    st, ed, name = record("redudancy_score")
-                    if self.lightning_redudancy:
-                        redudancy = lightning_redudancy_score(
-                            k_cache,
-                            block_tables,
-                            temperature=self.redudancy_temperature,
-                        )
-                    else:
-                        redudancy = raw_redudancy_score(
-                            k_cache,
-                            block_tables,
-                            temperature=self.redudancy_temperature,
-                        )
-                    if self.use_global_score and self.max_norm:
-                        redudancy = redudancy.view(num_layers, bsz, num_kv_heads, -1)
-                        redudancy = redudancy.div_(
-                            redudancy.max(dim=-1, keepdim=True).values
-                        )
-                        redudancy = redudancy.reshape(
-                            num_layers, bsz, num_kv_heads, num_blocks, block_size
-                        )
-                    scores = scores * self.redudancy_lambda - redudancy * (
-                        1 - self.redudancy_lambda
-                    )
-                    ed.record(self.compress_stream)
-                    times.append((name, st, ed))
-
-                # attention sink
-                if self.use_attention_sink:
-                    st, ed, name = record("attention_sink")
+            # global score
+            if self.use_global_score:
+                st, ed, name = record("global_score")
+                if self.max_norm:
                     scores = scores.view(num_layers, bsz, num_kv_heads, -1)
-                    mask = (
-                        torch.arange(block_size * num_blocks, device=scores.device)
-                        .unsqueeze(0)
-                        .unsqueeze(0)
-                        .unsqueeze(0)
-                        < self.sink_len
+                    scores = scores.div_(scores.max(dim=-1, keepdim=True).values)
+                    scores = scores.view(
+                        num_layers, bsz, num_kv_heads, num_blocks, block_size
                     )
-                    scores = scores.masked_fill_(mask, float("inf"))
+                scores = global_score(
+                    scores,
+                    self.score_cache[layer_id : layer_id + self.layer_stride],
+                    block_tables,
+                    compressed,
+                    self.decay_factor,
+                )
+                ed.record(self.compress_stream)
+                times.append((name, st, ed))
+
+            # seqnence dimension max pooling
+            scores = scores.view(num_layers * bsz, num_kv_heads, -1)
+            if self.enable_pooling:
+                if not self.continues_pooling and torch.all(compressed):
+                    pass
+                else:
+                    st, ed, name = record("pooling")
+                    pooledscores = F.max_pool1d(
+                        scores,
+                        kernel_size=self.pooling_size,
+                        stride=1,
+                        padding=self.pooling_size // 2,
+                    )
+                    if not self.continues_pooling:
+                        compressed_mask = (
+                            compressed.unsqueeze(0)
+                            .expand(num_layers, bsz)
+                            .unsqueeze(-1)
+                            .unsqueeze(-1)
+                        )
+                        compressed_mask = compressed_mask.reshape(
+                            num_layers * bsz, 1, 1
+                        )
+
+                        scores = torch.where(
+                            compressed_mask,
+                            scores,
+                            pooledscores,
+                        )
+                    else:
+                        scores = pooledscores
                     ed.record(self.compress_stream)
                     times.append((name, st, ed))
 
-                scores = scores.view(
-                    num_layers, bsz, num_kv_heads, num_blocks, block_size
-                )
+            scores = scores.view(
+                num_layers, bsz, num_kv_heads, num_blocks, block_size
+            )
 
-                # window mask
-                st, ed, name = record("window_mask")
-                scores = window_mask(scores, block_tables, self.query_cache_len)
-                ed.record(self.compress_stream)
-                times.append((name, st, ed))
-
-                # top-k mask
-                st, ed, name = record("topk_mask")
-                mask = (block_tables == -1).unsqueeze(1).unsqueeze(-1).unsqueeze(0)
-                scores = scores.masked_fill_(mask, -float("inf"))
-                scores = scores.view(num_layers, bsz, num_kv_heads, -1)
-                keep_flag = topk_mask(
-                    scores, self.block_size * (self.max_blocks_per_seq - 1)
-                )
-                keep_flag = keep_flag.view(
-                    num_layers, bsz, num_kv_heads, num_blocks, block_size
-                )
-                ed.record(self.compress_stream)
-                times.append((name, st, ed))
-
-                # compress kv
-                st, ed, name = record("compress_kv")
-                compress_kv(
-                    k_cache, v_cache, keep_flag, block_tables, target_block_tables
-                )
-                ed.record(self.compress_stream)
-                times.append((name, st, ed))
-
-                # compress global score
-                if self.use_global_score:
-                    st, ed, name = record("compress_global_score")
-                    compress_score(
-                        self.score_cache[layer_id : layer_id + self.layer_stride],
-                        keep_flag,
+            # redudancy score
+            if self.use_redudancy:
+                st, ed, name = record("redudancy_score")
+                if self.lightning_redudancy:
+                    redudancy = lightning_redudancy_score(
+                        k_cache,
                         block_tables,
-                        target_block_tables,
+                        temperature=self.redudancy_temperature,
                     )
-                    ed.record(self.compress_stream)
-                    times.append((name, st, ed))
+                else:
+                    redudancy = raw_redudancy_score(
+                        k_cache,
+                        block_tables,
+                        temperature=self.redudancy_temperature,
+                    )
+                if self.use_global_score and self.max_norm:
+                    redudancy = redudancy.view(num_layers, bsz, num_kv_heads, -1)
+                    redudancy = redudancy.div_(
+                        redudancy.max(dim=-1, keepdim=True).values
+                    )
+                    redudancy = redudancy.reshape(
+                        num_layers, bsz, num_kv_heads, num_blocks, block_size
+                    )
+                scores = scores * self.redudancy_lambda - redudancy * (
+                    1 - self.redudancy_lambda
+                )
+                ed.record(self.compress_stream)
+                times.append((name, st, ed))
+
+            # attention sink
+            if self.use_attention_sink:
+                st, ed, name = record("attention_sink")
+                scores = scores.view(num_layers, bsz, num_kv_heads, -1)
+                mask = (
+                    torch.arange(block_size * num_blocks, device=scores.device)
+                    .unsqueeze(0)
+                    .unsqueeze(0)
+                    .unsqueeze(0)
+                    < self.sink_len
+                )
+                scores = scores.masked_fill_(mask, float("inf"))
+                ed.record(self.compress_stream)
+                times.append((name, st, ed))
+
+            scores = scores.view(
+                num_layers, bsz, num_kv_heads, num_blocks, block_size
+            )
+
+            # window mask
+            st, ed, name = record("window_mask")
+            scores = window_mask(scores, block_tables, self.query_cache_len)
+            ed.record(self.compress_stream)
+            times.append((name, st, ed))
+
+            # top-k mask
+            st, ed, name = record("topk_mask")
+            mask = (block_tables == -1).unsqueeze(1).unsqueeze(-1).unsqueeze(0)
+            scores = scores.masked_fill_(mask, -float("inf"))
+            scores = scores.view(num_layers, bsz, num_kv_heads, -1)
+            keep_flag = topk_mask(
+                scores, self.block_size * (max_pages - 1)
+            )
+            keep_flag = keep_flag.view(
+                num_layers, bsz, num_kv_heads, num_blocks, block_size
+            )
+            ed.record(self.compress_stream)
+            times.append((name, st, ed))
+
+            # compress kv
+            st, ed, name = record("compress_kv")
+            compress_kv(
+                k_cache, v_cache, keep_flag, block_tables, target_block_tables
+            )
+            ed.record(self.compress_stream)
+            times.append((name, st, ed))
+
+            # compress global score
+            if self.use_global_score:
+                st, ed, name = record("compress_global_score")
+                compress_score(
+                    self.score_cache[layer_id : layer_id + self.layer_stride],
+                    keep_flag,
+                    block_tables,
+                    target_block_tables,
+                )
+                ed.record(self.compress_stream)
+                times.append((name, st, ed))
+        return times
+
+    def compress(self, seqs: list[Sequence]):
+        def record(name):
+            st = torch.cuda.Event(enable_timing=True)
+            ed = torch.cuda.Event(enable_timing=True)
+            st.record(self.compress_stream)
+            return st, ed, name
+
+        groups: dict[int, list[Sequence]] = {}
+        for seq in seqs:
+            pages = seq.compress_pages or self.max_pages_for(seq)
+            groups.setdefault(pages, []).append(seq)
+
+        times = []
+        with torch.cuda.stream(self.compress_stream):
+            for max_pages, group in groups.items():
+                times.extend(self._compress_group(group, max_pages, record))
         self.compress_stream.synchronize()
         avg_time = defaultdict(list)
         for name, st, ed in times:
@@ -691,6 +726,11 @@ class ModelRunner:
             if mapping is not None:
                 query_slot_mapping.append(mapping)
             seq.kv_len = logical + 1
+            # prefill_pos tracks the original-token frontier whose KV/query
+            # has been processed. Advance it for decode too so a persistent
+            # session can suffix-prefill from the first unprocessed token
+            # (including the final sampled token of the previous turn).
+            seq.prefill_pos = len(seq)
             seq.num_cached_tokens = seq.kv_len
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
