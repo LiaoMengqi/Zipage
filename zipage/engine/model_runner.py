@@ -219,10 +219,12 @@ class ModelRunner:
             self.config.max_num_batched_tokens,
             self.config.max_model_len,
         )
-        num_seqs = min(
-            max_num_batched_tokens // max_model_len, self.config.max_num_seqs
+        warmup_len = min(max_num_batched_tokens, max_model_len)
+        num_seqs = max(
+            1,
+            min(max_num_batched_tokens // warmup_len, self.config.max_num_seqs),
         )
-        seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
+        seqs = [Sequence([0] * warmup_len) for _ in range(num_seqs)]
         self.run(seqs, True)
         if self.is_hybrid:
             self.free_request_states([seq.request_id for seq in seqs])
@@ -357,35 +359,18 @@ class ModelRunner:
     def get_query_slot_mapping(
         self,
         seq: Sequence,
-        is_prefill: bool = False,
-        cu_len: int = 0,
-        seqlen_q: int = 0,
+        query_index: int,
+        logical_pos: int,
     ):
-        query_slot_mapping = []
+        """Map a query token written at logical KV slot logical_pos to the
+        per-request query cache used by compression scoring."""
         if seq.query_id == -1:
-            return query_slot_mapping
-        if is_prefill:
-            num_blocks = (seqlen_q + self.block_size - 1) // self.block_size
-            if num_blocks == 0:
-                return query_slot_mapping
-            last_block_num_tokens = seqlen_q - (num_blocks - 1) * self.block_size
-            if last_block_num_tokens > self.block_size - self.query_cache_len:
-                start = num_blocks * self.block_size - self.query_cache_len
-                for idx, pos in enumerate(range(start, seqlen_q)):
-                    query_slot_mapping.append((cu_len + pos, seq.query_id, idx))
-
-        else:
-            if seq.last_block_num_tokens > self.block_size - self.query_cache_len:
-                query_slot_mapping.append(
-                    (
-                        cu_len,
-                        seq.query_id,
-                        seq.last_block_num_tokens
-                        - (self.block_size - self.query_cache_len)
-                        - 1,
-                    )
-                )
-        return query_slot_mapping
+            return None
+        slot_in_block = logical_pos % self.block_size
+        start = self.block_size - self.query_cache_len
+        if slot_in_block >= start:
+            return (query_index, seq.query_id, slot_in_block - start)
+        return None
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -399,35 +384,49 @@ class ModelRunner:
         block_tables = None
         if self.is_hybrid:
             self.free_request_states(
-                [seq.request_id for seq in seqs if seq.num_cached_tokens == 0]
+                [seq.request_id for seq in seqs if seq.prefill_pos == 0]
             )
         for seq in seqs:
-            seqlen = len(seq)
-            input_ids.extend(seq[seq.num_cached_tokens :])
-            positions.extend(list(range(seq.num_cached_tokens, seqlen)))
-            seqlen_q = seqlen - seq.num_cached_tokens
-            seqlen_k = seqlen
-            query_slot_mapping.extend(
-                self.get_query_slot_mapping(
-                    seq, True, cu_len=cu_seqlens_q[-1], seqlen_q=seqlen_q
-                )
-            )
+            chunk_len = seq.prefill_chunk_len
+            if chunk_len <= 0:
+                chunk_len = len(seq) - seq.prefill_pos
+            start_pos = seq.prefill_pos
+            end_pos = start_pos + chunk_len
+            kv_start = seq.kv_len
+            seqlen_q = chunk_len
+            seqlen_k = kv_start + chunk_len
+
+            input_ids.extend(seq.token_ids[start_pos:end_pos])
+            positions.extend(range(start_pos, end_pos))
+            q_base = cu_seqlens_q[-1]
+            # Only the last block touched by this chunk can contribute to the
+            # per-request query cache (avoid duplicate slot writes when a
+            # chunk spans multiple pages).
+            if chunk_len > 0:
+                last_logical = kv_start + chunk_len - 1
+                last_block_idx = last_logical // self.block_size
+                first_i = max(0, last_block_idx * self.block_size - kv_start)
+                for i in range(first_i, chunk_len):
+                    mapping = self.get_query_slot_mapping(seq, q_base + i, kv_start + i)
+                    if mapping is not None:
+                        query_slot_mapping.append(mapping)
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
 
-            if not seq.block_table:  # warmup
-                continue
-            for i in range(seq.num_cached_blocks, seq.num_blocks):
-                start = seq.block_table[i] * self.block_size
-                if i != seq.num_blocks - 1:
-                    end = start + self.block_size
-                else:
-                    end = start + seq.last_block_num_tokens
-                slot_mapping.extend(list(range(start, end)))
-            seq.num_cached_tokens = seqlen
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
+            if seq.block_table:  # skip for warmup (no allocated KV cache)
+                for i in range(chunk_len):
+                    logical = kv_start + i
+                    block_idx = logical // self.block_size
+                    slot = logical % self.block_size
+                    slot_mapping.append(
+                        seq.block_table[block_idx] * self.block_size + slot
+                    )
+            seq.prefill_pos = end_pos
+            seq.kv_len = seqlen_k
+            seq.num_cached_tokens = seq.kv_len
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # cached prefix / earlier chunk
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
@@ -682,13 +681,17 @@ class ModelRunner:
         for i, seq in enumerate(seqs):
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
-            context_lens.append(
-                (len(seq.block_table) - 1) * self.block_size + seq.last_block_num_tokens
-            )
-            slot_mapping.append(
-                seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
-            )
-            query_slot_mapping.extend(self.get_query_slot_mapping(seq, False, cu_len=i))
+            logical = seq.kv_len
+            context_lens.append(logical + 1)
+            block_idx = logical // self.block_size
+            slot = logical % self.block_size
+            assert block_idx < len(seq.block_table)
+            slot_mapping.append(seq.block_table[block_idx] * self.block_size + slot)
+            mapping = self.get_query_slot_mapping(seq, i, logical)
+            if mapping is not None:
+                query_slot_mapping.append(mapping)
+            seq.kv_len = logical + 1
+            seq.num_cached_tokens = seq.kv_len
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -767,7 +770,7 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None]:
         with torch.cuda.stream(self.run_stream):
             input_ids, positions = (
                 self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
@@ -776,15 +779,38 @@ class ModelRunner:
                 self.prepare_sample(seqs) if self.rank == 0 else (None, None)
             )
             logits = self.run_model(input_ids, positions, is_prefill)
-            token_ids = (
-                self.sampler(
-                    logits,
-                    temperatures,
-                    recent_token_ids,
-                ).tolist()
-                if self.rank == 0
-                else None
-            )
+            if self.rank == 0:
+                if is_prefill:
+                    complete_indices = [
+                        i for i, seq in enumerate(seqs) if seq.prefill_pos >= len(seq)
+                    ]
+                else:
+                    complete_indices = list(range(len(seqs)))
+                if len(complete_indices) == len(seqs):
+                    token_ids = self.sampler(
+                        logits,
+                        temperatures,
+                        recent_token_ids,
+                    ).tolist()
+                else:
+                    token_ids = [None] * len(seqs)
+                    if complete_indices:
+                        sel_logits = logits[complete_indices]
+                        sel_temps = temperatures[complete_indices]
+                        sel_recent = (
+                            recent_token_ids[complete_indices]
+                            if recent_token_ids is not None
+                            else None
+                        )
+                        sampled = self.sampler(
+                            sel_logits,
+                            sel_temps,
+                            sel_recent,
+                        ).tolist()
+                        for idx, tok in zip(complete_indices, sampled):
+                            token_ids[idx] = tok
+            else:
+                token_ids = None
             reset_context()
         return token_ids
 

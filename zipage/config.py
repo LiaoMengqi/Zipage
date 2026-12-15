@@ -88,6 +88,6 @@ class Config:
                 )
                 self.enable_prefix_cache = False
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
-        assert self.max_num_batched_tokens >= self.max_model_len
+        assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
         assert self.pooling_size % 2 == 1

@@ -23,8 +23,16 @@ class Sequence:
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
+        # Logical KV cache state:
+        # kv_len: number of KV entries currently stored (after compression).
+        # prefill_pos: number of original sequence tokens whose queries have
+        #   been prefilled (may exceed kv_len after compression).
+        self.kv_len = 0
+        self.prefill_pos = 0
+        self.prefill_chunk_len = 0
         self.num_cached_tokens = 0
         self.block_table = []
+        self.block_hashes = []
         self.new_block_table = []
         self.block_to_release = []
         self.require_compress = False
@@ -84,7 +92,6 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
-        self.num_cached_tokens += 1
         self.prefilled = True
         if self.num_completion_tokens==1:
             self.time_prefilled=time.time()
@@ -94,7 +101,11 @@ class Sequence:
             self.num_tokens,
             self.num_prompt_tokens,
             self.num_cached_tokens,
+            self.kv_len,
+            self.prefill_pos,
+            self.prefill_chunk_len,
             self.block_table,
+            self.block_hashes,
             self.prefilled,
             self.new_block_table,
             self.compressed,
@@ -107,7 +118,11 @@ class Sequence:
             self.num_tokens,
             self.num_prompt_tokens,
             self.num_cached_tokens,
+            self.kv_len,
+            self.prefill_pos,
+            self.prefill_chunk_len,
             self.block_table,
+            self.block_hashes,
             self.prefilled,
             self.new_block_table,
             self.compressed,

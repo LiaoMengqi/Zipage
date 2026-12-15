@@ -55,29 +55,78 @@ class Scheduler:
                     self._allocate_query_id(seq)
             self.running.extendleft(reversed(running_seqs))
         
-        # prefill
+        # prefill (chunked)
         prefilling_seqs = []
         num_batched_tokens = 0
+        max_pages = self.block_manager.max_blocks_per_seq
+        page_capacity = max_pages * self.block_size
         while self.waiting and len(prefilling_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
-            if num_batched_tokens + len(
-                seq
-            ) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
+            if seq.require_compress:
+                # A previous compression is still pending; wait for the engine.
                 break
+            # Match prefix-cache blocks once when the request starts.
+            if not seq.block_table and seq.kv_len == 0 and seq.prefill_pos == 0:
+                self.block_manager.try_allocate_prefix(seq)
+
+            total_len = len(seq)
+            remaining = total_len - seq.prefill_pos
+            if remaining <= 0:
+                # Fully covered by prefix cache; rewind one token so we still
+                # run a prefill step to produce logits for the next token.
+                seq.prefill_pos -= 1
+                seq.kv_len = min(seq.kv_len, seq.prefill_pos)
+                remaining = 1
+
             if len(self.free_query_ids) == 0:
                 if not self.enable_hybrid_engine:
                     break
                 if not self.can_decode_without_query_id(seq):
                     break
-            if len(self.free_query_ids) > 0:
+
+            budget = self.max_num_batched_tokens - num_batched_tokens
+            if budget <= 0:
+                break
+
+            need_compress = False
+            if seq.kv_len >= page_capacity:
+                # All max pages are full: compress before prefilling next chunk.
+                if not self.block_manager.may_compress(seq):
+                    break
+                need_compress = True
+                available_slots = page_capacity - (max_pages - 1) * self.block_size
+            else:
+                available_slots = page_capacity - seq.kv_len
+
+            chunk_len = min(remaining, budget, available_slots)
+            if chunk_len <= 0:
+                break
+
+            if not need_compress:
+                allocatable = (
+                    len(seq.block_table) + len(self.block_manager.free_block_ids)
+                ) * self.block_size - seq.kv_len
+                chunk_len = min(chunk_len, allocatable)
+                if chunk_len <= 0:
+                    break
+                if not self.block_manager.ensure_prefill_blocks(
+                    seq, seq.kv_len + chunk_len
+                ):
+                    break
+
+            if seq.query_id == -1 and len(self.free_query_ids) > 0:
                 self._allocate_query_id(seq)
-            self.block_manager.allocate(seq)
+
+            seq.prefill_chunk_len = chunk_len
+            is_final = seq.prefill_pos + chunk_len >= total_len
             seq.status = SequenceStatus.RUNNING
-            self.waiting.popleft()
-            self.running.append(seq)
-            if not seq.num_cached_tokens == len(seq):
-                num_batched_tokens += len(seq) - seq.num_cached_tokens
-                prefilling_seqs.append(seq)
+            if is_final:
+                self.waiting.popleft()
+                self.running.append(seq)
+            num_batched_tokens += chunk_len
+            prefilling_seqs.append(seq)
+            if not is_final:
+                break
         if prefilling_seqs:
             return prefilling_seqs, True
 
@@ -151,17 +200,22 @@ class Scheduler:
                 self.block_manager.deallocate_block_to_release(seq)
                 seq.block_table = seq.new_block_table
                 seq.new_block_table = []
-                seq.num_cached_tokens = (len(seq.block_table) - 1) * self.block_size + 1
+                # Compression keeps block_size * (max_blocks_per_seq - 1)
+                # tokens in the first blocks, leaving the last page active.
+                seq.kv_len = (len(seq.block_table) - 1) * self.block_size
+                seq.num_cached_tokens = seq.kv_len
+                seq.block_hashes = [-1] * len(seq.block_table)
                 seq.compressed = True
                 seq.require_compress = False
             if token_ids is not None:
                 token_id = token_ids.pop(0)
-                seq.append_token(token_id)
-                if (
-                    not seq.ignore_eos and token_id == self.eos
-                ) or seq.num_completion_tokens == seq.max_tokens:
-                    seq.time_finished = time.time()
-                    seq.status = SequenceStatus.FINISHED
-                    self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
-                    self._deallocate_query_id(seq)
+                if token_id is not None:
+                    seq.append_token(token_id)
+                    if (
+                        not seq.ignore_eos and token_id == self.eos
+                    ) or seq.num_completion_tokens == seq.max_tokens:
+                        seq.time_finished = time.time()
+                        seq.status = SequenceStatus.FINISHED
+                        self.block_manager.deallocate(seq)
+                        self.running.remove(seq)
+                        self._deallocate_query_id(seq)

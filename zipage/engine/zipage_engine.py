@@ -101,19 +101,19 @@ class LLMEngine:
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
+        compress_seqs: list[Sequence] = []
+        for seq in seqs:
+            if seq.require_compress:
+                compress_seqs.append(seq)
+        if compress_seqs:
+            start_time = perf_counter()
+            self.model_runner.call("compress", compress_seqs)
+            self.scheduler.postprocess(compress_seqs)
+            end_time = perf_counter()
+            self.time_record["compress"] = end_time - start_time
+            self.time_record["compress_sum"] += end_time - start_time
+        self.time_record["compress_reqs"] = len(compress_seqs)
         if not is_prefill:
-            compress_seqs: list[Sequence] = []
-            for seq in seqs:
-                if seq.require_compress:
-                    compress_seqs.append(seq)
-            if compress_seqs:
-                start_time = perf_counter()
-                self.model_runner.call("compress", compress_seqs)
-                self.scheduler.postprocess(compress_seqs)
-                end_time = perf_counter()
-                self.time_record["compress"] = end_time - start_time
-                self.time_record["compress_sum"] += end_time - start_time
-            self.time_record["compress_reqs"] = len(compress_seqs)
             self.time_record["decode_reqs"] = len(seqs)
         start_time = perf_counter()
         token_ids = self.model_runner.call("run", seqs, is_prefill)
@@ -136,7 +136,9 @@ class LLMEngine:
         ]
         if outputs and hasattr(self.model_runner, "free_request_states"):
             self.model_runner.free_request_states([o[0] for o in outputs])
-        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
+        num_tokens = (
+            sum(seq.prefill_chunk_len for seq in seqs) if is_prefill else -len(seqs)
+        )
         return outputs, num_tokens
 
     def async_step(self):
@@ -146,19 +148,39 @@ class LLMEngine:
         compress_seqs: list[Sequence] = []
         run_seqs: list[Sequence] = []
         max_compress_blocks = 1
-        for seq in seqs:
-            if seq.require_compress:
-                max_compress_blocks = max(max_compress_blocks, len(seq.block_table))
-                compress_seqs.append(seq)
-            else:
-                run_seqs.append(seq)
+        if is_prefill:
+            # Prefill chunks need the compressed KV before the same step's
+            # forward, so run any required compression synchronously.
+            for seq in seqs:
+                if seq.require_compress:
+                    compress_seqs.append(seq)
+            if compress_seqs:
+                if self.compress_future is not None:
+                    self.compress_future.result()
+                    self.compress_future = None
+                    self.compress_task_event.clear()
+                start_time = perf_counter()
+                self.model_runner.call("compress", compress_seqs)
+                end_time = perf_counter()
+                self.time_record["compress"] = end_time - start_time
+                self.time_record["compress_sum"] += end_time - start_time
+                self.scheduler.postprocess(compress_seqs)
+            run_seqs = seqs
+            self.time_record["compress_reqs"] = len(compress_seqs)
+        else:
+            for seq in seqs:
+                if seq.require_compress:
+                    max_compress_blocks = max(max_compress_blocks, len(seq.block_table))
+                    compress_seqs.append(seq)
+                else:
+                    run_seqs.append(seq)
             self.time_record["compress_reqs"] = len(compress_seqs)
             self.time_record["decode_reqs"] = len(run_seqs)
 
-        if compress_seqs and compress_task_completed:
-            self.compress_task_event.set()
-            compress_concurrency = max(self.max_compress_blocks//max_compress_blocks, 1)
-            self.compress_future = self.executor.submit(self._compress_task, compress_seqs[:compress_concurrency])
+            if compress_seqs and compress_task_completed:
+                self.compress_task_event.set()
+                compress_concurrency = max(self.max_compress_blocks//max_compress_blocks, 1)
+                self.compress_future = self.executor.submit(self._compress_task, compress_seqs[:compress_concurrency])
 
         start_time = perf_counter()
         self.run_future = (
@@ -189,7 +211,11 @@ class LLMEngine:
         ]
         if outputs and hasattr(self.model_runner, "free_request_states"):
             self.model_runner.free_request_states([o[0] for o in outputs])
-        num_tokens = sum(len(seq) for seq in run_seqs) if is_prefill else -len(run_seqs)
+        num_tokens = (
+            sum(seq.prefill_chunk_len for seq in run_seqs)
+            if is_prefill
+            else -len(run_seqs)
+        )
         return outputs, num_tokens
 
     def is_finished(self):

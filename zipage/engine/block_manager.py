@@ -76,7 +76,42 @@ class BlockManager:
     def can_allocate(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= seq.num_blocks
 
+    def _register_block_hash(self, seq: Sequence, block_idx: int):
+        if not self.enable_prefix_cache or seq.compressed:
+            return
+        if block_idx < 0 or block_idx >= len(seq.block_table):
+            return
+        if block_idx < len(seq.block_hashes) and seq.block_hashes[block_idx] != -1:
+            return
+        if block_idx > 0 and (
+            block_idx - 1 >= len(seq.block_hashes)
+            or seq.block_hashes[block_idx - 1] == -1
+        ):
+            self._register_block_hash(seq, block_idx - 1)
+        prev_hash = (
+            seq.block_hashes[block_idx - 1]
+            if block_idx > 0
+            and block_idx - 1 < len(seq.block_hashes)
+            and seq.block_hashes[block_idx - 1] != -1
+            else -1
+        )
+        if block_idx > 0 and prev_hash == -1:
+            return
+        start = block_idx * self.block_size
+        token_ids = seq.token_ids[start : start + self.block_size]
+        if len(token_ids) != self.block_size:
+            return
+        h = self.compute_hash(token_ids, prev_hash)
+        while len(seq.block_hashes) <= block_idx:
+            seq.block_hashes.append(-1)
+        seq.block_hashes[block_idx] = h
+        block_id = seq.block_table[block_idx]
+        self.blocks[block_id].update(h, token_ids)
+        self.hash_to_block_id[h] = block_id
+
     def allocate(self, seq: Sequence):
+        # Legacy upfront allocator (non-chunked). Prefer try_allocate_prefix +
+        # ensure_prefill_blocks for chunked prefill.
         assert not seq.block_table
         h = -1
         cache_miss = False
@@ -102,6 +137,8 @@ class BlockManager:
                 block = self._allocate_block(block_id)
             else:
                 seq.num_cached_tokens += self.block_size
+                seq.kv_len += self.block_size
+                seq.prefill_pos += self.block_size
                 if block_id in self.used_block_ids:
                     block = self.blocks[block_id]
                     block.ref_count += 1
@@ -111,6 +148,75 @@ class BlockManager:
                 block.update(h, token_ids)
                 self.hash_to_block_id[h] = block_id
             seq.block_table.append(block_id)
+            seq.block_hashes.append(h)
+
+    def try_allocate_prefix(self, seq: Sequence):
+        """Match and attach as many leading full prompt blocks as possible.
+
+        Used when a sequence enters chunked prefill. Matched blocks are added
+        to the sequence block table and advance prefill_pos/kv_len.
+        """
+        if (
+            not self.enable_prefix_cache
+            or seq.block_table
+            or seq.prefill_pos != 0
+            or seq.kv_len != 0
+        ):
+            return
+        h = -1
+        for i in range(seq.num_blocks):
+            if len(seq.block_table) >= self.max_blocks_per_seq:
+                break
+            # Never share the final full block; the caller still needs to run
+            # its queries to obtain logits for the next token.
+            if i == seq.num_blocks - 1:
+                break
+            token_ids = seq.block(i)
+            if len(token_ids) != self.block_size:
+                break
+            h = self.compute_hash(token_ids, h)
+            block_id = self.hash_to_block_id.get(h, -1)
+            may_save_query = (
+                i == seq.num_blocks - 1 and seq.num_blocks >= self.max_blocks_per_seq
+            )
+            if (
+                block_id == -1
+                or self.blocks[block_id].token_ids != token_ids
+                or may_save_query
+            ):
+                break
+            if block_id in self.used_block_ids:
+                block = self.blocks[block_id]
+                block.ref_count += 1
+            else:
+                if block_id not in self.free_block_ids:
+                    break
+                block = self._allocate_block(block_id)
+            block.update(h, token_ids)
+            seq.block_table.append(block_id)
+            seq.block_hashes.append(h)
+            seq.kv_len += self.block_size
+            seq.prefill_pos += self.block_size
+            seq.num_cached_tokens = seq.kv_len
+
+    def ensure_prefill_blocks(self, seq: Sequence, target_kv_len: int) -> bool:
+        """Incrementally allocate blocks needed for target_kv_len cached tokens."""
+        needed_blocks = (target_kv_len + self.block_size - 1) // self.block_size
+        if needed_blocks > self.max_blocks_per_seq:
+            return False
+        while len(seq.block_table) < needed_blocks:
+            if not self.free_block_ids:
+                return False
+            block_id = self.free_block_ids[0]
+            self._allocate_block(block_id)
+            seq.block_table.append(block_id)
+            seq.block_hashes.append(-1)
+            idx = len(seq.block_table) - 1
+            # Register hashes for full blocks as soon as their token ids are
+            # available (matching the old upfront allocate behaviour).
+            for j in range(max(0, idx - 1), idx + 1):
+                self._register_block_hash(seq, j)
+        return True
 
     def deallocate_blocks(self, block_ids: list[int]):
         for block_id in block_ids:
@@ -119,8 +225,12 @@ class BlockManager:
     def deallocate(self, seq: Sequence):
         self.deallocate_blocks(reversed(seq.block_table))
         seq.num_cached_tokens = 0
+        seq.kv_len = 0
+        seq.prefill_pos = 0
+        seq.prefill_chunk_len = 0
         seq.prefilled = False
         seq.block_table.clear()
+        seq.block_hashes.clear()
 
     def deallocate_block_to_release(self, seq: Sequence):
         self.deallocate_blocks(reversed(seq.block_to_release))
@@ -173,38 +283,32 @@ class BlockManager:
             # asynchronous compression not finished, this step's compression will be skipped
             return True
         block_table = seq.block_table
-        if len(seq) % self.block_size == 1 and (
-            seq.num_cached_tokens > self.block_size * len(block_table)
-        ):
-            if len(block_table) < self.max_blocks_per_seq:
-                if not len(self.free_block_ids) > 0:
-                    return False
-            else:
-                return self.may_compress(seq)
-        return True
+        block_idx = seq.kv_len // self.block_size
+        if block_idx < len(block_table):
+            return True
+        if len(block_table) < self.max_blocks_per_seq:
+            return len(self.free_block_ids) > 0
+        return self.may_compress(seq)
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        block_idx = seq.kv_len // self.block_size
+        if block_idx < len(seq.block_table):
+            return True
+        if len(seq.block_table) < self.max_blocks_per_seq:
+            return len(self.free_block_ids) > 0
+        return False
 
     def may_append(self, seq: Sequence):
         if seq.require_compress:
             return
         block_table = seq.block_table
-        last_block = self.blocks[block_table[-1]]
-        if len(seq) % self.block_size == 1 and (
-            seq.num_cached_tokens > self.block_size * len(seq.block_table)
-        ):
+        block_idx = seq.kv_len // self.block_size
+        if block_idx >= len(block_table):
             block_id = self.free_block_ids[0]
             self._allocate_block(block_id)
             seq.block_table.append(block_id)
-        elif len(seq) % self.block_size == 0:
-            if not seq.compressed:
-                token_ids = seq.block(seq.num_blocks - 1)
-                prefix = (
-                    self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
-                )
-                h = self.compute_hash(token_ids, prefix)
-                last_block.update(h, token_ids)
-                self.hash_to_block_id[h] = last_block.block_id
-        else:
-            assert last_block.hash == -1
+            seq.block_hashes.append(-1)
+            if block_idx > 0:
+                self._register_block_hash(seq, block_idx - 1)
+        elif seq.kv_len % self.block_size == 0 and block_idx > 0:
+            self._register_block_hash(seq, block_idx - 1)
