@@ -5,12 +5,22 @@
 
 # Zipage
 
-A high-concurrency LLM offline inference engine based on PagedAttention and KV cache compression.
+Zipage is a high-concurrency LLM inference engine built on PagedAttention and on-the-fly KV cache compression. It keeps per-request KV memory bounded by compressing the cache when allocated pages are full, while supporting chunked prefilling, dynamic context-proportional KV budgets, persistent multi-turn sessions, asynchronous compression, prefix caching, and tensor parallelism. Zipage serves both standard Transformer models and hybrid linear-attention models (via `flash-linear-attention`), and provides an online streaming engine, an OpenAI-compatible server example, and the `zipage-chat` terminal client.
+
+## News
+
+- **2026-12-16**: Added online engine, persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, `zipage-chat` CLI, kernel optimizations, and tests.
+- **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
 ## Key Features
 
-* **High Concurrency** - This project builds on PagedAttention and supports KV cache compression. The memory required for each request remains **constant**, thereby sustaining high concurrency.
-* **Optimization Suite** - Asynchronous decoding and compression, Prefix caching, Tensor Parallelism, etc.
+* **Bounded KV Memory** - PagedAttention with on-the-fly KV cache compression keeps per-request memory bounded; compression triggers automatically when allocated pages are full.
+* **Dynamic KV Budgets** - Per-request page budgets can be proportional to actual context length with a configurable ratio and minimum page count.
+* **Chunked Prefilling** - Long prompts are prefilled in chunks, with compression performed before continuing when all allocated pages are full.
+* **Persistent Multi-turn Sessions** - Reuse compressed KV cache and hybrid recurrent state across turns by suffix-prefilling only the new user tokens.
+* **Online & Offline Serving** - Streaming `add_request` / `abort` APIs, background serving loop, OpenAI-compatible SSE server example, and the `zipage-chat` terminal client.
+* **Hybrid Model Support** - Standard Transformer models plus Qwen3.5 / MiniCPM-V hybrid linear-attention models via `flash-linear-attention` GatedDeltaNet kernels.
+* **Optimized Compression Suite** - Fused attention-score reduction, lightning redundancy scoring, parallelized KV compaction, configurable compression scoring, prefix caching, asynchronous compression, and tensor parallelism.
 
 Supported models
 - Qwen2 / Qwen3 / Llama causal LM checkpoints (e.g. Qwen3-0.6B, MiniCPM5-1B)
@@ -20,20 +30,6 @@ Supported models
 Note: hybrid linear-attention models (Qwen3.5 / MiniCPM-V-4.7) run the
 GatedDeltaNet layers through `flash-linear-attention`, require `tensor_parallel_size=1`,
 `enforce_eager=True`, and disable prefix caching. Vision inputs are not supported yet.
-
-TODO
-- [x] Online engine (streaming request API + OpenAI-compatible example server).
-- [x] Support chunked prefilling (compress KV once all pages are full before the next prefill chunk).
-- [ ] Adaptive KV cache budget.
-- [ ] More sampling algorithms.
-- [ ] Support more models, including VLM.
-
-
-## Experiment Overview
-
-<p align="center">
-<img width="500" src="assets/tps_cmp_exp.png">
-</p>
 
 While achieving over 95% of the performance of vLLM, Zipage more than doubled its TPS.
 
@@ -69,7 +65,7 @@ pip install "flash-attn>=2.6.0" --no-build-isolation
 Install
 
 ```
-git clone https://xxx.git
+git clone https://github.com/LiaoMengqi/Zipage.git
 cd zipage
 pip install -e .
 ```
@@ -182,20 +178,6 @@ zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
 - In-chat commands: `/clear` resets the session, `/help`, `/exit` or `/quit`.
 - Run `zipage-chat --help` for all options.
 
-## Benchmark
-
-Inference on math benchmark (AMC 23, AIME 24, GSM8K)
-
-```shell
-bash scripts/mathbench.sh
-```
-
-Inference on LongBench
-
-```shell
-python examples/longbench_process.py
-bash scripts/longbench.sh
-```
 ## Citation
 
 If you use Zipage for your research, please cite our paper:
