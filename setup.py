@@ -25,6 +25,7 @@ setup(
         "transformers>=5.18.0",
         "safetensors>=0.4.0",
         "flash-attn>=2.6.0",
+        "flash-linear-attention>=0.6.1",
         "datasets",
         "tqdm",
         "torchvision",

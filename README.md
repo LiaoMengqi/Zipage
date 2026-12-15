@@ -17,13 +17,13 @@ Supported models
 - Qwen3.5 text backbone (e.g. Qwen3.5-0.8B, text-only; vision/MTP weights skipped)
 - MiniCPM-V-4.7 text backbone (e.g. MiniCPM-V-4.7-1B, text-only; vision weights skipped)
 
-Note: hybrid linear-attention models (Qwen3.5 / MiniCPM-V-4.7) currently run the
-GatedDeltaNet layers with a pure-PyTorch fallback, require `tensor_parallel_size=1`,
+Note: hybrid linear-attention models (Qwen3.5 / MiniCPM-V-4.7) run the
+GatedDeltaNet layers through `flash-linear-attention`, require `tensor_parallel_size=1`,
 `enforce_eager=True`, and disable prefix caching. Vision inputs are not supported yet.
 
 TODO
 - [ ] Online engine.
-- [ ] Support chunked prefilling.
+- [x] Support chunked prefilling (compress KV once all pages are full before the next prefill chunk).
 - [ ] Adaptive KV cache budget.
 - [ ] More sampling algorithms.
 - [ ] Support more models, including VLM.
@@ -48,10 +48,11 @@ Environment
 - Triton >= 3.9.0 (compression kernels were updated for Triton 3.9, which removed `make_block_ptr`)
 - transformers >= 5.18.0 (required for `qwen3_5` / `minicpmv4_7` configs; tested: 5.26.0)
 - flash-attn >= 2.6.0 (tested: 2.8.3.post2), safetensors >= 0.4.0
-- `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones run with a pure-PyTorch
-  GatedDeltaNet fallback; no `flash-linear-attention` installation is required.
-  They currently require `tensor_parallel_size=1`, `enforce_eager=True`, and
-  prefix caching is automatically disabled.
+- flash-linear-attention >= 0.6.1 (required for the GatedDeltaNet layers in
+  `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones)
+- `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones currently require
+  `tensor_parallel_size=1`, `enforce_eager=True`, and prefix caching is
+  automatically disabled.
 
 ```
 conda create --name zipage python=3.12
@@ -61,6 +62,7 @@ conda activate zipage
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 
 pip install "triton>=3.9.0" "transformers>=5.18.0" "safetensors>=0.4.0"
+pip install "flash-linear-attention>=0.6.1"
 pip install "flash-attn>=2.6.0" --no-build-isolation
 ```
 

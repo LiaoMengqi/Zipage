@@ -15,7 +15,10 @@ from torch import nn
 from zipage.layers.attention import Attention
 from zipage.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 from zipage.utils.context import get_context
-from .gated_delta import chunk_gated_delta_rule, recurrent_gated_delta_rule_step
+from fla.ops.gated_delta_rule import (
+    chunk_gated_delta_rule,
+    fused_recurrent_gated_delta_rule,
+)
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -260,15 +263,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
         core_attn_out, new_state = chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            initial_state=state["recurrent"],
+            q=query.unsqueeze(0),
+            k=key.unsqueeze(0),
+            v=value.unsqueeze(0),
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            initial_state=state["recurrent"].unsqueeze(0),
             output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
         )
-        state["recurrent"] = new_state
+        core_attn_out = core_attn_out.squeeze(0)
+        state["recurrent"] = new_state.squeeze(0)
         core = core_attn_out.reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
@@ -317,9 +322,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
         rec_stack = torch.stack([s["recurrent"] for s in states], dim=0)
-        out, new_rec = recurrent_gated_delta_rule_step(
-            query, key, value, g, beta, rec_stack
+        out, new_rec = fused_recurrent_gated_delta_rule(
+            q=query.unsqueeze(1),
+            k=key.unsqueeze(1),
+            v=value.unsqueeze(1),
+            g=g.unsqueeze(1),
+            beta=beta.unsqueeze(1),
+            initial_state=rec_stack,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
         )
+        out = out.squeeze(1)
         for i, s in enumerate(states):
             s["recurrent"] = new_rec[i]
         core = self.norm(
