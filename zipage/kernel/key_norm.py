@@ -40,25 +40,26 @@ def norm_kernel(
         if block_id < 0:
             block_id = -block_id - 2
         offs_s = tl.arange(0, BLOCK_S)
-        offs_d = tl.arange(0, BLOCK_D)
-        dmask = offs_d < head_dim
         for block_offset in range(0, block_size, BLOCK_S):
             rows = block_offset + offs_s
             rm = rows < block_size
-            key = tl.load(
-                key_cache_ptr
-                + block_id * stride_kb
-                + head_idx * stride_kh
-                + layer_id * stride_ky
-                + rows[:, None] * stride_kl
-                + offs_d[None, :] * stride_kd,
-                mask=rm[:, None] & dmask[None, :],
-                other=0.0,
-            )
-            raw_dtype = key.dtype
-            key = key.to(tl.float32)
-            norm_val = tl.sqrt(tl.sum(key * key, axis=1))
-            norm_val = tl.maximum(norm_val, norm_epsilon).to(raw_dtype)
+            sq_sum = tl.zeros((BLOCK_S,), dtype=tl.float32)
+            for d_offset in range(0, head_dim, BLOCK_D):
+                offs_d = d_offset + tl.arange(0, BLOCK_D)
+                dmask = offs_d < head_dim
+                key = tl.load(
+                    key_cache_ptr
+                    + block_id * stride_kb
+                    + head_idx * stride_kh
+                    + layer_id * stride_ky
+                    + rows[:, None] * stride_kl
+                    + offs_d[None, :] * stride_kd,
+                    mask=rm[:, None] & dmask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                sq_sum += tl.sum(key * key, axis=1)
+            norm_val = tl.sqrt(sq_sum)
+            norm_val = tl.maximum(norm_val, norm_epsilon)
             tl.store(
                 key_norm_ptr
                 + batch_idx * stride_nz
@@ -66,7 +67,7 @@ def norm_kernel(
                 + block_idx * stride_nb
                 + layer_id * stride_ny
                 + rows * stride_nl,
-                norm_val,
+                norm_val.to(key_norm_ptr.dtype.element_ty),
                 mask=rm,
             )
 
@@ -85,11 +86,11 @@ def key_norm(
     Returns:
         key_norm: (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq , block_size)
     """
-    BLOCK_S = 256
+    BLOCK_S = 64
+    BLOCK_D = 64
 
     num_layers, _, block_size, num_kv_heads, head_dim = key_cache.shape
     batch_size, max_num_blocks_per_seq = block_table.shape
-    BLOCK_D = get_padded_headsize(head_dim)
 
     key_norm = torch.full(
         (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq, block_size),
@@ -113,6 +114,6 @@ def key_norm(
         batch_size=batch_size,
         head_dim=head_dim,
         norm_epsilon=norm_epsilon,
-        num_warps=1,
+        num_warps=4,
     )
     return key_norm

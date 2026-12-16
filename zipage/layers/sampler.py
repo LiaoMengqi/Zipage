@@ -2,6 +2,8 @@ import torch
 from torch import nn
 from transformers.generation.logits_process import RepetitionPenaltyLogitsProcessor
 
+from zipage.kernel.sampling import sample_logits
+
 
 class Sampler(nn.Module):
 
@@ -13,6 +15,7 @@ class Sampler(nn.Module):
             )
         else:
             self.repetition_penalty_processor = None
+        self._seed = 1
 
     @torch.compile
     def calculate_probs(self, logits: torch.Tensor, temperatures: torch.Tensor):
@@ -44,6 +47,9 @@ class Sampler(nn.Module):
         if past_tokens is not None and self.repetition_penalty_processor is not None:
             if past_tokens.numel() > 0:
                 logits = self.repetition_penalty_processor(past_tokens, logits)
+        if logits.is_cuda:
+            self._seed = (self._seed * 1103515245 + 12345) & 0x7FFFFFFF
+            return sample_logits(logits, temperatures, seed=self._seed)
         probs = self.calculate_probs(logits, temperatures)
         sample_tokens = self.sample(probs)
         return sample_tokens

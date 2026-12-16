@@ -8,6 +8,8 @@ part for text generation; vision towers / MTP weights are skipped at load.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -19,6 +21,90 @@ from fla.ops.gated_delta_rule import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
 )
+from zipage.kernel.rms_norm import (
+    gated_rms_norm,
+    zero_centered_rms_norm,
+)
+from zipage.kernel.rotary import partial_rotary
+from zipage.kernel.swiglu import swiglu
+from zipage.kernel.conv_state import causal_conv1d_state_silu
+from zipage.kernel.conv_verify import causal_conv1d_verify
+from zipage.kernel.gdn_verify import gdn_verify
+from zipage.kernel.fp8_linear import fp8_linear, quantize_weight_fp8
+
+
+class _FusedLinear(nn.Module):
+    """Single Linear holding concatenated checkpoint projections."""
+
+    def __init__(self, in_features: int, shard_sizes: list[tuple[str, int]]):
+        super().__init__()
+        self._ranges: dict[str, tuple[int, int]] = {}
+        offset = 0
+        for shard_id, size in shard_sizes:
+            self._ranges[shard_id] = (offset, offset + size)
+            offset += size
+        self.in_features = in_features
+        self.out_features = offset
+        self.weight = nn.Parameter(torch.empty(offset, in_features))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        self.weight.weight_loader = self.weight_loader
+        self.fp8 = False
+        self.register_buffer("weight_scale", None, persistent=False)
+
+    def to_fp8(self):
+        if self.fp8:
+            return
+        wq, scale = quantize_weight_fp8(self.weight.data)
+        self.weight = nn.Parameter(wq, requires_grad=False)
+        self.weight_scale = scale
+        self.fp8 = True
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, shard_id):
+        start, end = self._ranges[shard_id]
+        if loaded_weight.shape[0] != end - start:
+            raise ValueError(
+                f"shard {shard_id!r} expected rows {end - start}, "
+                f"got {loaded_weight.shape[0]}"
+            )
+        param.data[start:end].copy_(loaded_weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fp8:
+            return fp8_linear(x, self.weight, self.weight_scale)
+        return F.linear(x, self.weight)
+
+
+class _FP8Linear(nn.Module):
+    """Drop-in replacement for bias-free nn.Linear with FP8 weights."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        if linear.bias is not None:
+            raise ValueError("FP8 linear conversion requires bias=False")
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+        wq, scale = quantize_weight_fp8(linear.weight.data)
+        self.weight = nn.Parameter(wq, requires_grad=False)
+        self.register_buffer("weight_scale", scale, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return fp8_linear(x, self.weight, self.weight_scale)
+
+
+def convert_qwen35_model_to_fp8(model: nn.Module) -> nn.Module:
+    """Convert Qwen3.5 linear layers to FP8 in place, keeping norms/embeddings BF16."""
+
+    def _convert(module: nn.Module):
+        for name, child in list(module.named_children()):
+            if isinstance(child, _FusedLinear):
+                child.to_fp8()
+            elif type(child) is nn.Linear:
+                setattr(module, name, _FP8Linear(child))
+            else:
+                _convert(child)
+
+    _convert(model)
+    return model
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -29,22 +115,8 @@ class Qwen3_5RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm_weight(self, x: torch.Tensor) -> torch.Tensor:
-        orig_dtype = x.dtype
-        xf = x.float()
-        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-        xf = xf * (1.0 + self.weight.float())
-        return xf.to(orig_dtype)
-
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
-        if residual is None:
-            return self._norm_weight(x)
-        orig_dtype = x.dtype
-        summed = x.float().add_(residual.float())
-        residual_out = summed.to(orig_dtype)
-        normed = summed * torch.rsqrt(summed.pow(2).mean(-1, keepdim=True) + self.eps)
-        normed = normed * (1.0 + self.weight.float())
-        return normed.to(orig_dtype), residual_out
+        return zero_centered_rms_norm(x, self.weight, self.eps, residual)
 
 
 class Qwen3_5RMSNormGated(nn.Module):
@@ -54,13 +126,9 @@ class Qwen3_5RMSNormGated(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        h = hidden_states.to(torch.float32)
-        variance = h.pow(2).mean(-1, keepdim=True)
-        h = h * torch.rsqrt(variance + self.variance_epsilon)
-        h = self.weight * h.to(input_dtype)
-        h = h * F.silu(gate.to(torch.float32))
-        return h.to(input_dtype)
+        return gated_rms_norm(
+            hidden_states, gate, self.weight, self.variance_epsilon
+        )
 
 
 class Qwen3_5RotaryEmbedding(nn.Module):
@@ -119,14 +187,15 @@ class Qwen3_5Attention(nn.Module):
         self.scaling = self.head_dim ** -0.5
         bias = bool(getattr(config, "attention_bias", False))
 
-        self.q_proj = nn.Linear(
-            config.hidden_size, self.num_heads * self.head_dim * 2, bias=bias
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias
+        if bias:
+            raise ValueError("Qwen3.5 fused projection assumes attention_bias=False")
+        self.qkv_proj = _FusedLinear(
+            config.hidden_size,
+            [
+                ("q", self.num_heads * self.head_dim * 2),
+                ("k", self.num_kv_heads * self.head_dim),
+                ("v", self.num_kv_heads * self.head_dim),
+            ],
         )
         self.o_proj = nn.Linear(
             self.num_heads * self.head_dim, config.hidden_size, bias=bias
@@ -139,16 +208,14 @@ class Qwen3_5Attention(nn.Module):
 
     def forward_attention(self, positions, hidden_states, rotary):
         n_tokens = hidden_states.shape[0]
-        q_gate = self.q_proj(hidden_states).view(
-            n_tokens, self.num_heads, 2 * self.head_dim
-        )
+        qkv = self.qkv_proj(hidden_states)
+        q_size = self.num_heads * self.head_dim * 2
+        kv_size = self.num_kv_heads * self.head_dim
+        q_gate, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
+        q_gate = q_gate.reshape(n_tokens, self.num_heads, 2 * self.head_dim)
         q, gate = q_gate[:, :, : self.head_dim], q_gate[:, :, self.head_dim :]
-        k = self.k_proj(hidden_states).view(
-            n_tokens, self.num_kv_heads, self.head_dim
-        )
-        v = self.v_proj(hidden_states).view(
-            n_tokens, self.num_kv_heads, self.head_dim
-        )
+        k = k.reshape(n_tokens, self.num_kv_heads, self.head_dim)
+        v = v.reshape(n_tokens, self.num_kv_heads, self.head_dim)
         q = self.q_norm(q)
         k = self.k_norm(k)
         if isinstance(rotary, tuple):
@@ -158,7 +225,8 @@ class Qwen3_5Attention(nn.Module):
                 sin = sin.to(q.dtype)
         else:
             cos, sin = rotary(positions, q.dtype)
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        q = partial_rotary(q, cos, sin)
+        k = partial_rotary(k, cos, sin)
         o = self.attn(q, k, v)
         o = o.reshape(n_tokens, self.num_heads * self.head_dim)
         o = o * torch.sigmoid(gate.reshape(n_tokens, -1))
@@ -194,19 +262,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.head_v_dim, eps=config.rms_norm_eps
         )
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
-        self.in_proj_qkv = nn.Linear(
-            self.hidden_size, self.conv_dim, bias=False
-        )
-        self.in_proj_z = nn.Linear(
-            self.hidden_size, self.value_dim, bias=False
-        )
-        self.in_proj_b = nn.Linear(
-            self.hidden_size, self.num_v_heads, bias=False
-        )
-        self.in_proj_a = nn.Linear(
-            self.hidden_size, self.num_v_heads, bias=False
+        self.in_proj = _FusedLinear(
+            self.hidden_size,
+            [
+                ("qkv", self.conv_dim),
+                ("z", self.value_dim),
+                ("b", self.num_v_heads),
+                ("a", self.num_v_heads),
+            ],
         )
         self._states: dict[int, dict] = {}
+
+    def _project_inputs(self, hidden_states):
+        proj = self.in_proj(hidden_states)
+        mixed_qkv, z, b, a = torch.split(
+            proj,
+            [self.conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads],
+            dim=-1,
+        )
+        return (
+            mixed_qkv.contiguous(),
+            z,
+            b.contiguous(),
+            a.contiguous(),
+        )
 
     def _init_state(self, request_id: int, device, dtype):
         state = self._states.get(request_id)
@@ -233,14 +312,56 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         for rid in request_ids:
             self._states.pop(rid, None)
 
+    def graph_init_states(self, slot_ids, device, dtype):
+        for sid in slot_ids:
+            state = self._init_state(sid, device, dtype)
+            state["conv"].zero_()
+            state["recurrent"].zero_()
+
+    def graph_copy_in(self, request_ids, slot_ids):
+        conv_dst, conv_src = [], []
+        rec_dst, rec_src = [], []
+        for rid, sid in zip(request_ids, slot_ids):
+            dst = self._states[sid]
+            src = self._init_state(rid, dst["conv"].device, dst["conv"].dtype)
+            conv_dst.append(dst["conv"])
+            conv_src.append(src["conv"])
+            rec_dst.append(dst["recurrent"])
+            rec_src.append(src["recurrent"])
+        if conv_dst:
+            if conv_dst[0].is_cuda:
+                torch._foreach_copy_(conv_dst, conv_src)
+                torch._foreach_copy_(rec_dst, rec_src)
+            else:
+                for d, s in zip(conv_dst, conv_src):
+                    d.copy_(s)
+                for d, s in zip(rec_dst, rec_src):
+                    d.copy_(s)
+
+    def graph_copy_out(self, slot_ids, request_ids):
+        conv_dst, conv_src = [], []
+        rec_dst, rec_src = [], []
+        for sid, rid in zip(slot_ids, request_ids):
+            src = self._states[sid]
+            dst = self._init_state(rid, src["conv"].device, src["conv"].dtype)
+            conv_dst.append(dst["conv"])
+            conv_src.append(src["conv"])
+            rec_dst.append(dst["recurrent"])
+            rec_src.append(src["recurrent"])
+        if conv_dst:
+            if conv_dst[0].is_cuda:
+                torch._foreach_copy_(conv_dst, conv_src)
+                torch._foreach_copy_(rec_dst, rec_src)
+            else:
+                for d, s in zip(conv_dst, conv_src):
+                    d.copy_(s)
+                for d, s in zip(rec_dst, rec_src):
+                    d.copy_(s)
+
     def _linear_attn_prefill_seq(self, hidden_states, request_id):
         state = self._init_state(request_id, hidden_states.device, hidden_states.dtype)
-        mixed_qkv = self.in_proj_qkv(hidden_states)      # [L, conv_dim]
-        z = self.in_proj_z(hidden_states).reshape(
-            -1, self.num_v_heads, self.head_v_dim
-        )
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        mixed_qkv, z, b, a = self._project_inputs(hidden_states)
+        z = z.reshape(-1, self.num_v_heads, self.head_v_dim)
 
         k_state = self.conv_kernel_size - 1
         conv_state_t = state["conv"].transpose(0, 1)     # [k-1, conv_dim]
@@ -252,8 +373,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             groups=self.conv_dim,
         )[:, :, : mixed_qkv.shape[0]]
         if k_state > 0:
-            state["conv"] = x_in[-k_state:].transpose(0, 1).to(
-                state["conv"].dtype
+            state["conv"].copy_(
+                x_in[-k_state:].transpose(0, 1).to(state["conv"].dtype)
             )
         conv_out = conv_out.squeeze(0).transpose(0, 1)
         conv_out = F.silu(conv_out.to(mixed_qkv.dtype))
@@ -281,7 +402,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             use_beta_sigmoid_in_kernel=True,
         )
         core_attn_out = core_attn_out.squeeze(0)
-        state["recurrent"] = new_state.squeeze(0)
+        state["recurrent"].copy_(new_state.squeeze(0))
         core = core_attn_out.reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
@@ -289,12 +410,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _linear_attn_prefill_packed(self, hidden_states, cu_list, seq_ids):
         total = hidden_states.shape[0]
-        mixed_qkv = self.in_proj_qkv(hidden_states)
-        z = self.in_proj_z(hidden_states).reshape(
-            total, self.num_v_heads, self.head_v_dim
-        )
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        mixed_qkv, z, b, a = self._project_inputs(hidden_states)
+        z = z.reshape(total, self.num_v_heads, self.head_v_dim)
 
         k_state = self.conv_kernel_size - 1
         conv_outputs = []
@@ -313,8 +430,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     bias=None,
                     groups=self.conv_dim,
                 )[:, :, : chunk_qkv.shape[0]]
-                state["conv"] = x_in[-k_state:].transpose(0, 1).to(
-                    state["conv"].dtype
+                state["conv"].copy_(
+                    x_in[-k_state:].transpose(0, 1).to(state["conv"].dtype)
                 )
                 conv_out = conv_out.squeeze(0).transpose(0, 1)
             else:
@@ -357,7 +474,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             cu_seqlens=cu_seqlens,
         )
         for i, state in enumerate(states):
-            state["recurrent"] = new_states[i]
+            state["recurrent"].copy_(new_states[i])
         core = core_attn_out.squeeze(0).reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
@@ -365,35 +482,37 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _linear_attn_decode(self, hidden_states, seq_ids):
         batch = hidden_states.shape[0]
-        mixed_qkv = self.in_proj_qkv(hidden_states)      # [B, conv_dim]
-        z = self.in_proj_z(hidden_states).reshape(
-            batch, self.num_v_heads, self.head_v_dim
-        )
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        mixed_qkv, z, b, a = self._project_inputs(hidden_states)
+        z = z.reshape(batch, self.num_v_heads, self.head_v_dim)
         states = [
             self._init_state(rid, hidden_states.device, hidden_states.dtype)
             for rid in seq_ids
         ]
         k_state = self.conv_kernel_size - 1
         single = len(states) == 1
+        fused_conv = False
         if k_state > 0:
             if single:
-                conv_stack = states[0]["conv"].unsqueeze(0)
+                conv_out = torch.empty_like(mixed_qkv[0])
+                causal_conv1d_state_silu(
+                    states[0]["conv"],
+                    mixed_qkv[0],
+                    self.conv1d.weight[:, 0, :],
+                    conv_out,
+                )
+                conv_out = conv_out.unsqueeze(0)
+                fused_conv = True
             else:
                 conv_stack = torch.stack([s["conv"] for s in states], dim=0)
-            window = torch.cat(
-                [conv_stack, mixed_qkv.unsqueeze(-1)], dim=-1
-            ).to(self.conv1d.weight.dtype)              # [B, conv_dim, k]
-            conv_out = F.conv1d(
-                window, self.conv1d.weight, bias=None, groups=self.conv_dim
-            ).squeeze(-1)
-            new_conv = window[:, :, -k_state:]
-            if single:
-                states[0]["conv"] = new_conv[0].to(states[0]["conv"].dtype)
-            else:
+                window = torch.cat(
+                    [conv_stack, mixed_qkv.unsqueeze(-1)], dim=-1
+                ).to(self.conv1d.weight.dtype)          # [B, conv_dim, k]
+                conv_out = F.conv1d(
+                    window, self.conv1d.weight, bias=None, groups=self.conv_dim
+                ).squeeze(-1)
+                new_conv = window[:, :, -k_state:]
                 for i, s in enumerate(states):
-                    s["conv"] = new_conv[i].to(s["conv"].dtype)
+                    s["conv"].copy_(new_conv[i].to(s["conv"].dtype))
         else:
             conv_out = F.conv1d(
                 mixed_qkv.unsqueeze(-1).to(self.conv1d.weight.dtype),
@@ -401,7 +520,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 bias=None,
                 groups=self.conv_dim,
             ).squeeze(-1)
-        conv_out = F.silu(conv_out.to(mixed_qkv.dtype))
+        if not fused_conv:
+            conv_out = F.silu(conv_out.to(mixed_qkv.dtype))
+        else:
+            conv_out = conv_out.to(mixed_qkv.dtype)
         query, key, value = torch.split(
             conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
         )
@@ -428,15 +550,77 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         out = out.squeeze(1)
         if single:
-            states[0]["recurrent"] = new_rec[0]
+            states[0]["recurrent"].copy_(new_rec[0])
         else:
             for i, s in enumerate(states):
-                s["recurrent"] = new_rec[i]
+                s["recurrent"].copy_(new_rec[i])
         core = self.norm(
             out.reshape(-1, self.head_v_dim),
             z.reshape(-1, self.head_v_dim),
         ).reshape(batch, self.value_dim)
         return self.out_proj(core)
+
+    def _linear_attn_verify(self, hidden_states):
+        context = get_context()
+        bufs = context.verify_buffers
+        T = hidden_states.shape[0]
+        rid = context.seq_ids[0] if context.seq_ids else 0
+        state = self._init_state(rid, hidden_states.device, hidden_states.dtype)
+        # Keep projections as contiguous views: the strided verify kernels
+        # consume them directly and avoid extra copies.
+        proj = self.in_proj(hidden_states)
+        conv_dim = self.conv_dim
+        value_dim = self.value_dim
+        mixed_qkv = proj[:, :conv_dim]
+        z = proj[:, conv_dim : conv_dim + value_dim]
+        num_b = self.num_v_heads
+        b = proj[:, conv_dim + value_dim : conv_dim + value_dim + num_b]
+        a = proj[:, conv_dim + value_dim + num_b :]
+        conv_out = torch.empty(
+            (T, conv_dim), dtype=hidden_states.dtype, device=hidden_states.device
+        )
+        conv_states = bufs["conv"][self.layer_idx]
+        causal_conv1d_verify(
+            state["conv"],
+            mixed_qkv,
+            self.conv1d.weight[:, 0, :],
+            out=conv_out,
+            states_out=conv_states[:T],
+        )
+        query, key, value = torch.split(
+            conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
+        )
+        query = query.reshape(T, self.num_k_heads, self.head_k_dim)
+        key = key.reshape(T, self.num_k_heads, self.head_k_dim)
+        value = value.reshape(T, self.num_v_heads, self.head_v_dim)
+        rec_out = torch.empty(
+            (T, self.num_v_heads, self.head_v_dim),
+            dtype=value.dtype,
+            device=value.device,
+        )
+        rec_states = bufs["rec"][self.layer_idx]
+        gdn_verify(
+            query.unsqueeze(0),
+            key.unsqueeze(0),
+            value.unsqueeze(0),
+            a.reshape(T, self.num_v_heads).unsqueeze(0),
+            b.reshape(T, self.num_v_heads).unsqueeze(0),
+            self.A_log,
+            self.dt_bias,
+            state["recurrent"].unsqueeze(0),
+            rec_states[:T],
+            out=rec_out.unsqueeze(0),
+        )
+        z3 = z.reshape(T, self.num_v_heads, self.head_v_dim)
+        core = self.norm(rec_out, z3).reshape(T, self.value_dim)
+        return self.out_proj(core)
+
+    def commit_verify_state(self, request_id, p, verify_buffers):
+        state = self._states.get(request_id)
+        if state is None:
+            return
+        state["recurrent"].copy_(verify_buffers["rec"][self.layer_idx][p - 1])
+        state["conv"].copy_(verify_buffers["conv"][self.layer_idx][p - 1])
 
     def forward(self, positions, hidden_states):
         context = get_context()
@@ -467,6 +651,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     )
                 )
             return torch.cat(outputs, dim=0)
+        if context.is_spec_verify:
+            return self._linear_attn_verify(hidden_states)
         seq_ids = getattr(context, "seq_ids", None)
         if seq_ids is None:
             seq_ids = list(range(hidden_states.shape[0]))
@@ -476,11 +662,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 class Qwen3_5MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.gate_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False
-        )
-        self.up_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False
+        self.intermediate_size = config.intermediate_size
+        self.gate_up_proj = _FusedLinear(
+            config.hidden_size,
+            [
+                ("gate", config.intermediate_size),
+                ("up", config.intermediate_size),
+            ],
         )
         self.down_proj = nn.Linear(
             config.intermediate_size, config.hidden_size, bias=False
@@ -488,7 +676,7 @@ class Qwen3_5MLP(nn.Module):
         self.act_fn = F.silu
 
     def forward(self, x):
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(swiglu(self.gate_up_proj(x), self.intermediate_size))
 
 
 class Qwen3_5DecoderLayer(nn.Module):
@@ -564,6 +752,18 @@ class Qwen3_5Model(nn.Module):
 
 
 class Qwen3_5ForCausalLM(nn.Module):
+    packed_modules_mapping = {
+        "q_proj": ("qkv_proj", "q"),
+        "k_proj": ("qkv_proj", "k"),
+        "v_proj": ("qkv_proj", "v"),
+        "in_proj_qkv": ("in_proj", "qkv"),
+        "in_proj_z": ("in_proj", "z"),
+        "in_proj_b": ("in_proj", "b"),
+        "in_proj_a": ("in_proj", "a"),
+        "gate_proj": ("gate_up_proj", "gate"),
+        "up_proj": ("gate_up_proj", "up"),
+    }
+
     def __init__(self, config):
         super().__init__()
         self.model = Qwen3_5Model(config)

@@ -58,6 +58,18 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         config.pad = self.tokenizer.pad_token_id
         self.scheduler = Scheduler(config)
+        self.speculative_tokens = int(getattr(config, "speculative_tokens", 0))
+        self.speculative_enabled = (
+            self.speculative_tokens >= 2
+            and config.tensor_parallel_size == 1
+            and bool(getattr(self.model_runner, "_verify_graphs", None))
+        )
+        if self.speculative_enabled:
+            print(
+                f"[zipage] speculative decoding enabled: "
+                f"up to {self.speculative_tokens} draft tokens/step",
+                flush=True,
+            )
 
         self.enable_log = kwargs.get("enable_log", False)
         self.log_interval = kwargs.get("log_interval", 5)
@@ -277,10 +289,17 @@ class LLMEngine:
                 (seq, self._seq_handles.get(seq.request_id), token_id)
                 for seq, token_id in events
             ]
+        remaining = {}
+        for seq, _, _ in items:
+            remaining[seq] = remaining.get(seq, 0) + 1
         for seq, handle, token_id in items:
+            remaining[seq] -= 1
+            is_last = remaining[seq] == 0
             if handle is None or handle.finished:
                 continue
-            finished = seq.is_finished
+            # A speculative step may emit several tokens for one sequence;
+            # only mark the final token event as finished.
+            finished = seq.is_finished and is_last
             reason = seq.finish_reason if finished else None
             if finished and seq.session_id is not None:
                 # Release the session for its next turn before waking the
@@ -389,15 +408,40 @@ class LLMEngine:
         if not is_prefill:
             self.time_record["decode_reqs"] = len(seqs)
         start_time = perf_counter()
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        events = self.scheduler.postprocess(seqs, token_ids)
+        events = None
+        spec_count = 0
+        if (
+            not is_prefill
+            and self.speculative_enabled
+            and len(seqs) == 1
+            and not seqs[0].require_compress
+            and self.model_runner.sampler.repetition_penalty_processor is None
+        ):
+            spec_tokens = self.model_runner.call(
+                "spec_decode", seqs[0], self.speculative_tokens
+            )
+            if spec_tokens:
+                spec_count = len(spec_tokens)
+                events = self.scheduler.postprocess_spec(seqs[0], spec_tokens)
+                stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
+                self.time_record["spec_calls"] += 1
+                self.time_record["spec_tokens"] += spec_count
+                self.time_record["spec_draft"] += int(
+                    stats.get("draft", self.speculative_tokens)
+                )
+                self.time_record["spec_bonus"] += int(stats.get("bonus", 0))
+        if events is None:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            events = self.scheduler.postprocess(seqs, token_ids)
         end_time = perf_counter()
         if is_prefill:
             self.time_record["prefill"] = end_time - start_time
             self.time_record["prefill_sum"] += end_time - start_time
         else:
-            self.time_record["decode"] = end_time - start_time
-            self.time_record["decode_sum"] += end_time - start_time
+            elapsed = end_time - start_time
+            self.time_record["decode"] = elapsed / max(spec_count, 1)
+            self.time_record["decode_step"] = elapsed
+            self.time_record["decode_sum"] += elapsed
         outputs = [
             (
                 seq.request_id,
@@ -411,7 +455,9 @@ class LLMEngine:
             self.model_runner.free_request_states([o[0] for o in outputs])
         self._dispatch_events(events)
         num_tokens = (
-            sum(seq.prefill_chunk_len for seq in seqs) if is_prefill else -len(seqs)
+            sum(seq.prefill_chunk_len for seq in seqs)
+            if is_prefill
+            else -(spec_count if spec_count else len(seqs))
         )
         return outputs, num_tokens
 
@@ -467,21 +513,50 @@ class LLMEngine:
                 self.compress_future = self.executor.submit(self._compress_task, compress_seqs[:compress_concurrency])
 
         start_time = perf_counter()
-        self.run_future = (
-            self.executor.submit(self._run_task, run_seqs, is_prefill)
-            if run_seqs
-            else None
-        )
-
-        events = self.run_future.result() if self.run_future is not None else []
+        spec_events = None
+        spec_count = 0
+        if (
+            not is_prefill
+            and self.speculative_enabled
+            and len(run_seqs) == 1
+            and not run_seqs[0].require_compress
+            and self.model_runner.sampler.repetition_penalty_processor is None
+        ):
+            spec_tokens = self.model_runner.call(
+                "spec_decode", run_seqs[0], self.speculative_tokens
+            )
+            if spec_tokens:
+                spec_count = len(spec_tokens)
+                spec_events = self.scheduler.postprocess_spec(
+                    run_seqs[0], spec_tokens
+                )
+                stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
+                self.time_record["spec_calls"] += 1
+                self.time_record["spec_tokens"] += spec_count
+                self.time_record["spec_draft"] += int(
+                    stats.get("draft", self.speculative_tokens)
+                )
+                self.time_record["spec_bonus"] += int(stats.get("bonus", 0))
+        if spec_events is not None:
+            self.run_future = None
+            events = spec_events
+        else:
+            self.run_future = (
+                self.executor.submit(self._run_task, run_seqs, is_prefill)
+                if run_seqs
+                else None
+            )
+            events = self.run_future.result() if self.run_future is not None else []
         end_time = perf_counter()
 
         if is_prefill:
             self.time_record["prefill"] = end_time - start_time
             self.time_record["prefill_sum"] += end_time - start_time
         else:
-            self.time_record["decode"] = end_time - start_time
-            self.time_record["decode_sum"] += end_time - start_time
+            elapsed = end_time - start_time
+            self.time_record["decode"] = elapsed / max(spec_count, 1)
+            self.time_record["decode_step"] = elapsed
+            self.time_record["decode_sum"] += elapsed
 
         outputs = [
             (
@@ -498,7 +573,7 @@ class LLMEngine:
         num_tokens = (
             sum(seq.prefill_chunk_len for seq in run_seqs)
             if is_prefill
-            else -len(run_seqs)
+            else -(spec_count if spec_count else len(run_seqs))
         )
         return outputs, num_tokens
 

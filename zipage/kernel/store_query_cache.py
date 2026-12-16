@@ -20,6 +20,8 @@ def store_query_cache_kernel(
     pos = tl.load(slot_mapping_ptr + idx * stride_sn)
     seq_id = tl.load(slot_mapping_ptr + idx * stride_sn + stride_sm)
     slot = tl.load(slot_mapping_ptr + idx * stride_sn + stride_sm * 2)
+    if pos < 0 or seq_id < 0 or slot < 0:
+        return
     offs = tl.arange(0, BLOCK_D)
     for offset in range(0, D, BLOCK_D):
         query_offsets = offs + offset

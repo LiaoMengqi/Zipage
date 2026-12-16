@@ -14,6 +14,8 @@ class Context:
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
     seq_ids: list[int] | None = None
+    is_spec_verify: bool = False
+    verify_buffers: object | None = None
 
 
 _CONTEXT = Context()
@@ -34,6 +36,8 @@ def set_context(
     context_lens=None,
     block_tables=None,
     seq_ids=None,
+    is_spec_verify=False,
+    verify_buffers=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -47,6 +51,8 @@ def set_context(
         context_lens,
         block_tables,
         seq_ids,
+        is_spec_verify,
+        verify_buffers,
     )
 
 

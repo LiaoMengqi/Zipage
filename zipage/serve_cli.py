@@ -1,0 +1,319 @@
+"""HTTP serving CLI for Zipage.
+
+Usage:
+    zipage-serve Qwen3.5-9B --port 8000
+
+Both APIs are served automatically on the same port: Anthropic Messages
+(``/v1/messages``, for Claude Code) and OpenAI-compatible
+(``/v1/chat/completions``, ``/v1/completions``). Requests are dispatched by
+endpoint path, so no protocol option is needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import time
+
+from zipage.cli import resolve_model_path
+from zipage.llm import ZipLLM
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zipage-serve",
+        description=(
+            "Start a Zipage HTTP server. Serves Anthropic Messages API "
+            "(/v1/messages, for Claude Code) and OpenAI-compatible API "
+            "(/v1/chat/completions, /v1/completions) on the same port."
+        ),
+    )
+    parser.add_argument(
+        "model",
+        help=(
+            "Model name (searched in ./models, /mnt/e/models, ~/models, "
+            "ZIPAGE_MODEL_DIR) or path"
+        ),
+    )
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--kv-budget", type=int, default=2048)
+    parser.add_argument("--block-size", type=int, default=256)
+    parser.add_argument(
+        "--max-cache-blocks-per-seq",
+        type=int,
+        default=None,
+        help="Override compressed KV block budget directly (default: kv-budget / block-size)",
+    )
+    parser.add_argument(
+        "--kv-ratio",
+        type=float,
+        default=0.2,
+        help=(
+            "Dynamic KV page budget ratio: total pages = max(min-pages, "
+            "floor(L * ratio / block_size)); 0 disables dynamic budget (default: 0.2)"
+        ),
+    )
+    parser.add_argument(
+        "--min-pages",
+        type=int,
+        default=None,
+        help="Minimum total KV pages per sequence (default: max_cache_blocks + 1)",
+    )
+    parser.add_argument("--max-model-len", type=int, default=32768)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.7,
+        help="Default temperature when a request does not set one (default: 0.7)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=4096,
+        help="Default max_tokens when a request does not set one (default: 4096)",
+    )
+    parser.add_argument(
+        "--fp8-weights",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Quantize Qwen3.5 linear layers to FP8 E4M3 (default: disabled)",
+    )
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture decode forward with CUDA graphs (default: eager)",
+    )
+    parser.add_argument(
+        "--draft-model",
+        default=None,
+        help=(
+            "Path to a smaller same-family draft model (e.g. Qwen3.5-0.8B) "
+            "for speculative decoding. Enables speculative decoding "
+            "automatically with --speculative-tokens default 4."
+        ),
+    )
+    parser.add_argument(
+        "--speculative-tokens",
+        type=int,
+        default=0,
+        help=(
+            "Number of draft tokens verified per step (0 disables; default 0, "
+            "or 4 when a draft model is given). Without a draft model uses "
+            "n-gram lookup drafting when >0."
+        ),
+    )
+    parser.add_argument(
+        "--auto-draft-model",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "For Qwen3.5-9B, automatically use a sibling Qwen3.5-0.8B "
+            "directory as the speculative draft model when present "
+            "(default: enabled). Disable with --no-auto-draft-model."
+        ),
+    )
+    parser.add_argument("--repetition-penalty", type=float, default=1.0)
+    parser.add_argument("--enable-async-compress", action="store_true")
+    parser.add_argument("--enable-hybrid-engine", action="store_true")
+    parser.add_argument("--enable-prefix-cache", action="store_true")
+    parser.add_argument("--use-global-score", action="store_true")
+    parser.add_argument("--decay-factor", type=float, default=0.8)
+    parser.add_argument("--max-norm", action="store_true")
+    parser.add_argument(
+        "--use-redundancy",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable redundancy scoring for compression (default: enabled)",
+    )
+    parser.add_argument(
+        "--lightning-redundancy",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use the lightning redundancy kernel (default: enabled)",
+    )
+    parser.add_argument("--redundancy-lambda", type=float, default=0.2)
+    parser.add_argument("--redundancy-temperature", type=float, default=0.4)
+    parser.add_argument("--enable-pooling", action="store_true")
+    parser.add_argument("--continues-pooling", action="store_true")
+    parser.add_argument("--use-attention-sink", action="store_true")
+    parser.add_argument("--sink-len", type=int, default=4)
+    parser.add_argument("--query-cache-len", type=int, default=16)
+    parser.add_argument("--layer-stride", type=int, default=8)
+    parser.add_argument("--max-compress-blocks", type=int, default=600)
+    parser.add_argument(
+        "--thinking-mode",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help=(
+            "Qwen3.5 thinking mode: auto (enable only when the Anthropic "
+            "request sets thinking=enabled), on (always), off (never) "
+            "(default: auto)"
+        ),
+    )
+    parser.add_argument(
+        "--request-log",
+        nargs="?",
+        const=os.path.expanduser("~/.cache/zipage/anthropic_requests.jsonl"),
+        default=None,
+        metavar="PATH",
+        help=(
+            "Enable detailed Anthropic request/session diagnostics. Writes "
+            "JSONL to PATH, or to ~/.cache/zipage/anthropic_requests.jsonl "
+            "when PATH is omitted. Disabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--max-conversations",
+        type=int,
+        default=256,
+        help="Max cached Anthropic conversation sessions (anthropic API only)",
+    )
+    parser.add_argument(
+        "--session-idle-timeout",
+        type=float,
+        default=3600.0,
+        help="Seconds before idle Anthropic sessions are evicted",
+    )
+    parser.add_argument(
+        "--log-requests",
+        action="store_true",
+        help="Print per-request session/token summaries (anthropic API only)",
+    )
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.kv_budget <= 0 or args.block_size <= 0:
+        raise SystemExit("--kv-budget and --block-size must be positive")
+    if args.block_size % 256 != 0:
+        raise SystemExit("--block-size must be a multiple of 256")
+    if not (0.0 <= args.kv_ratio <= 1.0):
+        raise SystemExit("--kv-ratio must be between 0 and 1")
+    if args.max_cache_blocks_per_seq is not None:
+        max_cache_blocks = args.max_cache_blocks_per_seq
+    else:
+        max_cache_blocks = max(1, args.kv_budget // args.block_size)
+    min_pages = (
+        args.min_pages
+        if args.min_pages is not None
+        else max(2, max_cache_blocks + 1)
+    )
+    if min_pages < 2:
+        raise SystemExit(
+            "--min-pages must be >= 2 (one active page + at least one cache page)"
+        )
+
+    model_path = resolve_model_path(args.model)
+    draft_model = args.draft_model
+    if draft_model is not None:
+        draft_model = resolve_model_path(draft_model)
+    speculative_tokens = args.speculative_tokens
+    if (
+        draft_model is None
+        and speculative_tokens == 0
+        and getattr(args, "auto_draft_model", True)
+    ):
+        model_norm = os.path.normpath(model_path)
+        if "9B" in os.path.basename(model_norm):
+            candidate = os.path.join(
+                os.path.dirname(model_norm), "Qwen3.5-0.8B"
+            )
+            if os.path.isdir(candidate):
+                draft_model = candidate
+                print(
+                    f"[zipage] auto-detected draft model {candidate} "
+                    f"for speculative decoding (--no-auto-draft-model to disable)",
+                    flush=True,
+                )
+    if draft_model is not None and speculative_tokens == 0:
+        speculative_tokens = 4
+    use_cuda_graph = args.cuda_graph or speculative_tokens > 0 or draft_model is not None
+    print(f"Loading model from {model_path} ...", flush=True)
+    load_start = time.perf_counter()
+    llm = ZipLLM(
+        model_path,
+        max_cache_blocks_per_seq=max_cache_blocks,
+        dynamic_cache_ratio=args.kv_ratio,
+        min_cache_pages=min_pages,
+        kvcache_block_size=args.block_size,
+        max_model_len=args.max_model_len,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_num_seqs=args.max_num_seqs,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        tensor_parallel_size=args.tensor_parallel_size,
+        repetition_penalty=args.repetition_penalty,
+        fp8_weights=args.fp8_weights,
+        enforce_eager=not use_cuda_graph,
+        enable_async_compress=args.enable_async_compress,
+        enable_hybrid_engine=args.enable_hybrid_engine,
+        enable_prefix_cache=args.enable_prefix_cache,
+        use_global_score=args.use_global_score,
+        decay_factor=args.decay_factor,
+        max_norm=args.max_norm,
+        use_redudancy=args.use_redundancy,
+        lightning_redudancy=args.lightning_redundancy,
+        redudancy_lambda=args.redundancy_lambda,
+        redudancy_temperature=args.redundancy_temperature,
+        enable_pooling=args.enable_pooling,
+        continues_pooling=args.continues_pooling,
+        use_attention_sink=args.use_attention_sink,
+        sink_len=args.sink_len,
+        query_cache_len=args.query_cache_len,
+        layer_stride=args.layer_stride,
+        max_compress_blocks=args.max_compress_blocks,
+        draft_model=draft_model,
+        speculative_tokens=speculative_tokens,
+    )
+    print(
+        f"Model loaded in {time.perf_counter() - load_start:.1f}s: {model_path}",
+        flush=True,
+    )
+    llm.start()
+
+    from zipage.servers.combined import build_app
+
+    app = build_app(
+        llm,
+        args.model,
+        default_temperature=args.temperature,
+        default_max_tokens=args.max_tokens,
+        max_conversations=args.max_conversations,
+        session_idle_timeout=args.session_idle_timeout,
+        log_requests=args.log_requests,
+        thinking_mode=args.thinking_mode,
+        request_log_path=args.request_log,
+    )
+    server_kind = "Anthropic + OpenAI compatible API"
+    extra_help = (
+        "Claude Code:\n"
+        f"  export ANTHROPIC_BASE_URL=http://127.0.0.1:{args.port}\n"
+        "  export ANTHROPIC_AUTH_TOKEN=sk-zipage\n"
+        f"  export ANTHROPIC_MODEL={args.model}\n"
+        "  claude\n"
+        f"OpenAI base URL: http://127.0.0.1:{args.port}/v1\n"
+        f"Monitor: http://127.0.0.1:{args.port}/stats (JSON), "
+        f"/metrics (Prometheus)"
+    )
+    print(
+        f"Zipage {server_kind} server ready: model={args.model} "
+        f"http://{args.host}:{args.port}",
+        flush=True,
+    )
+    print(extra_help, flush=True)
+    try:
+        import uvicorn
+
+        uvicorn.run(app, host=args.host, port=args.port)
+    finally:
+        llm.stop()
+        llm.exit()
+
+
+if __name__ == "__main__":
+    main()

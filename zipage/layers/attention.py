@@ -91,6 +91,16 @@ class Attention(nn.Module):
                 causal=True,
                 block_table=context.block_tables,
             )
+        elif context.is_spec_verify:
+            o = flash_attn_with_kvcache(
+                q.unsqueeze(0),
+                k_cache,
+                v_cache,
+                cache_seqlens=context.context_lens,
+                block_table=context.block_tables,
+                softmax_scale=self.scale,
+                causal=True,
+            ).squeeze(0)
         else:  # decode
             o = flash_attn_with_kvcache(
                 q.unsqueeze(1),

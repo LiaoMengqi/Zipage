@@ -22,6 +22,7 @@ class IncrementalDetokenizer:
         self.token_ids: list[int] = []
         self._decoded = ""
         self._hold = ""
+        self.matched_stop: str | None = None
 
     def add_token(self, token_id: int) -> tuple[str, bool]:
         """Add one generated token; returns (text_delta, stop_hit)."""
@@ -55,13 +56,16 @@ class IncrementalDetokenizer:
             return out, False
 
         earliest = None
+        matched = None
         for stop in self.stop_strings:
             pos = self._hold.find(stop)
             if pos != -1 and (earliest is None or pos < earliest):
                 earliest = pos
+                matched = stop
         if earliest is not None:
             out = self._hold[:earliest]
             self._hold = ""
+            self.matched_stop = matched
             return out, True
 
         hold_len = 0

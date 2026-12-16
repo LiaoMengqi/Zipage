@@ -58,8 +58,6 @@ def lightning_redudancy_score_kernel(
     if not m_block_id == -1:
         if m_block_id < 0:
             m_block_id = -m_block_id - 2
-        offs_d = tl.arange(0, BLOCK_D)
-        dmask = offs_d < head_dim
         offs_m = tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
         m_key_base = (
@@ -92,37 +90,42 @@ def lightning_redudancy_score_kernel(
         for m_block_offset in range(block_size - BLOCK_M, -1, -BLOCK_M):
             m_rows = m_block_offset + offs_m
             m_mask = m_rows < block_size
-            m_key = tl.load(
-                m_key_base
-                + m_rows[:, None] * stride_kl
-                + offs_d[None, :] * stride_kd,
-                mask=m_mask[:, None] & dmask[None, :],
-                other=0.0,
-            )
-            raw_dtype = m_key.dtype
             m_norm = tl.load(
                 m_norm_base + m_rows * stride_nl, mask=m_mask, other=1.0
             )
-            m_key = m_key / m_norm[:, None]
             s_val = tl.zeros((BLOCK_M,), dtype=tl.float32)
             for n_block_offset in range(0, block_size, BLOCK_N):
                 n_cols = n_block_offset + offs_n
                 n_mask = n_cols < block_size
-                n_key = tl.load(
-                    key_cache_ptr
-                    + m_block_id * stride_kb
-                    + head_idx * stride_kh
-                    + layer_id * stride_ky
-                    + offs_d[:, None] * stride_kd
-                    + n_cols[None, :] * stride_kl,
-                    mask=n_mask[None, :] & dmask[:, None],
-                    other=0.0,
-                )
                 n_norm = tl.load(
                     m_norm_base + n_cols * stride_nl, mask=n_mask, other=1.0
                 )
-                n_key = n_key / n_norm[None, :]
-                similarity = tl.dot(m_key, n_key)
+                # Chunk the head dimension for the key-key dot product so
+                # head_dim=256 does not force huge register-spilling tiles.
+                similarity = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for d_offset in range(0, head_dim, BLOCK_D):
+                    offs_d = d_offset + tl.arange(0, BLOCK_D)
+                    dmask = offs_d < head_dim
+                    m_key = tl.load(
+                        m_key_base
+                        + m_rows[:, None] * stride_kl
+                        + offs_d[None, :] * stride_kd,
+                        mask=m_mask[:, None] & dmask[None, :],
+                        other=0.0,
+                    )
+                    m_key = m_key / m_norm[:, None]
+                    n_key = tl.load(
+                        key_cache_ptr
+                        + m_block_id * stride_kb
+                        + head_idx * stride_kh
+                        + layer_id * stride_ky
+                        + offs_d[:, None] * stride_kd
+                        + n_cols[None, :] * stride_kl,
+                        mask=n_mask[None, :] & dmask[:, None],
+                        other=0.0,
+                    )
+                    n_key = n_key / n_norm[None, :]
+                    similarity += tl.dot(m_key, n_key)
                 same_key_mask = m_rows[:, None] == n_cols[None, :]
                 similarity = tl.where(same_key_mask, 0.0, similarity)
                 zo = tl.load(
@@ -145,10 +148,10 @@ def lightning_redudancy_score_kernel(
                     mask=n_mask,
                 )
                 similarity = tl.sum(similarity, axis=1)
-                s_val = similarity + s_val
+                s_val = s_val + similarity
             tl.store(
                 s_base + m_rows * stride_sl,
-                s_val.to(raw_dtype),
+                s_val.to(redudancy_ptr.dtype.element_ty),
                 mask=m_mask,
             )
 
@@ -172,10 +175,10 @@ def lightning_redudancy_score(
     """
     BLOCK_M = 64
     BLOCK_N = 64
+    BLOCK_D = 64
     assert temperature > 0, "temperature must be positive"
 
     num_layers, _, block_size, num_kv_heads, head_dim = key_cache.shape
-    BLOCK_D = get_padded_headsize(head_dim)
     batch_size, max_num_blocks_per_seq = block_table.shape
 
     norm = key_norm(key_cache, block_table)

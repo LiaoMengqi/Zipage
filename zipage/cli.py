@@ -213,12 +213,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1)",
     )
     parser.add_argument("--max-model-len", type=int, default=4096)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=32768)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max generated tokens per turn (default: 1024)")
+    parser.add_argument(
+        "--fp8-weights",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Quantize Qwen3.5 linear layers to FP8 E4M3 (default: disabled)",
+    )
+    parser.add_argument(
+        "--draft-model",
+        default=None,
+        help="Draft model path for speculative decoding",
+    )
+    parser.add_argument(
+        "--speculative-tokens",
+        type=int,
+        default=0,
+        help="Draft tokens verified per step (0 disables; default 4 with draft model)",
+    )
+    parser.add_argument(
+        "--auto-draft-model",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-use a sibling Qwen3.5-0.8B draft model for Qwen3.5-9B",
+    )
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture decode forward with CUDA graphs (default: eager)",
+    )
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
     parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--no-chat-template", action="store_true", help="Use raw text prompts instead of the tokenizer chat template")
@@ -294,6 +322,25 @@ def main(argv=None):
     effective_budget = max_cache_blocks * args.block_size
 
     model_path = resolve_model_path(args.model)
+    draft_model = getattr(args, "draft_model", None)
+    if draft_model is not None:
+        draft_model = resolve_model_path(draft_model)
+    speculative_tokens = getattr(args, "speculative_tokens", 0)
+    if (
+        draft_model is None
+        and speculative_tokens == 0
+        and getattr(args, "auto_draft_model", True)
+    ):
+        model_norm = os.path.normpath(model_path)
+        if "9B" in os.path.basename(model_norm):
+            candidate = os.path.join(
+                os.path.dirname(model_norm), "Qwen3.5-0.8B"
+            )
+            if os.path.isdir(candidate):
+                draft_model = candidate
+                print(f"[zipage] auto-detected draft model {candidate}", flush=True)
+    if draft_model is not None and speculative_tokens == 0:
+        speculative_tokens = 4
     if args.seed is not None:
         import torch
 
@@ -317,6 +364,10 @@ def main(argv=None):
         gpu_memory_utilization=args.gpu_memory_utilization,
         tensor_parallel_size=args.tensor_parallel_size,
         repetition_penalty=args.repetition_penalty,
+        fp8_weights=args.fp8_weights,
+        draft_model=draft_model,
+        speculative_tokens=speculative_tokens,
+        enforce_eager=not (args.cuda_graph or speculative_tokens > 0 or draft_model is not None),
         enable_async_compress=args.enable_async_compress,
         enable_hybrid_engine=args.enable_hybrid_engine,
         enable_prefix_cache=args.enable_prefix_cache,
@@ -464,13 +515,20 @@ def main(argv=None):
                     if seq.kv_len > 0
                     else 0
                 )
-                page_limit = llm.scheduler.block_manager.max_pages_for(seq)
+                bm = llm.scheduler.block_manager
+                total_max_pages = len(bm.blocks)
+                total_used_pages = len(bm.used_block_ids)
+                page_limit = bm.max_pages_for(seq)
                 near_limit = allocated_pages >= page_limit
                 used_str = style(
-                    f"{allocated_pages}/{page_limit}",
+                    str(allocated_pages),
                     "bold",
                     "bright_red" if near_limit else "bright_green",
                 )
+                total_max_str = style(
+                    str(total_max_pages), "bold", "bright_yellow"
+                )
+                total_used_str = style(str(total_used_pages), "cyan")
                 compressed_str = style(
                     str(seq.compressed),
                     "bright_yellow" if seq.compressed else "gray",
@@ -478,6 +536,9 @@ def main(argv=None):
                 print(
                     f"{style('[debug]', 'bold', 'bright_magenta')} "
                     f"KV pages: used={used_str}, "
+                    f"{style('total_max_pages', 'dim')}={total_max_str}, "
+                    f"{style('total_used', 'dim')}={total_used_str}, "
+                    f"{style('request_limit', 'dim')}={style(str(page_limit), 'cyan')}, "
                     f"{style('occupied', 'dim')}={style(str(occupied_pages), 'cyan')}, "
                     f"{style('block_size', 'dim')}={style(str(args.block_size), 'cyan')}, "
                     f"{style('kv_len', 'dim')}={style(str(seq.kv_len), 'cyan')}, "

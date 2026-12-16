@@ -5,11 +5,12 @@
 
 # Zipage
 
-Zipage is a high-concurrency LLM inference engine built on PagedAttention and on-the-fly KV cache compression. It keeps per-request KV memory bounded by compressing the cache when allocated pages are full, while supporting chunked prefilling, dynamic context-proportional KV budgets, persistent multi-turn sessions, asynchronous compression, prefix caching, and tensor parallelism. Zipage serves both standard Transformer models and hybrid linear-attention models (via `flash-linear-attention`), and provides an online streaming engine, an OpenAI-compatible server example, and the `zipage-chat` terminal client.
+Zipage is a high-concurrency LLM inference engine built on PagedAttention and on-the-fly KV cache compression. It keeps per-request KV memory bounded by compressing the cache when allocated pages are full, while supporting chunked prefilling, dynamic context-proportional KV budgets, persistent multi-turn sessions, asynchronous compression, prefix caching, and tensor parallelism. Zipage serves both standard Transformer models and hybrid linear-attention models (via `flash-linear-attention`), and provides an online streaming engine, the `zipage-serve` HTTP server (Anthropic Messages for Claude Code + OpenAI-compatible APIs), and the `zipage-chat` terminal client.
 
 ## News
 
-- **2026-12-16**: Added online engine, persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, `zipage-chat` CLI, kernel optimizations, and tests.
+- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (draft model or n-gram drafting, CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback, bonus token, auto-detected `Qwen3.5-0.8B` draft for `Qwen3.5-9B`), fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
+- **2026-12-16**: Added `zipage-serve` unified Anthropic Messages (Claude Code) and OpenAI-compatible server, `zipage-chat` CLI, online engine with persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, kernel optimizations, and tests.
 - **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
 ## Key Features
@@ -18,8 +19,9 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 * **Dynamic KV Budgets** - Per-request page budgets can be proportional to actual context length with a configurable ratio and minimum page count.
 * **Chunked Prefilling** - Long prompts are prefilled in chunks, with compression performed before continuing when all allocated pages are full.
 * **Persistent Multi-turn Sessions** - Reuse compressed KV cache and hybrid recurrent state across turns by suffix-prefilling only the new user tokens.
-* **Online & Offline Serving** - Streaming `add_request` / `abort` APIs, background serving loop, OpenAI-compatible SSE server example, and the `zipage-chat` terminal client.
+* **Online & Offline Serving** - Streaming `add_request` / `abort` APIs, background serving loop, `zipage-serve` HTTP server (Anthropic Messages + OpenAI-compatible endpoints, Claude Code integration), and the `zipage-chat` terminal client.
 * **Hybrid Model Support** - Standard Transformer models plus Qwen3.5 / MiniCPM-V hybrid linear-attention models via `flash-linear-attention` GatedDeltaNet kernels.
+* **Lossless Speculative Decoding** - Draft-model (e.g. Qwen3.5-0.8B + Qwen3.5-9B) or n-gram lookup speculation with CUDA-graph multi-token verification, hybrid recurrent/conv state snapshots and rollback, and exact target sampling (greedy or temperature).
 * **Optimized Compression Suite** - Fused attention-score reduction, lightning redundancy scoring, parallelized KV compaction, configurable compression scoring, prefix caching, asynchronous compression, and tensor parallelism.
 
 Supported models
@@ -29,7 +31,7 @@ Supported models
 
 Note: hybrid linear-attention models (Qwen3.5 / MiniCPM-V-4.7) run the
 GatedDeltaNet layers through `flash-linear-attention`, require `tensor_parallel_size=1`,
-`enforce_eager=True`, and disable prefix caching. Vision inputs are not supported yet.
+and disable prefix caching. Vision inputs are not supported yet.
 
 While achieving over 95% of the performance of vLLM, Zipage more than doubled its TPS.
 
@@ -54,9 +56,9 @@ Environment
 - flash-attn >= 2.6.0 (tested: 2.8.3.post2), safetensors >= 0.4.0
 - flash-linear-attention >= 0.6.1 (required for the GatedDeltaNet layers in
   `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones)
+- fastapi, uvicorn (for the `zipage-serve` HTTP server)
 - `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones currently require
-  `tensor_parallel_size=1`, `enforce_eager=True`, and prefix caching is
-  automatically disabled.
+  `tensor_parallel_size=1`, and prefix caching is automatically disabled.
 
 ```
 conda create --name zipage python=3.12
@@ -68,6 +70,7 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 pip install "triton>=3.9.0" "transformers>=5.18.0" "safetensors>=0.4.0"
 pip install "flash-linear-attention>=0.6.1"
 pip install "flash-attn>=2.6.0" --no-build-isolation
+pip install fastapi uvicorn
 ```
 
 Install
@@ -107,8 +110,8 @@ llm = LLM(
     enable_hybrid_engine=True,
     enable_prefix_cache=True,
     use_global_score=True,
-    use_similarity=True,
-    lightning_similarity=True,
+    use_redudancy=True,
+    lightning_redudancy=True,
     enable_pooling=True
 )
 sampling_params = SamplingParams(temperature=0.6, max_tokens=2048)
@@ -153,12 +156,120 @@ For sessions, the prompt passed to a subsequent `add_request(..., session_id=...
 should contain only the new user turn's tokens (the tokenized delta), not the full
 conversation history. `abort()` on a session turn destroys that session's state.
 
-An OpenAI-compatible streaming server example is in `examples/openai_server.py`
-(requires `pip install fastapi uvicorn`):
+HTTP servers are started with the `zipage-serve` CLI. It serves both
+Anthropic Messages (`/v1/messages`, for Claude Code) and OpenAI-compatible
+(`/v1/completions`, `/v1/chat/completions`) on the same port; the request path
+selects the protocol automatically:
 
 ```shell
-python examples/openai_server.py --model /path/to/model --port 8000
+zipage-serve Qwen3.5-9B --port 8000                  # Anthropic + OpenAI APIs
+zipage-serve Qwen3-0.6B --port 8000 --kv-budget 2048
 ```
+
+The server exposes monitoring endpoints on the same port:
+
+- `GET /stats` (alias `GET /monitor`): JSON snapshot with engine config, KV page
+  usage/occupancy, scheduler waiting/running counts, active requests, persistent
+  sessions, timings, and serve-thread status.
+- `GET /metrics`: Prometheus text format metrics (`zipage_up`,
+  `zipage_kv_cache_used_pages`, `zipage_requests_active`, etc.).
+
+```shell
+curl http://127.0.0.1:8000/stats
+curl http://127.0.0.1:8000/metrics
+```
+
+### Speculative Decoding
+
+Zipage supports lossless speculative decoding for Qwen3.5 hybrid models. A
+smaller same-family draft model proposes up to `K` tokens, and the target
+model verifies all of them in one CUDA-graph forward pass while sharing target
+logits for exact greedy or temperature sampling. Hybrid recurrent/conv states
+are snapshotted per verified token so rejected suffixes roll back cleanly, and
+accepted drafts can also emit one bonus token.
+
+For `Qwen3.5-9B`, a sibling `Qwen3.5-0.8B` checkpoint next to the target model
+directory is detected automatically (`--no-auto-draft-model` disables it), and
+CUDA graphs are enabled automatically when speculative decoding is active:
+
+```shell
+zipage-serve Qwen3.5-9B --port 8000
+# equivalent explicit form:
+zipage-serve Qwen3.5-9B --port 8000 --cuda-graph \
+  --draft-model Qwen3.5-0.8B --speculative-tokens 4
+```
+
+Without a draft model, `--speculative-tokens 4` uses prompt n-gram lookup
+drafting. `--draft-model` defaults `--speculative-tokens` to 4. Speculative
+decoding runs for a single active decode sequence and falls back to standard
+batched decoding when multiple sequences decode concurrently.
+
+Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization):
+Qwen3.5-9B single-token graph decode is ~85 tok/s; adding the Qwen3.5-0.8B
+draft model reaches ~145 tok/s on code generation and ~160-210 tok/s on
+structured/counting outputs, with `/stats.timings` exposing `spec_calls`,
+`spec_draft`, and `spec_tokens` for monitoring acceptance.
+
+Glossary of relevant server flags:
+
+- `--draft-model PATH`: explicit draft model path/name (e.g. `Qwen3.5-0.8B`).
+- `--speculative-tokens N`: maximum draft tokens verified per step (0 disables).
+- `--auto-draft-model / --no-auto-draft-model`: auto-use sibling
+  `Qwen3.5-0.8B` for `Qwen3.5-9B` (default enabled).
+- `--cuda-graph`: capture decode and verification graphs (auto-enabled with
+  speculative decoding).
+
+### Claude Code Integration
+
+`zipage-serve` directly exposes the Anthropic Messages API, so no separate
+adapter is needed. Start the server:
+
+```shell
+zipage-serve Qwen3.5-9B --port 8000 --log-requests
+```
+
+Then point Claude Code at it in another terminal:
+
+```shell
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8000
+export ANTHROPIC_AUTH_TOKEN=sk-zipage
+export ANTHROPIC_MODEL=Qwen3.5-9B
+claude
+```
+
+- `ANTHROPIC_MODEL` should match the model name passed to `zipage-serve`;
+  `ANTHROPIC_AUTH_TOKEN` is only a placeholder.
+- For long sessions, increase `--kv-budget` / `--min-pages` if the model
+  forgets earlier context or compression makes turns slow (defaults: dynamic
+  KV budget with `--kv-budget 2048` minimum, `--kv-ratio 0.2`, and
+  `--max-model-len 32768`).
+  `--log-requests` prints session reuse and token usage for debugging.
+  For debugging, pass `--request-log [PATH]` to write detailed per-request
+  session diagnostics as JSONL (default path
+  `~/.cache/zipage/anthropic_requests.jsonl`) and expose the latest entries
+  via `/stats` `recent_requests`; disabled by default.
+- `--fp8-weights` (off by default) quantizes Qwen3.5 linear layers to FP8 E4M3
+  with per-channel weight scales; decode uses an FP8 GEMV kernel, prefill uses
+  dynamic per-row activation quantization + `torch._scaled_mm`. Norms,
+  embeddings and `lm_head` stay BF16. Validate output quality before relying on
+  it.
+- `--cuda-graph` captures decode forward with CUDA graphs (batches up to 8;
+  automatically enabled when speculative decoding is active, otherwise opt-in
+  with default eager). Speculative decoding (`--draft-model` /
+  `--speculative-tokens`) is auto-configured for a sibling `Qwen3.5-0.8B`
+  checkpoint when serving `Qwen3.5-9B`; see Speculative Decoding above.
+- `--thinking-mode auto|on|off` controls Qwen3.5 thinking (default `auto`:
+  only when the Anthropic request sets `thinking.type = "enabled"`). Disabling
+  thinking for normal turns significantly lowers response latency.
+- If Claude Code runs on the Windows host while the server runs in WSL, bind
+  the server with `--host 0.0.0.0` and use `http://<wsl-ip>:8000`.
+- Tool use relies on the model emitting the chat template's `<tool_call>` XML;
+  Qwen3.5-9B is recommended. Qwen3.5 thinking output before `</think>` is
+  returned as Anthropic `thinking` content blocks instead of leaking into the
+  text answer. Image inputs are replaced with `[image omitted]`.
+- The server also exposes Anthropic `/v1/messages/count_tokens`, OpenAI
+  `/v1/chat/completions` and `/v1/completions`, plus `/v1/models` and
+  `/health` on the same port.
 
 ## Terminal Chat CLI
 
@@ -181,8 +292,9 @@ zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
   `--max-num-batched-tokens`, `--system-prompt`, `--no-chat-template`,
   `--enable-async-compress`, `--use-global-score`, `--use-redundancy`,
   `--enable-pooling`, `--use-attention-sink`, `--gpu-memory-utilization`,
-  `--debug` (print KV page usage after each reply), `--color auto|always|never`
-  (terminal colors; respect `NO_COLOR`).
+  `--cuda-graph`, `--draft-model`, `--speculative-tokens`,
+  `--no-auto-draft-model`, `--debug` (print KV page usage after each reply),
+  `--color auto|always|never` (terminal colors; respect `NO_COLOR`).
 - In-chat commands: `/clear` resets the session, `/help`, `/exit` or `/quit`.
 - Run `zipage-chat --help` for all options.
 

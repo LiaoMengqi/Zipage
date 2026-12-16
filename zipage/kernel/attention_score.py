@@ -87,28 +87,32 @@ def attention_score_kernel(
         num_q_blocks = tl.cdiv(QUERY_CACHE_LEN, BLOCK_M)
         offs_m = tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
-        offs_d = tl.arange(0, BLOCK_DMODEL)
-        dmask = offs_d < ACTUAL_BLOCK_DMODEL
         for q_id in range(num_q_blocks):
             q_rows = q_id * BLOCK_M + offs_m
-            q_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & dmask[None, :]
-            q = tl.load(
-                Q_base
-                + q_rows[:, None] * stride_qc
-                + offs_d[None, :] * stride_qd,
-                mask=q_mask,
-                other=0.0,
-            )
             for K_OFFSET in range(0, BLOCK_SIZE, BLOCK_N):
                 cols = K_OFFSET + offs_n
-                k = tl.load(
-                    k_base
-                    + offs_d[:, None] * stride_kd
-                    + cols[None, :] * stride_kc,
-                    mask=dmask[:, None] & (cols < BLOCK_SIZE)[None, :],
-                    other=0.0,
-                )
-                qk = tl.dot(q, k)
+                # Chunk the head-dimension dot to avoid huge tile/register
+                # pressure when head_dim is 256 (e.g. Qwen3.5-9B).
+                qk = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for d_offset in range(0, ACTUAL_BLOCK_DMODEL, BLOCK_DMODEL):
+                    offs_d = d_offset + tl.arange(0, BLOCK_DMODEL)
+                    dmask = offs_d < ACTUAL_BLOCK_DMODEL
+                    q_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & dmask[None, :]
+                    q = tl.load(
+                        Q_base
+                        + q_rows[:, None] * stride_qc
+                        + offs_d[None, :] * stride_qd,
+                        mask=q_mask,
+                        other=0.0,
+                    )
+                    k = tl.load(
+                        k_base
+                        + offs_d[:, None] * stride_kd
+                        + cols[None, :] * stride_kc,
+                        mask=dmask[:, None] & (cols < BLOCK_SIZE)[None, :],
+                        other=0.0,
+                    )
+                    qk += tl.dot(q, k)
                 qk = qk * softmax_scale
                 if last_block:
                     col_index = cols[None, :]
@@ -126,7 +130,7 @@ def attention_score_kernel(
                     qk_base
                     + q_rows[:, None] * stride_sc
                     + cols[None, :] * stride_sd,
-                    qk.to(q.dtype),
+                    qk.to(qk_buffer_ptr.dtype.element_ty),
                     mask=qk_mask,
                 )
 
@@ -283,12 +287,12 @@ def attention_score(
     # kernel config
     BLOCK_M = 16
     BLOCK_N = 64
+    BLOCK_DMODEL = 64
 
     # get dims
     num_layers, num_kvcache_blocks, block_size, num_kv_heads, head_dim = k_cache.shape
     _, _, query_cache_len, num_attention_heads, _ = query_cache.shape
     batch_size, max_num_blocks_per_seq = block_table.shape
-    BLOCK_HEAD_DIM = get_padded_headsize(head_dim)
     if softmax_scale is None:
         softmax_scale = query_cache.shape[-1] ** (-0.5)
     G_q = num_attention_heads // num_kv_heads
@@ -331,7 +335,7 @@ def attention_score(
         H_q=num_attention_heads,
         H_kv=num_kv_heads,
         BLOCK_M=BLOCK_M,
-        BLOCK_DMODEL=BLOCK_HEAD_DIM,
+        BLOCK_DMODEL=BLOCK_DMODEL,
         ACTUAL_BLOCK_DMODEL=head_dim,
         BLOCK_N=BLOCK_N,
         IS_GQA=IS_GQA,

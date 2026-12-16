@@ -30,6 +30,20 @@ def topk_mask(scores: torch.Tensor, k: int):
     Returns:
         mask: Shape (num_layers, batch_size, num_kv_heads, seq_len)
     """
+    n = scores.shape[-1]
+    if k <= 0:
+        return torch.zeros_like(scores, dtype=torch.bool)
+    if k >= n:
+        return torch.ones_like(scores, dtype=torch.bool)
+    # When keeping almost everything (the common compression case where only
+    # one page is evicted), selecting the small set of elements to drop is
+    # much faster than topk with k ~ n.
+    if k > n // 2:
+        drop = n - k
+        drop_indices = torch.topk(scores, drop, dim=-1, largest=False)[1]
+        mask = torch.ones_like(scores, dtype=torch.bool)
+        mask.scatter_(-1, drop_indices, False)
+        return mask
     topk_indices = torch.topk(scores, k, dim=-1)[1]
     mask = torch.zeros_like(scores, dtype=torch.bool)
     mask.scatter_(-1, topk_indices, True)

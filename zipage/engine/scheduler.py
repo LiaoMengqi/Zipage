@@ -90,7 +90,7 @@ class Scheduler:
             max_pages = self.block_manager.max_pages_for(seq)
             page_capacity = max_pages * self.block_size
 
-            if len(self.free_query_ids) == 0:
+            if seq.query_id == -1 and len(self.free_query_ids) == 0:
                 if not self.enable_hybrid_engine:
                     break
                 if not self.can_decode_without_query_id(seq):
@@ -270,4 +270,29 @@ class Scheduler:
                             self.block_manager.deallocate(seq)
                             self._deallocate_query_id(seq)
                     events.append((seq, token_id))
+        return events
+
+    def postprocess_spec(
+        self,
+        seq: Sequence,
+        token_ids: list[int],
+    ) -> list[tuple[Sequence, int]]:
+        """Append multiple verified tokens from one speculative decode step."""
+        events: list[tuple[Sequence, int]] = []
+        for token_id in token_ids:
+            seq.append_token(token_id)
+            hit_eos = not seq.ignore_eos and token_id == self.eos
+            hit_stop = token_id in getattr(seq, "stop_token_ids", ())
+            hit_len = seq.num_completion_tokens == seq.max_tokens
+            if hit_eos or hit_stop or hit_len:
+                seq.finish_reason = "stop" if (hit_eos or hit_stop) else "length"
+                seq.time_finished = time.time()
+                seq.status = SequenceStatus.FINISHED
+                self.running.remove(seq)
+                if seq.session_id is None:
+                    self.block_manager.deallocate(seq)
+                    self._deallocate_query_id(seq)
+            events.append((seq, token_id))
+            if seq.is_finished:
+                break
         return events

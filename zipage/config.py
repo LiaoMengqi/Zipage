@@ -7,8 +7,9 @@ from transformers import AutoConfig
 @dataclass
 class Config:
     model: str
-    max_num_batched_tokens: int = 32768
+    max_num_batched_tokens: int = 8192
     max_num_seqs: int = 512
+    fp8_weights: bool = False
     max_concurrency:int = -1
     max_compress_blocks:int = 600
     max_model_len: int = 4096
@@ -54,6 +55,11 @@ class Config:
     use_attention_sink: bool = False
     sink_len: int = 4
     repetition_penalty: float = 1.0
+    # Speculative decoding (draft model or n-gram lookup verification).
+    # 0 disables speculative decoding; when draft_model is set and this is 0
+    # it defaults to 4.
+    speculative_tokens: int = 0
+    draft_model: str | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -64,21 +70,24 @@ class Config:
         # decoder under text_config; Zipage runs the text backbone here.
         text_config = getattr(hf_config, "text_config", None)
         if text_config is not None:
-            if getattr(text_config, "torch_dtype", None) is None:
-                dtype = getattr(hf_config, "torch_dtype", None) or getattr(
-                    text_config, "dtype", None
-                ) or torch.bfloat16
+            if getattr(text_config, "dtype", None) is None:
+                dtype = getattr(hf_config, "dtype", None) or torch.bfloat16
                 if isinstance(dtype, str):
                     dtype = getattr(torch, dtype)
-                text_config.torch_dtype = dtype
+                text_config.dtype = dtype
+            if isinstance(text_config.dtype, str):
+                text_config.dtype = getattr(torch, text_config.dtype)
             for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
                 if getattr(text_config, attr, None) is None and getattr(
                     hf_config, attr, None
                 ) is not None:
                     setattr(text_config, attr, getattr(hf_config, attr))
             hf_config = text_config
-        elif getattr(hf_config, "torch_dtype", None) is None:
-            hf_config.torch_dtype = getattr(hf_config, "dtype", None) or torch.bfloat16
+        else:
+            dtype = getattr(hf_config, "dtype", None)
+            if isinstance(dtype, str):
+                dtype = getattr(torch, dtype)
+            hf_config.dtype = dtype or torch.bfloat16
         self.hf_config = hf_config
         layer_types = getattr(hf_config, "layer_types", None) or []
         self.is_hybrid = "linear_attention" in layer_types
@@ -100,6 +109,13 @@ class Config:
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
         assert 1 <= self.query_cache_len <= self.kvcache_block_size
         assert self.redudancy_temperature > 0
+        if self.draft_model is not None:
+            assert os.path.isdir(self.draft_model), (
+                f"draft_model directory not found: {self.draft_model}"
+            )
+            if self.speculative_tokens == 0:
+                self.speculative_tokens = 4
+        assert 0 <= self.speculative_tokens <= 16
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2

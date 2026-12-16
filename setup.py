@@ -22,6 +22,7 @@ setup(
     entry_points={
         "console_scripts": [
             "zipage-chat=zipage.cli:main",
+            "zipage-serve=zipage.serve_cli:main",
         ],
     },
     install_requires=[

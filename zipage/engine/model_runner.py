@@ -54,15 +54,26 @@ class ModelRunner:
             sum(1 for t in layer_types if t != "linear_attention")
             if layer_types else hf_config.num_hidden_layers
         )
-        if self.is_hybrid and not config.enforce_eager:
-            raise ValueError(
-                "hybrid linear/full attention models require enforce_eager=True"
-            )
         self.block_size = config.kvcache_block_size
         self.max_blocks_per_seq = config.max_cache_blocks_per_seq + 1
         self.dynamic_cache_ratio = config.dynamic_cache_ratio
         self.min_cache_pages = config.min_cache_pages
         self.enforce_eager = config.enforce_eager
+        self.graphs = {}
+        self.graph_vars = None
+        self.graph_bs = []
+        self.graph_pool = None
+        self.graph_slot_ids = []
+        self._graph_state_modules = []
+        self.graph_max_bs = 0
+        self._graph_host = None
+        self._verify_graphs = {}
+        self._verify_vars = None
+        self._verify_buffers = None
+        self._verify_host = None
+        self._verify_slot_id = None
+        self._linear_state_modules = []
+        self.draft_runner = None
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -103,20 +114,90 @@ class ModelRunner:
         )
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.torch_dtype)
+        torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
+        t_start = perf_counter()
+        print("[zipage] building model ...", flush=True)
         self.model = AutoModelForCausalLM(hf_config)
+        t_build = perf_counter()
+        print(
+            f"[zipage] model built in {t_build - t_start:.1f}s, "
+            f"loading weights from {config.model} ...",
+            flush=True,
+        )
         load_model(self.model, config.model)
+        t_load = perf_counter()
+        print(
+            f"[zipage] weights loaded in {t_load - t_build:.1f}s",
+            flush=True,
+        )
+        if getattr(config, "fp8_weights", False):
+            if hf_config.model_type not in ("qwen3_5_text", "qwen3_5"):
+                raise ValueError(
+                    "fp8_weights is currently only supported for Qwen3.5 models"
+                )
+            print("[zipage] converting Qwen3.5 linears to FP8 ...", flush=True)
+            from zipage.models.qwen3_5 import convert_qwen35_model_to_fp8
+
+            t_fp8_start = perf_counter()
+            convert_qwen35_model_to_fp8(self.model)
+            torch.cuda.empty_cache()
+            print(
+                f"[zipage] FP8 conversion done in "
+                f"{perf_counter() - t_fp8_start:.1f}s",
+                flush=True,
+            )
+        if (
+            getattr(config, "draft_model", None)
+            and getattr(config, "speculative_tokens", 0) >= 2
+        ):
+            from zipage.engine.spec_draft import DraftRunner
+
+            try:
+                self.draft_runner = DraftRunner(config.draft_model, config)
+            except Exception as exc:
+                print(
+                    f"[zipage] failed to load draft model "
+                    f"{config.draft_model}: {exc}; disabling speculative decoding",
+                    flush=True,
+                )
+                self.draft_runner = None
+                config.speculative_tokens = 0
+                torch.cuda.empty_cache()
         self.sampler = Sampler(config.repetition_penalty)
         self.compress_stream = torch.cuda.Stream()
         self.run_stream = torch.cuda.Stream()
+        print("[zipage] warming up ...", flush=True)
+        t_warmup_start = perf_counter()
         self.warmup_model()
+        t_warmup = perf_counter()
+        print(
+            f"[zipage] warmup done in {t_warmup - t_warmup_start:.1f}s, "
+            f"allocating KV cache ...",
+            flush=True,
+        )
         self.allocate_kv_cache(
             self.query_cache_len,
             self.max_blocks_per_seq,
         )
+        t_kv = perf_counter()
+        print(
+            f"[zipage] KV cache allocated in {t_kv - t_warmup:.1f}s "
+            f"(total startup {t_kv - t_start:.1f}s)",
+            flush=True,
+        )
         if not self.enforce_eager:
             self.capture_cudagraph()
+        if getattr(config, "speculative_tokens", 0) >= 2:
+            try:
+                self.capture_spec_verify_graphs()
+            except Exception as exc:
+                print(
+                    f"[zipage] speculative decoding disabled "
+                    f"(verify graph setup failed: {exc})",
+                    flush=True,
+                )
+                config.speculative_tokens = 0
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -264,7 +345,7 @@ class ModelRunner:
             * self.block_size
             * num_kv_heads
             * (2 * hf_config.head_dim + self.use_global_score)
-            * hf_config.torch_dtype.itemsize
+            * hf_config.dtype.itemsize
         )
 
         query_cache_bytes = (
@@ -272,7 +353,7 @@ class ModelRunner:
             * query_cache_len
             * num_q_heads
             * hf_config.head_dim
-            * hf_config.torch_dtype.itemsize
+            * hf_config.dtype.itemsize
         )
         linear_state_bytes = 0
         if self.is_hybrid:
@@ -288,7 +369,7 @@ class ModelRunner:
                 * 4
                 + conv_dim
                 * max(hf_config.linear_conv_kernel_dim - 1, 0)
-                * hf_config.torch_dtype.itemsize
+                * hf_config.dtype.itemsize
             )
             linear_state_bytes = n_lin * state_bytes
         available_bytes = int(
@@ -311,7 +392,8 @@ class ModelRunner:
             config.max_concurrency = int(local_max_conc.item())
 
         config.num_kvcache_blocks = (
-            available_bytes - config.max_concurrency * query_cache_bytes
+            available_bytes
+            - config.max_concurrency * (query_cache_bytes + linear_state_bytes)
         ) // block_bytes
 
         if self.world_size > 1:
@@ -322,8 +404,27 @@ class ModelRunner:
             dist.all_reduce(local_num_kvcache_blocks, op=dist.ReduceOp.MIN)
             config.num_kvcache_blocks = int(local_num_kvcache_blocks.item())
 
-        assert config.max_concurrency > 0
-        assert config.num_kvcache_blocks > 0
+        if config.max_concurrency <= 0:
+            raise RuntimeError(
+                "Not enough GPU memory for KV cache after model weights and "
+                "warmup peak: "
+                f"available={available_bytes / 2**30:.2f} GiB, "
+                f"per_request="
+                f"{(block_bytes * kv_pages_per_seq + query_cache_bytes + linear_state_bytes) / 2**20:.1f} MiB "
+                f"(kv={block_bytes * kv_pages_per_seq / 2**20:.1f} MiB x "
+                f"{kv_pages_per_seq} pages, "
+                f"query_cache={query_cache_bytes / 2**20:.2f} MiB, "
+                f"linear_state={linear_state_bytes / 2**20:.1f} MiB). "
+                "Try reducing --max-num-batched-tokens (e.g. 4096/8192), "
+                "--max-model-len, or --kv-budget."
+            )
+        if config.num_kvcache_blocks <= 0:
+            raise RuntimeError(
+                f"Not enough GPU memory for any KV cache page: "
+                f"available={available_bytes / 2**30:.2f} GiB, "
+                f"reserved={config.max_concurrency * (query_cache_bytes + linear_state_bytes) / 2**30:.2f} GiB, "
+                f"block_bytes={block_bytes / 2**20:.1f} MiB."
+            )
 
         self.query_cache = torch.empty(
             num_kv_layers,
@@ -741,11 +842,12 @@ class ModelRunner:
                 self.time_record[name] = sum(avg_time[name]) / len(avg_time[name])
         return seqs
 
-    def prepare_decode(self, seqs: list[Sequence]):
+    def prepare_decode(self, seqs: list[Sequence], fixed_query_mapping: bool = False):
         input_ids = []
         positions = []
         slot_mapping = []
         query_slot_mapping = []
+        query_rows = [[-1, -1, -1] for _ in seqs] if fixed_query_mapping else None
         context_lens = []
         for i, seq in enumerate(seqs):
             input_ids.append(seq.last_token)
@@ -758,7 +860,10 @@ class ModelRunner:
             slot_mapping.append(seq.block_table[block_idx] * self.block_size + slot)
             mapping = self.get_query_slot_mapping(seq, i, logical)
             if mapping is not None:
-                query_slot_mapping.append(mapping)
+                if fixed_query_mapping:
+                    query_rows[i] = list(mapping)
+                else:
+                    query_slot_mapping.append(mapping)
             seq.kv_len = logical + 1
             # prefill_pos tracks the original-token frontier whose KV/query
             # has been processed. Advance it for decode too so a persistent
@@ -779,7 +884,11 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        if query_slot_mapping:
+        if fixed_query_mapping:
+            query_slot_mapping = torch.tensor(
+                query_rows, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True)
+        elif query_slot_mapping:
             query_slot_mapping = torch.tensor(
                 query_slot_mapping, dtype=torch.int32, pin_memory=True
             ).cuda(non_blocking=True)
@@ -820,34 +929,218 @@ class ModelRunner:
             assert token_ids.shape[0] == temperatures.shape[0]
         return token_ids, temperatures
 
+    def _graph_copy_states(
+        self, real_ids: list[int], slot_ids: list[int], copy_in: bool
+    ):
+        conv_dst, conv_src = [], []
+        rec_dst, rec_src = [], []
+        for module in self._graph_state_modules:
+            states = getattr(module, "_states", None)
+            if states is None:
+                continue
+            for rid, sid in zip(real_ids, slot_ids):
+                slot_state = states.get(sid)
+                if slot_state is None:
+                    continue
+                if copy_in:
+                    src = module._init_state(
+                        rid,
+                        slot_state["conv"].device,
+                        slot_state["conv"].dtype,
+                    )
+                    dst = slot_state
+                else:
+                    dst = module._init_state(
+                        rid,
+                        slot_state["conv"].device,
+                        slot_state["conv"].dtype,
+                    )
+                    src = slot_state
+                conv_dst.append(dst["conv"])
+                conv_src.append(src["conv"])
+                rec_dst.append(dst["recurrent"])
+                rec_src.append(src["recurrent"])
+        if not conv_dst:
+            return
+        if conv_dst[0].is_cuda:
+            torch._foreach_copy_(conv_dst, conv_src)
+            torch._foreach_copy_(rec_dst, rec_src)
+        else:
+            for d, s in zip(conv_dst, conv_src):
+                d.copy_(s)
+            for d, s in zip(rec_dst, rec_src):
+                d.copy_(s)
+
+    def _can_use_graph_fast(self, seqs: list[Sequence]) -> bool:
+        if (
+            self.enforce_eager
+            or self.graph_vars is None
+            or self.rank != 0
+            or not seqs
+            or len(seqs) > self.graph_max_bs
+            or self.sampler.repetition_penalty_processor is not None
+        ):
+            return False
+        try:
+            bucket = next(x for x in self.graph_bs if x >= len(seqs))
+        except StopIteration:
+            return False
+        if bucket not in self.graphs:
+            return False
+        width = self.graph_vars["block_tables"].size(1)
+        for seq in seqs:
+            if len(seq.block_table) > width:
+                return False
+            if not seq.block_table:
+                return False
+            block_idx = seq.kv_len // self.block_size
+            if block_idx >= len(seq.block_table):
+                return False
+        return True
+
+    def _ensure_graph_host(self):
+        if self._graph_host is not None:
+            return
+        gv = self.graph_vars
+        max_bs = self.graph_vars["input_ids"].size(0)
+        width = gv["block_tables"].size(1)
+        self._graph_host = dict(
+            input_ids=torch.zeros(max_bs, dtype=torch.int64, pin_memory=True),
+            positions=torch.zeros(max_bs, dtype=torch.int64, pin_memory=True),
+            slot_mapping=torch.full((max_bs,), -1, dtype=torch.int32, pin_memory=True),
+            context_lens=torch.ones(max_bs, dtype=torch.int32, pin_memory=True),
+            block_tables=torch.zeros(
+                (max_bs, width), dtype=torch.int32, pin_memory=True
+            ),
+            query_slot_mapping=torch.full(
+                (max_bs, 3), -1, dtype=torch.int32, pin_memory=True
+            ),
+            temperatures=torch.zeros(max_bs, dtype=torch.float32, pin_memory=True),
+        )
+
+    @torch.inference_mode()
+    def _run_decode_graph_fast(self, seqs: list[Sequence]) -> list[int]:
+        bs = len(seqs)
+        bucket = next(x for x in self.graph_bs if x >= bs)
+        graph = self.graphs[bucket]
+        gv = self.graph_vars
+        self._ensure_graph_host()
+        host = self._graph_host
+        # Reset padded rows to harmless defaults before filling real rows.
+        if bucket > bs:
+            host["input_ids"][bs:bucket].zero_()
+            host["positions"][bs:bucket].zero_()
+            host["slot_mapping"][bs:bucket].fill_(-1)
+            host["context_lens"][bs:bucket].fill_(1)
+            host["block_tables"][bs:bucket].zero_()
+            host["query_slot_mapping"][bs:bucket].fill_(-1)
+            host["temperatures"][bs:bucket].zero_()
+        host["block_tables"][:bs].zero_()
+        query_rows = host["query_slot_mapping"]
+        query_rows[:bs].fill_(-1)
+        for i, seq in enumerate(seqs):
+            logical = seq.kv_len
+            block_idx = logical // self.block_size
+            slot = logical % self.block_size
+            host["input_ids"][i] = seq.last_token
+            host["positions"][i] = len(seq) - 1
+            host["slot_mapping"][i] = seq.block_table[block_idx] * self.block_size + slot
+            host["context_lens"][i] = logical + 1
+            row = host["block_tables"][i]
+            for j, page in enumerate(seq.block_table):
+                row[j] = page
+            host["temperatures"][i] = seq.temperature
+            mapping = self.get_query_slot_mapping(seq, i, logical)
+            if mapping is not None:
+                query_rows[i, 0] = mapping[0]
+                query_rows[i, 1] = mapping[1]
+                query_rows[i, 2] = mapping[2]
+            seq.kv_len = logical + 1
+            seq.prefill_pos = len(seq)
+            seq.num_cached_tokens = seq.kv_len
+        gv["input_ids"][:bucket].copy_(host["input_ids"][:bucket], non_blocking=True)
+        gv["positions"][:bucket].copy_(host["positions"][:bucket], non_blocking=True)
+        gv["slot_mapping"][:bucket].copy_(host["slot_mapping"][:bucket], non_blocking=True)
+        gv["context_lens"][:bucket].copy_(host["context_lens"][:bucket], non_blocking=True)
+        gv["block_tables"][:bucket].copy_(host["block_tables"][:bucket], non_blocking=True)
+        gv["query_slot_mapping"][:bucket].copy_(
+            host["query_slot_mapping"][:bucket], non_blocking=True
+        )
+        gv["temperatures"][:bucket].copy_(host["temperatures"][:bucket], non_blocking=True)
+        real_ids = [seq.request_id for seq in seqs]
+        slot_ids = self.graph_slot_ids[:bs]
+        self._graph_copy_states(real_ids, slot_ids, True)
+        graph.replay()
+        self._graph_copy_states(real_ids, slot_ids, False)
+        if "logits" in gv:
+            logits = gv["logits"][:bs]
+        else:
+            logits = self.model.compute_logits(gv["outputs"][:bs])
+        return self.sampler(logits, gv["temperatures"][:bs], None).tolist()
+
     @torch.inference_mode()
     def run_model(
         self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool
     ):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+        if (
+            is_prefill
+            or self.enforce_eager
+            or self.graph_vars is None
+            or input_ids.size(0) > self.graph_max_bs
+        ):
             return self.model.compute_logits(self.model(input_ids, positions))
-        else:
-            raise ValueError("Not implemented")
-            bs = input_ids.size(0)
-            context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
-            graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][
-                :bs, : context.block_tables.size(1)
-            ] = context.block_tables
-            graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+        context = get_context()
+        bs = input_ids.size(0)
+        block_tables = context.block_tables
+        if (
+            block_tables is None
+            or block_tables.size(0) != bs
+            or block_tables.size(1) > self.graph_vars["block_tables"].size(1)
+            or context.query_slot_mapping is None
+            or context.slot_mapping is None
+            or context.context_lens is None
+        ):
+            return self.model.compute_logits(self.model(input_ids, positions))
+        bucket = next(x for x in self.graph_bs if x >= bs)
+        graph = self.graphs[bucket]
+        gv = self.graph_vars
+        gv["input_ids"].zero_()
+        gv["input_ids"][:bs].copy_(input_ids)
+        gv["positions"].zero_()
+        gv["positions"][:bs].copy_(positions)
+        gv["slot_mapping"].fill_(-1)
+        gv["slot_mapping"][:bs].copy_(context.slot_mapping)
+        gv["context_lens"].fill_(1)
+        gv["context_lens"][:bs].copy_(context.context_lens)
+        gv["block_tables"].zero_()
+        width = block_tables.size(1)
+        gv["block_tables"][:bs, :width].copy_(block_tables)
+        gv["query_slot_mapping"].fill_(-1)
+        gv["query_slot_mapping"][:bs].copy_(context.query_slot_mapping)
+        real_ids = (
+            context.seq_ids[:bs]
+            if context.seq_ids is not None
+            else list(range(bs))
+        )
+        slot_ids = self.graph_slot_ids[:bs]
+        self._graph_copy_states(real_ids, slot_ids, True)
+        graph.replay()
+        self._graph_copy_states(real_ids, slot_ids, False)
+        if "logits" in gv:
+            return gv["logits"][:bs]
+        return self.model.compute_logits(gv["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None]:
+        if not is_prefill and self._can_use_graph_fast(seqs):
+            with torch.cuda.stream(self.run_stream):
+                return self._run_decode_graph_fast(seqs)
         with torch.cuda.stream(self.run_stream):
             input_ids, positions = (
-                self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+                self.prepare_prefill(seqs)
+                if is_prefill
+                else self.prepare_decode(
+                    seqs, fixed_query_mapping=self.graph_vars is not None
+                )
             )
             recent_token_ids, temperatures = (
                 self.prepare_sample(seqs) if self.rank == 0 else (None, None)
@@ -892,18 +1185,63 @@ class ModelRunner:
     def capture_cudagraph(self):
         config = self.config
         hf_config = config.hf_config
-        max_bs = min(self.config.max_num_seqs, 512)
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype=torch.int64)
-        positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # Graph slots duplicate per-sequence recurrent states, so cap the
+        # captured batch size to keep the extra static state memory bounded.
+        max_bs = min(self.config.max_num_seqs, 8)
+        max_num_blocks = (
+            config.max_model_len + self.block_size - 1
+        ) // self.block_size
+        device = torch.device("cuda", self.rank)
+        input_ids = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        positions = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        slot_mapping = torch.full(
+            (max_bs,), -1, dtype=torch.int32, device=device
+        )
+        context_lens = torch.ones(max_bs, dtype=torch.int32, device=device)
+        block_tables = torch.zeros(
+            max_bs, max_num_blocks, dtype=torch.int32, device=device
+        )
+        query_slot_mapping = torch.full(
+            (max_bs, 3), -1, dtype=torch.int32, device=device
+        )
+        outputs = torch.zeros(
+            max_bs, hf_config.hidden_size, dtype=hf_config.dtype, device=device
+        )
+        has_logits = self.world_size == 1
+        logits = (
+            torch.zeros(
+                max_bs,
+                int(getattr(hf_config, "vocab_size", 0)),
+                dtype=hf_config.dtype,
+                device=device,
+            )
+            if has_logits
+            else None
+        )
+        temperatures = torch.zeros(max_bs, dtype=torch.float32, device=device)
+        buckets = sorted(
+            set(
+                [b for b in (1, 2, 4, 8) if b <= max_bs]
+                + list(range(16, max_bs + 1, 16))
+                + ([max_bs] if max_bs > 8 else [])
+            )
+        )
+        self.graph_bs = buckets
         self.graphs = {}
         self.graph_pool = None
-
+        graph_slot_base = 1 << 60
+        self.graph_slot_ids = [graph_slot_base + i for i in range(max_bs)]
+        self._graph_state_modules = [
+            module
+            for module in self.model.modules()
+            if hasattr(module, "graph_init_states")
+        ]
+        for module in self._graph_state_modules:
+            module.graph_init_states(
+                self.graph_slot_ids, device, hf_config.dtype
+            )
+        capture_stream = torch.cuda.Stream()
+        torch.cuda.synchronize()
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(
@@ -911,21 +1249,347 @@ class ModelRunner:
                 slot_mapping=slot_mapping[:bs],
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
+                query_slot_mapping=query_slot_mapping[:bs],
+                seq_ids=self.graph_slot_ids[:bs],
             )
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # capture
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
+                if has_logits:
+                    logits[:bs] = self.model.compute_logits(outputs[:bs])
+            torch.cuda.current_stream().wait_stream(capture_stream)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(
+                graph, self.graph_pool, stream=capture_stream
+            ):
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
+                if has_logits:
+                    logits[:bs] = self.model.compute_logits(outputs[:bs])
+            torch.cuda.synchronize()
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
             self.graphs[bs] = graph
-            torch.cuda.synchronize()
             reset_context()
-
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            query_slot_mapping=query_slot_mapping,
             outputs=outputs,
+            temperatures=temperatures,
         )
+        if has_logits:
+            self.graph_vars["logits"] = logits
+        self._graph_host = None
+        self.graph_max_bs = max(self.graph_bs)
+
+    @torch.inference_mode()
+    def capture_spec_verify_graphs(self):
+        """Capture CUDA graphs for multi-token speculative verification."""
+        config = self.config
+        hf_config = config.hf_config
+        linear_modules = [
+            module
+            for module in self.model.modules()
+            if hasattr(module, "commit_verify_state")
+        ]
+        if not linear_modules:
+            raise RuntimeError("model has no linear-attention state modules")
+        self._linear_state_modules = linear_modules
+        max_draft = int(config.speculative_tokens)
+        max_T = max_draft + 1
+        max_num_blocks = (
+            config.max_model_len + self.block_size - 1
+        ) // self.block_size
+        device = torch.device("cuda", self.rank)
+        dtype = hf_config.dtype
+        num_layers = hf_config.num_hidden_layers
+        rec_bufs = [None] * num_layers
+        conv_bufs = [None] * num_layers
+        for module in linear_modules:
+            rec_bufs[module.layer_idx] = torch.empty(
+                (
+                    max_T,
+                    module.num_v_heads,
+                    module.head_k_dim,
+                    module.head_v_dim,
+                ),
+                dtype=torch.float32,
+                device=device,
+            )
+            conv_bufs[module.layer_idx] = torch.empty(
+                (
+                    max_T,
+                    module.conv_dim,
+                    module.conv_kernel_size - 1,
+                ),
+                dtype=dtype,
+                device=device,
+            )
+        verify_buffers = {
+            "rec": rec_bufs,
+            "conv": conv_bufs,
+            "max_T": max_T,
+        }
+        self._verify_buffers = verify_buffers
+        verify_slot_id = (1 << 60) + 100000
+        self._verify_slot_id = verify_slot_id
+        graph_slot_base = 1 << 60
+        init_slot_ids = [verify_slot_id]
+        for module in self._graph_state_modules:
+            module.graph_init_states(init_slot_ids, device, dtype)
+        input_ids = torch.zeros(max_T, dtype=torch.int64, device=device)
+        positions = torch.zeros(max_T, dtype=torch.int64, device=device)
+        slot_mapping = torch.full((max_T,), -1, dtype=torch.int32, device=device)
+        query_slot_mapping = torch.full(
+            (max_T, 3), -1, dtype=torch.int32, device=device
+        )
+        context_lens = torch.full((1,), 1, dtype=torch.int32, device=device)
+        block_tables = torch.zeros((1, max_num_blocks), dtype=torch.int32, device=device)
+        logits = torch.zeros(
+            (max_T, int(getattr(hf_config, "vocab_size", 0))),
+            dtype=dtype,
+            device=device,
+        )
+        temperatures = torch.zeros(max_T, dtype=torch.float32, device=device)
+        if self.kv_cache.numel() > 0:
+            self.kv_cache[:, :, 0].zero_()
+        graphs = {}
+        pool = None
+        capture_stream = torch.cuda.Stream()
+        torch.cuda.synchronize()
+        for T in range(2, max_T + 1):
+            graph = torch.cuda.CUDAGraph()
+            context_lens.fill_(T)
+            set_context(
+                False,
+                slot_mapping=slot_mapping[:T],
+                query_slot_mapping=query_slot_mapping[:T],
+                context_lens=context_lens,
+                block_tables=block_tables,
+                seq_ids=[verify_slot_id],
+                is_spec_verify=True,
+                verify_buffers=verify_buffers,
+            )
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                logits[:T] = self.model.compute_logits(
+                    self.model(input_ids[:T], positions[:T])
+                )
+            torch.cuda.current_stream().wait_stream(capture_stream)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph, pool, stream=capture_stream):
+                logits[:T] = self.model.compute_logits(
+                    self.model(input_ids[:T], positions[:T])
+                )
+            torch.cuda.synchronize()
+            if pool is None:
+                pool = graph.pool()
+            graphs[T] = graph
+            reset_context()
+        self._verify_graphs = graphs
+        self._verify_vars = dict(
+            input_ids=input_ids,
+            positions=positions,
+            slot_mapping=slot_mapping,
+            query_slot_mapping=query_slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+            logits=logits,
+            temperatures=temperatures,
+        )
+        self._verify_host = None
+        print(
+            f"[zipage] captured speculative verify graphs for T=2..{max_T} "
+            f"(up to {max_draft} draft tokens + bonus)",
+            flush=True,
+        )
+
+    def _ensure_verify_host(self):
+        if self._verify_host is not None:
+            return
+        vv = self._verify_vars
+        max_T = vv["input_ids"].size(0)
+        width = vv["block_tables"].size(1)
+        self._verify_host = dict(
+            input_ids=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
+            positions=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
+            slot_mapping=torch.full((max_T,), -1, dtype=torch.int32, pin_memory=True),
+            query_slot_mapping=torch.full(
+                (max_T, 3), -1, dtype=torch.int32, pin_memory=True
+            ),
+            context_lens=torch.ones(1, dtype=torch.int32, pin_memory=True),
+            block_tables=torch.zeros((1, width), dtype=torch.int32, pin_memory=True),
+            temperatures=torch.zeros(max_T, dtype=torch.float32, pin_memory=True),
+        )
+
+    def _ngram_draft(self, seq: Sequence, k: int, window: int = 512):
+        tokens = seq.token_ids
+        L = len(tokens)
+        if L < 2 or k < 2:
+            return None
+        start = max(0, L - window)
+        max_n = min(8, L - 1, k - 1) if L > 2 else 1
+        for n in range(max_n, 0, -1):
+            suffix = tokens[L - n :]
+            upper = L - n  # search end (exclusive)
+            for pos in range(upper - 1, start - 1, -1):
+                if tokens[pos : pos + n] == suffix:
+                    cand = tokens[pos + n : pos + n + k]
+                    if len(cand) >= 2:
+                        return list(cand)
+                    # try extending? no more known tokens after match
+                    break
+        return None
+
+    @torch.inference_mode()
+    def spec_decode(self, seq: Sequence, max_k: int):
+        """Try one speculative decoding step for a single sequence.
+
+        Returns the list of committed output tokens (with model state and
+        seq.kv_len/prefill_pos updated) or None when speculation is skipped.
+        """
+        with torch.cuda.stream(self.run_stream):
+            return self._spec_decode_impl(seq, max_k)
+
+    @torch.inference_mode()
+    def _spec_decode_impl(self, seq: Sequence, max_k: int):
+        self._last_spec_stats = None
+        graphs = self._verify_graphs
+        if not graphs or self._verify_vars is None:
+            return None
+        max_draft = int(self.config.speculative_tokens)
+        max_T = max_draft + 1
+        if not seq.block_table:
+            return None
+        if len(seq.block_table) > self._verify_vars["block_tables"].size(1):
+            return None
+        cap = (
+            min(
+                len(seq.block_table) * self.block_size,
+                self.max_pages_for(seq) * self.block_size,
+            )
+            - seq.kv_len
+        )
+        # Verification consumes k draft tokens plus the bonus row (T = k + 1).
+        k = min(int(max_k), max_draft, cap - 1)
+        if k < 1:
+            return None
+        draft_tokens = None
+        if self.draft_runner is not None:
+            draft_tokens = self.draft_runner.draft(seq, k)
+        else:
+            draft_tokens = self._ngram_draft(seq, k)
+        if not draft_tokens:
+            return None
+        if len(draft_tokens) > k:
+            draft_tokens = draft_tokens[:k]
+        k = len(draft_tokens)
+        T = k + 1
+        if k < 1 or T > max_T or T > cap or T not in graphs:
+            return None
+        vv = self._verify_vars
+        self._ensure_verify_host()
+        host = self._verify_host
+        old_len = len(seq)
+        kv0 = seq.kv_len
+        position0 = old_len - 1
+        host["input_ids"][0] = seq.last_token
+        for j in range(1, T):
+            host["input_ids"][j] = draft_tokens[j - 1]
+        for j in range(T):
+            logical = kv0 + j
+            block_idx = logical // self.block_size
+            slot = logical % self.block_size
+            host["positions"][j] = position0 + j
+            host["slot_mapping"][j] = (
+                seq.block_table[block_idx] * self.block_size + slot
+            )
+            host["temperatures"][j] = float(seq.temperature)
+        qrows = host["query_slot_mapping"]
+        qrows[:T].fill_(-1)
+        for j in range(T):
+            logical = kv0 + j
+            mapping = self.get_query_slot_mapping(seq, j, logical)
+            if mapping is not None:
+                qrows[j, 0] = mapping[0]
+                qrows[j, 1] = mapping[1]
+                qrows[j, 2] = mapping[2]
+        host["context_lens"][0] = kv0 + T
+        bt = host["block_tables"]
+        bt[0].zero_()
+        for j, page in enumerate(seq.block_table):
+            bt[0, j] = page
+        vv["input_ids"][:T].copy_(host["input_ids"][:T], non_blocking=True)
+        vv["positions"][:T].copy_(host["positions"][:T], non_blocking=True)
+        vv["slot_mapping"][:T].copy_(host["slot_mapping"][:T], non_blocking=True)
+        vv["query_slot_mapping"][:T].copy_(
+            host["query_slot_mapping"][:T], non_blocking=True
+        )
+        vv["context_lens"].copy_(host["context_lens"], non_blocking=True)
+        vv["block_tables"].copy_(host["block_tables"], non_blocking=True)
+        vv["temperatures"][:T].copy_(host["temperatures"][:T], non_blocking=True)
+        real_id = seq.request_id
+        slot_id = self._verify_slot_id
+        self._graph_copy_states([real_id], [slot_id], True)
+        graphs[T].replay()
+        y = self.sampler(vv["logits"][:T], vv["temperatures"][:T], None).tolist()
+        accepted = 0
+        while accepted < k and y[accepted] == draft_tokens[accepted]:
+            accepted += 1
+        if accepted == k:
+            cand = list(draft_tokens) + [int(y[k])]
+        else:
+            cand = list(draft_tokens[:accepted]) + [int(y[accepted])]
+        # Truncate at stop/EOS/max_tokens so committed state matches outputs.
+        remaining = seq.max_tokens - seq.num_completion_tokens
+        if remaining <= 0:
+            return None
+        limit = min(len(cand), remaining)
+        kept = []
+        stop_ids = getattr(seq, "stop_token_ids", ())
+        eos = getattr(self.config, "eos", -1)
+        for tok in cand[:limit]:
+            kept.append(tok)
+            hit_eos = (not getattr(seq, "ignore_eos", False)) and tok == eos
+            hit_stop = tok in stop_ids
+            hit_len = seq.num_completion_tokens + len(kept) == seq.max_tokens
+            if hit_eos or hit_stop or hit_len:
+                break
+        if not kept:
+            return None
+        p = len(kept)
+        rec_dst, rec_src = [], []
+        conv_dst, conv_src = [], []
+        for module in self._linear_state_modules:
+            state = module._states.get(real_id)
+            if state is None:
+                continue
+            idx = module.layer_idx
+            rec_dst.append(state["recurrent"])
+            rec_src.append(self._verify_buffers["rec"][idx][p - 1])
+            conv_dst.append(state["conv"])
+            conv_src.append(self._verify_buffers["conv"][idx][p - 1])
+        if rec_dst:
+            torch._foreach_copy_(rec_dst, rec_src)
+            torch._foreach_copy_(conv_dst, conv_src)
+        if self.draft_runner is not None:
+            if p <= k:
+                self.draft_runner.commit(seq, p)
+            else:
+                # Bonus token accepted: draft processed only k inputs; catch
+                # up on the last draft token to stay prefix-aligned.
+                self.draft_runner.commit(seq, k)
+                self.draft_runner.advance_one(draft_tokens[k - 1])
+        self._last_spec_stats = {
+            "draft": k,
+            "accepted": accepted,
+            "bonus": 1 if (accepted == k and p == k + 1) else 0,
+            "tokens": p,
+        }
+        seq.kv_len = kv0 + p
+        seq.prefill_pos = old_len + p - 1
+        seq.num_cached_tokens = seq.kv_len
+        return kept
