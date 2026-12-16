@@ -1350,15 +1350,18 @@ def build_app(
         if log_requests:
             print(f"[anthropic] {message}", flush=True)
 
-    def cleanup_conversations(active_key: str) -> None:
+    def cleanup_conversations(
+        active_key: str, enforce_limit: bool = False
+    ) -> None:
         now = time.time()
         for key, conv in list(conversations.items()):
             if key == active_key or conv.lock.locked():
                 continue
             if now - conv.last_used > session_idle_timeout:
-                conv.session_id and llm.close_session(conv.session_id)
+                if conv.session_id:
+                    llm.close_session(conv.session_id)
                 conversations.pop(key, None)
-        if len(conversations) >= max_conversations:
+        if enforce_limit and len(conversations) >= max_conversations:
             candidates = [
                 (conv.last_used, key)
                 for key, conv in conversations.items()
@@ -1374,9 +1377,13 @@ def build_app(
     def get_conversation(key: str) -> Conversation:
         conv = conversations.get(key)
         if conv is None:
-            cleanup_conversations(key)
+            cleanup_conversations(key, enforce_limit=True)
             conv = Conversation(key=key)
             conversations[key] = conv
+        else:
+            # Reclaim idle sessions even when an existing conversation is
+            # reused (otherwise idle sessions hold query/KV slots forever).
+            cleanup_conversations(key, enforce_limit=False)
         conv.last_used = time.time()
         return conv
 

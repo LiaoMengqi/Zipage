@@ -28,6 +28,7 @@ class Scheduler:
         self.enable_hybrid_engine = config.enable_hybrid_engine
         self.query_cache_len = config.query_cache_len
         self.block_size = self.block_manager.block_size
+        self.speculative_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
         self._last_was_prefill = False
 
     def is_finished(self):
@@ -49,7 +50,11 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         # query slots allocation
-        if self.enable_hybrid_engine and self.running and self.running[-1].query_id == -1:
+        if (
+            self.enable_hybrid_engine
+            and self.running
+            and any(seq.query_id == -1 for seq in self.running)
+        ):
             running_seqs = []
             while self.running and len(self.free_query_ids) > 0:
                 seq = self.running.popleft()
@@ -159,20 +164,32 @@ class Scheduler:
             rejoining_seqs = []
             if seq.query_id != -1:
                 while not self.block_manager.can_append_or_compress(seq):
-                    if self.running and (
-                        self.running[-1].query_id == -1 or self.enable_prefix_cache
-                    ):
+                    if self.running:
                         last_seq = self.running.pop()
-                        if not (last_seq.compressed or last_seq.require_compress):
+                        if not last_seq.require_compress:
                             self.preempt(last_seq)
                         else:
                             rejoining_seqs.append(last_seq)
                     else:
-                        # suspend with out preemption
+                        # No other sequence available to preempt; suspend for
+                        # this step (a pending compression may free memory).
                         running_seqs.append(seq)
                         break
                 else:
                     self.block_manager.may_append(seq)
+                    if self.speculative_tokens > 0:
+                        # Pre-allocate the active page(s) needed to verify the
+                        # next speculative batch so page boundaries do not
+                        # truncate speculation early.
+                        target = (
+                            seq.kv_len + self.speculative_tokens + 1
+                        )
+                        limit_slots = (
+                            self.block_manager.max_pages_for(seq)
+                            * self.block_size
+                        )
+                        if target <= limit_slots:
+                            self.block_manager.ensure_prefill_blocks(seq, target)
                     running_seqs.append(seq)
                     decoding_and_compressing_seqs.append(seq)
             else:
@@ -205,8 +222,14 @@ class Scheduler:
         )
 
     def preempt(self, seq: Sequence):
-        assert seq.compressed == False and seq.require_compress == False
+        assert seq.require_compress == False
         seq.status = SequenceStatus.WAITING
+        # Preemption restarts from the full token sequence; clear compressed
+        # state so the re-prefill treats it as a fresh sequence.
+        seq.compressed = False
+        seq.compress_pages = 0
+        seq.new_block_table = []
+        seq.block_to_release = []
         self._deallocate_query_id(seq)
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)

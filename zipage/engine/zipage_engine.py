@@ -1,6 +1,6 @@
 import atexit
 from dataclasses import fields
-from time import perf_counter
+from time import perf_counter, sleep
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.multiprocessing as mp
@@ -64,6 +64,7 @@ class LLMEngine:
             and config.tensor_parallel_size == 1
             and bool(getattr(self.model_runner, "_verify_graphs", None))
         )
+        self._spec_serial_rr = 0
         if self.speculative_enabled:
             print(
                 f"[zipage] speculative decoding enabled: "
@@ -284,22 +285,24 @@ class LLMEngine:
     def _dispatch_events(self, events: list[tuple[Sequence, int]]):
         if not events:
             return
+        # Group tokens per sequence so a speculative step or batched step
+        # wakes the consumer once per sequence instead of once per token.
+        grouped: dict[Sequence, list[int]] = {}
+        order: list[Sequence] = []
+        for seq, token_id in events:
+            if seq not in grouped:
+                grouped[seq] = []
+                order.append(seq)
+            grouped[seq].append(token_id)
         with self._condition:
             items = [
-                (seq, self._seq_handles.get(seq.request_id), token_id)
-                for seq, token_id in events
+                (seq, self._seq_handles.get(seq.request_id), grouped[seq])
+                for seq in order
             ]
-        remaining = {}
-        for seq, _, _ in items:
-            remaining[seq] = remaining.get(seq, 0) + 1
-        for seq, handle, token_id in items:
-            remaining[seq] -= 1
-            is_last = remaining[seq] == 0
+        for seq, handle, token_ids in items:
             if handle is None or handle.finished:
                 continue
-            # A speculative step may emit several tokens for one sequence;
-            # only mark the final token event as finished.
-            finished = seq.is_finished and is_last
+            finished = seq.is_finished
             reason = seq.finish_reason if finished else None
             if finished and seq.session_id is not None:
                 # Release the session for its next turn before waking the
@@ -310,7 +313,7 @@ class LLMEngine:
             handle.put(
                 StreamEvent(
                     request_id=handle.request_id,
-                    token_ids=[token_id],
+                    token_ids=token_ids,
                     finished=finished,
                     finish_reason=reason,
                 )
@@ -352,9 +355,14 @@ class LLMEngine:
                     if self._stop_event.is_set():
                         break
                 if self.enable_async_compress:
-                    self.async_step()
+                    outputs, num_tokens = self.async_step()
                 else:
-                    self.step()
+                    outputs, num_tokens = self.step()
+                if not outputs and num_tokens == 0:
+                    # No sequence made progress this step (e.g. memory
+                    # pressure or a pending compression); yield instead of
+                    # busy-spinning the scheduler loop.
+                    sleep(0.001)
         except Exception as exc:
             self._serve_error = exc
             with self._condition:
@@ -386,6 +394,35 @@ class LLMEngine:
         token_ids = self.model_runner.call("run", run_seqs, is_prefill)
         return self.scheduler.postprocess(run_seqs, token_ids)
 
+    def _maybe_limit_spec_batch(
+        self, seqs: list[Sequence], is_prefill: bool
+    ) -> list[Sequence]:
+        """Prefer one speculative sequence at a time when acceptance is high.
+
+        With two concurrent decode streams, serializing speculative decode
+        steps round-robin keeps the CUDA-graph verification shape (batch 1)
+        and yields higher per-request and aggregate throughput than falling
+        back to batched single-token decode.  Larger batches still favor
+        standard batched decode, which amortizes weight reads across many
+        sequences.
+        """
+        if (
+            is_prefill
+            or not self.speculative_enabled
+            or len(seqs) <= 1
+            or len(seqs) > 2
+        ):
+            return seqs
+        calls = self.time_record.get("spec_calls", 0)
+        tokens = self.time_record.get("spec_tokens", 0)
+        if calls < 8:
+            return seqs
+        if tokens / calls < 3.0:
+            return seqs
+        idx = self._spec_serial_rr % len(seqs)
+        self._spec_serial_rr += 1
+        return [seqs[idx]]
+
     def step(self):
         self._apply_pending_commands()
         if self.scheduler.is_finished():
@@ -405,6 +442,7 @@ class LLMEngine:
             self.time_record["compress"] = end_time - start_time
             self.time_record["compress_sum"] += end_time - start_time
         self.time_record["compress_reqs"] = len(compress_seqs)
+        seqs = self._maybe_limit_spec_batch(seqs, is_prefill)
         if not is_prefill:
             self.time_record["decode_reqs"] = len(seqs)
         start_time = perf_counter()
@@ -512,6 +550,8 @@ class LLMEngine:
                 compress_concurrency = max(self.max_compress_blocks//max_compress_blocks, 1)
                 self.compress_future = self.executor.submit(self._compress_task, compress_seqs[:compress_concurrency])
 
+        if not is_prefill:
+            run_seqs = self._maybe_limit_spec_batch(run_seqs, False)
         start_time = perf_counter()
         spec_events = None
         spec_count = 0

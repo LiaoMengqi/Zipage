@@ -213,3 +213,62 @@ def test_model_has_mtp_detects_qwen35_config(tmp_path):
         json.dumps({"text_config": {"model_type": "qwen3_5_text", "mtp_num_hidden_layers": 0}})
     )
     assert model_has_mtp(str(tmp_path)) is False
+
+
+def test_scheduler_preempts_compressed_peer_to_make_progress():
+    from zipage.engine.scheduler import Scheduler
+
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        eos=5,
+        num_kvcache_blocks=2,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=1,  # block_manager limit = max_blocks_per_seq = 2
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        max_concurrency=4,
+        enable_hybrid_engine=False,
+        query_cache_len=2,
+        speculative_tokens=0,
+    )
+    sch = Scheduler(cfg)
+    sch.block_manager._allocate_block(0)
+    sch.block_manager._allocate_block(1)
+    a = Sequence([1, 2, 3, 4, 5], SamplingParams(max_tokens=10))
+    b = Sequence([6, 7, 8, 9, 10], SamplingParams(max_tokens=10))
+    for seq, page, qid in ((a, 0, 0), (b, 1, 1)):
+        seq.status = SequenceStatus.RUNNING
+        seq.block_table = [page]
+        seq.kv_len = 4  # at a page boundary with no free blocks
+        seq.query_id = qid
+    b.compressed = True
+    sch.used_query_ids.update({0, 1})
+    sch.free_query_ids.clear()
+    sch.running.extend([a, b])
+    ready, is_prefill = sch.schedule()
+    assert not is_prefill
+    assert ready == [a]
+    assert b in sch.waiting
+    assert b.compressed is False
+    assert b.query_id == -1
+
+
+def test_engine_prefers_serialized_spec_for_two_streams():
+    from zipage.engine.zipage_engine import LLMEngine
+
+    engine = object.__new__(LLMEngine)
+    engine.speculative_enabled = True
+    engine._spec_serial_rr = 0
+    engine.time_record = {"spec_calls": 10, "spec_tokens": 40}
+    seqs = [Sequence([1, 2]), Sequence([3, 4])]
+    first = engine._maybe_limit_spec_batch(seqs, False)
+    second = engine._maybe_limit_spec_batch(seqs, False)
+    assert len(first) == len(second) == 1
+    assert first[0] is not second[0]
+    # Low acceptance batches normally; prefill is never limited.
+    engine.time_record = {"spec_calls": 10, "spec_tokens": 18}
+    assert len(engine._maybe_limit_spec_batch(seqs, False)) == 2
+    engine.time_record = {"spec_calls": 10, "spec_tokens": 40}
+    assert len(engine._maybe_limit_spec_batch(seqs, True)) == 2
