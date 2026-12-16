@@ -15,7 +15,7 @@ import argparse
 import os
 import time
 
-from zipage.cli import resolve_model_path
+from zipage.cli import model_has_mtp, resolve_model_path
 from zipage.llm import ZipLLM
 
 
@@ -114,7 +114,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "For larger Qwen3.5 models (e.g. 9B), automatically use a sibling "
             "Qwen3.5-0.8B directory as the speculative draft model when present "
-            "(default: enabled). Disable with --no-auto-draft-model."
+            "and no built-in MTP head is used (default: enabled). Disable with "
+            "--no-auto-draft-model."
+        ),
+    )
+    parser.add_argument(
+        "--mtp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use Qwen3.5's built-in MTP head (mtp.* weights in the checkpoint) "
+            "as the speculative draft head (default: enabled when present). "
+            "Disable with --no-mtp to fall back to a draft model or n-gram."
         ),
     )
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
@@ -214,26 +225,30 @@ def main(argv=None):
     if draft_model is not None:
         draft_model = resolve_model_path(draft_model)
     speculative_tokens = args.speculative_tokens
-    if (
-        draft_model is None
-        and speculative_tokens == 0
-        and getattr(args, "auto_draft_model", True)
-    ):
-        model_norm = os.path.normpath(model_path)
-        base_name = os.path.basename(model_norm)
-        if "Qwen3.5" in base_name and "0.8B" not in base_name:
-            candidate = os.path.join(
-                os.path.dirname(model_norm), "Qwen3.5-0.8B"
-            )
-            if os.path.isdir(candidate):
-                draft_model = candidate
-                print(
-                    f"[zipage] auto-detected draft model {candidate} "
-                    f"for speculative decoding (--no-auto-draft-model to disable)",
-                    flush=True,
+    use_mtp = bool(args.mtp) and model_has_mtp(model_path)
+    if draft_model is None and speculative_tokens == 0:
+        if use_mtp:
+            speculative_tokens = 4
+        elif getattr(args, "auto_draft_model", True):
+            model_norm = os.path.normpath(model_path)
+            base_name = os.path.basename(model_norm)
+            if "Qwen3.5" in base_name and "0.8B" not in base_name:
+                candidate = os.path.join(
+                    os.path.dirname(model_norm), "Qwen3.5-0.8B"
                 )
-    if draft_model is not None and speculative_tokens == 0:
-        speculative_tokens = 4
+                if os.path.isdir(candidate):
+                    draft_model = candidate
+                    print(
+                        f"[zipage] auto-detected draft model {candidate} "
+                        f"for speculative decoding (--no-auto-draft-model to disable)",
+                        flush=True,
+                    )
+    if draft_model is not None:
+        use_mtp = False
+        if speculative_tokens == 0:
+            speculative_tokens = 4
+    if use_mtp:
+        print("[zipage] using built-in MTP head for speculative decoding", flush=True)
     use_cuda_graph = args.cuda_graph or speculative_tokens > 0 or draft_model is not None
     print(f"Loading model from {model_path} ...", flush=True)
     load_start = time.perf_counter()
@@ -270,6 +285,7 @@ def main(argv=None):
         max_compress_blocks=args.max_compress_blocks,
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,
+        use_mtp=use_mtp,
     )
     print(
         f"Model loaded in {time.perf_counter() - load_start:.1f}s: {model_path}",

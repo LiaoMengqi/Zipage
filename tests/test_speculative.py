@@ -198,3 +198,18 @@ def test_detokenizer_records_matched_stop_string():
     assert hit
     assert det.matched_stop == "END"
     assert out == "hello"
+
+
+def test_model_has_mtp_detects_qwen35_config(tmp_path):
+    import json
+    from zipage.cli import model_has_mtp
+
+    assert model_has_mtp(str(tmp_path)) is False
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"model_type": "qwen3_5_text", "mtp_num_hidden_layers": 1}})
+    )
+    assert model_has_mtp(str(tmp_path)) is True
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"model_type": "qwen3_5_text", "mtp_num_hidden_layers": 0}})
+    )
+    assert model_has_mtp(str(tmp_path)) is False

@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -191,6 +192,23 @@ def enable_bracketed_paste():
         pass
 
 
+def model_has_mtp(model_path: str) -> bool:
+    """Return True if a Qwen3.5 checkpoint advertises a built-in MTP head."""
+    try:
+        with open(os.path.join(model_path, "config.json"), "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    tc = cfg.get("text_config", cfg)
+    model_type = str(tc.get("model_type", ""))
+    if not model_type.startswith("qwen3_5"):
+        return False
+    try:
+        return int(tc.get("mtp_num_hidden_layers", 0) or 0) > 0
+    except Exception:
+        return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zipage-chat",
@@ -241,6 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Auto-use a sibling Qwen3.5-0.8B draft model for larger Qwen3.5 models",
+    )
+    parser.add_argument(
+        "--mtp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use the checkpoint's built-in MTP head for speculative decoding",
     )
     parser.add_argument(
         "--cuda-graph",
@@ -326,22 +350,24 @@ def main(argv=None):
     if draft_model is not None:
         draft_model = resolve_model_path(draft_model)
     speculative_tokens = getattr(args, "speculative_tokens", 0)
-    if (
-        draft_model is None
-        and speculative_tokens == 0
-        and getattr(args, "auto_draft_model", True)
-    ):
-        model_norm = os.path.normpath(model_path)
-        base_name = os.path.basename(model_norm)
-        if "Qwen3.5" in base_name and "0.8B" not in base_name:
-            candidate = os.path.join(
-                os.path.dirname(model_norm), "Qwen3.5-0.8B"
-            )
-            if os.path.isdir(candidate):
-                draft_model = candidate
-                print(f"[zipage] auto-detected draft model {candidate}", flush=True)
-    if draft_model is not None and speculative_tokens == 0:
-        speculative_tokens = 4
+    use_mtp = bool(getattr(args, "mtp", True)) and model_has_mtp(model_path)
+    if draft_model is None and speculative_tokens == 0:
+        if use_mtp:
+            speculative_tokens = 4
+        elif getattr(args, "auto_draft_model", True):
+            model_norm = os.path.normpath(model_path)
+            base_name = os.path.basename(model_norm)
+            if "Qwen3.5" in base_name and "0.8B" not in base_name:
+                candidate = os.path.join(
+                    os.path.dirname(model_norm), "Qwen3.5-0.8B"
+                )
+                if os.path.isdir(candidate):
+                    draft_model = candidate
+                    print(f"[zipage] auto-detected draft model {candidate}", flush=True)
+    if draft_model is not None:
+        use_mtp = False
+        if speculative_tokens == 0:
+            speculative_tokens = 4
     if args.seed is not None:
         import torch
 
@@ -368,6 +394,7 @@ def main(argv=None):
         fp8_weights=args.fp8_weights,
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,
+        use_mtp=use_mtp,
         enforce_eager=not (args.cuda_graph or speculative_tokens > 0 or draft_model is not None),
         enable_async_compress=args.enable_async_compress,
         enable_hybrid_engine=args.enable_hybrid_engine,

@@ -9,7 +9,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 
 ## News
 
-- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (draft model or n-gram drafting, CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback, bonus token, auto-detected `Qwen3.5-0.8B` draft for `Qwen3.5-9B`), fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
+- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token), fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
 - **2026-12-16**: Added `zipage-serve` unified Anthropic Messages (Claude Code) and OpenAI-compatible server, `zipage-chat` CLI, online engine with persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, kernel optimizations, and tests.
 - **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
@@ -21,7 +21,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 * **Persistent Multi-turn Sessions** - Reuse compressed KV cache and hybrid recurrent state across turns by suffix-prefilling only the new user tokens.
 * **Online & Offline Serving** - Streaming `add_request` / `abort` APIs, background serving loop, `zipage-serve` HTTP server (Anthropic Messages + OpenAI-compatible endpoints, Claude Code integration), and the `zipage-chat` terminal client.
 * **Hybrid Model Support** - Standard Transformer models plus Qwen3.5 / MiniCPM-V hybrid linear-attention models via `flash-linear-attention` GatedDeltaNet kernels.
-* **Lossless Speculative Decoding** - Draft-model (e.g. Qwen3.5-0.8B + Qwen3.5-9B) or n-gram lookup speculation with CUDA-graph multi-token verification, hybrid recurrent/conv state snapshots and rollback, and exact target sampling (greedy or temperature).
+* **Lossless Speculative Decoding** - Uses Qwen3.5's built-in checkpoint MTP head by default, with optional external draft model (e.g. Qwen3.5-0.8B + Qwen3.5-9B) or n-gram lookup drafting, CUDA-graph multi-token verification, hybrid recurrent/conv state snapshots and rollback, and exact target sampling (greedy or temperature).
 * **Optimized Compression Suite** - Fused attention-score reduction, lightning redundancy scoring, parallelized KV compaction, configurable compression scoring, prefix caching, asynchronous compression, and tensor parallelism.
 
 Supported models
@@ -182,44 +182,68 @@ curl http://127.0.0.1:8000/metrics
 
 ### Speculative Decoding
 
-Zipage supports lossless speculative decoding for Qwen3.5 hybrid models. A
-smaller same-family draft model proposes up to `K` tokens, and the target
-model verifies all of them in one CUDA-graph forward pass while sharing target
-logits for exact greedy or temperature sampling. Hybrid recurrent/conv states
-are snapshotted per verified token so rejected suffixes roll back cleanly, and
-accepted drafts can also emit one bonus token.
+Zipage supports lossless speculative decoding for Qwen3.5 hybrid models. Draft
+tokens are verified by the target model in one CUDA-graph forward pass (up to
+`K` draft tokens plus a bonus token) with exact greedy or temperature sampling.
+Hybrid recurrent/conv states are snapshotted per verified token so rejected
+suffixes roll back cleanly.
 
-For larger Qwen3.5 checkpoints (e.g. `Qwen3.5-9B`), a sibling `Qwen3.5-0.8B`
-checkpoint next to the target model directory is detected automatically
-(`--no-auto-draft-model` disables it), and CUDA graphs are enabled automatically
-when speculative decoding is active:
+Qwen3.5 checkpoints include a built-in **MTP head** (`mtp.*` weights: FC
+projection of normed token embedding + target hidden state, one full-attention
+decoder layer, final norm, sharing target embeddings and `lm_head`). Zipage
+loads this head automatically and uses it as the default draft head for
+speculative decoding, so no separate draft checkpoint is required:
 
 ```shell
 zipage-serve Qwen3.5-9B --port 8000
 # equivalent explicit form:
-zipage-serve Qwen3.5-9B --port 8000 --cuda-graph \
-  --draft-model Qwen3.5-0.8B --speculative-tokens 4
+zipage-serve Qwen3.5-9B --port 8000 --cuda-graph --mtp --speculative-tokens 4
 ```
 
-Without a draft model, `--speculative-tokens 4` uses prompt n-gram lookup
-drafting. `--draft-model` defaults `--speculative-tokens` to 4. Speculative
-decoding runs for a single active decode sequence and falls back to standard
-batched decoding when multiple sequences decode concurrently.
+The MTP head keeps its own per-sequence KV context built from target prefill /
+decode hidden states, uses CUDA-graph unrolled drafting, rolls back via KV
+context length plus target hidden snapshots, and performs a one-step catch-up
+entry when the bonus token is accepted. Its context pages come from a bounded
+pool (64-512 pages) and are freed when requests/sessions close.
 
-Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization):
-Qwen3.5-9B single-token graph decode is ~85 tok/s; adding the Qwen3.5-0.8B
-draft model reaches ~145 tok/s on code generation and ~160-210 tok/s on
-structured/counting outputs, with `/stats.timings` exposing `spec_calls`,
-`spec_draft`, `spec_tokens`, and `spec_bonus` for monitoring acceptance.
-During speculative steps `timings.decode` reports effective per-generated-token
-latency while `timings.decode_step` reports the full verification step time.
+Alternatives:
+
+```shell
+# External draft model (explicit --draft-model takes precedence over MTP):
+zipage-serve Qwen3.5-9B --port 8000 --no-mtp \
+  --draft-model Qwen3.5-0.8B --speculative-tokens 4
+# n-gram lookup drafting without a draft model or MTP:
+zipage-serve Qwen3.5-9B --port 8000 --no-mtp --no-auto-draft-model \
+  --speculative-tokens 4
+```
+
+When `--no-mtp` is used for a larger Qwen3.5 model, a sibling `Qwen3.5-0.8B`
+checkpoint next to the target model directory is detected automatically
+(`--no-auto-draft-model` disables it). CUDA graphs are enabled automatically
+when speculative decoding is active. Speculative decoding runs for a single
+active decode sequence and falls back to standard batched decoding when
+multiple sequences decode concurrently (MTP draft state is kept in sync on
+normal decode steps).
+
+Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization),
+using the external `Qwen3.5-0.8B` draft path: Qwen3.5-9B single-token graph
+decode is ~85 tok/s; speculative decoding reaches ~145 tok/s on code generation
+and ~160-210 tok/s on structured/counting outputs. `/stats.timings` exposes
+`spec_calls`, `spec_draft`, `spec_tokens`, and `spec_bonus` for monitoring
+acceptance; during speculative steps `timings.decode` reports effective
+per-generated-token latency while `timings.decode_step` reports the full
+verification step time.
 
 Glossary of relevant server flags:
 
-- `--draft-model PATH`: explicit draft model path/name (e.g. `Qwen3.5-0.8B`).
-- `--speculative-tokens N`: maximum draft tokens verified per step (0 disables).
-- `--auto-draft-model / --no-auto-draft-model`: auto-use sibling
-  `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
+- `--mtp / --no-mtp`: use the checkpoint's built-in MTP head as draft source
+  when available (default enabled).
+- `--draft-model PATH`: explicit external draft model path/name (e.g.
+  `Qwen3.5-0.8B`); overrides MTP and defaults `--speculative-tokens` to 4.
+- `--speculative-tokens N`: maximum draft tokens verified per step (0 disables;
+  defaults to 4 when a draft head or draft model is available).
+- `--auto-draft-model / --no-auto-draft-model`: when not using MTP, auto-use a
+  sibling `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
 - `--cuda-graph`: capture decode and verification graphs (auto-enabled with
   speculative decoding).
 
@@ -259,9 +283,9 @@ claude
   it.
 - `--cuda-graph` captures decode forward with CUDA graphs (batches up to 8;
   automatically enabled when speculative decoding is active, otherwise opt-in
-  with default eager). Speculative decoding (`--draft-model` /
-  `--speculative-tokens`) is auto-configured for a sibling `Qwen3.5-0.8B`
-  checkpoint when serving `Qwen3.5-9B`; see Speculative Decoding above.
+  with default eager). Speculative decoding uses Qwen3.5's built-in MTP head
+  by default (`--no-mtp` disables it and allows an external draft model or
+  sibling `Qwen3.5-0.8B` fallback); see Speculative Decoding above.
 - `--thinking-mode auto|on|off` controls Qwen3.5 thinking (default `auto`:
   only when the Anthropic request sets `thinking.type = "enabled"`). Disabling
   thinking for normal turns significantly lowers response latency.
@@ -296,7 +320,7 @@ zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
   `--max-num-batched-tokens`, `--system-prompt`, `--no-chat-template`,
   `--enable-async-compress`, `--use-global-score`, `--use-redundancy`,
   `--enable-pooling`, `--use-attention-sink`, `--gpu-memory-utilization`,
-  `--cuda-graph`, `--draft-model`, `--speculative-tokens`,
+  `--cuda-graph`, `--mtp/--no-mtp`, `--draft-model`, `--speculative-tokens`,
   `--no-auto-draft-model`, `--debug` (print KV page usage after each reply),
   `--color auto|always|never` (terminal colors; respect `NO_COLOR`).
 - In-chat commands: `/clear` resets the session, `/help`, `/exit` or `/quit`.

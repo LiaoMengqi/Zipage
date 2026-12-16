@@ -130,6 +130,7 @@ def collect_stats(
             "enforce_eager",
             "speculative_tokens",
             "draft_model",
+            "use_mtp",
         ):
             if hasattr(config, field):
                 value = getattr(config, field)

@@ -36,6 +36,11 @@ class _NoopCudaEvent:
 
 
 class ModelRunner:
+    draft_runner = None
+    mtp_runner = None
+    _in_warmup = False
+    _last_prefill_meta = None
+    _last_decode_meta = None
 
     def __init__(
         self,
@@ -74,6 +79,10 @@ class ModelRunner:
         self._verify_slot_id = None
         self._linear_state_modules = []
         self.draft_runner = None
+        self.mtp_runner = None
+        self._in_warmup = False
+        self._last_prefill_meta = None
+        self._last_decode_meta = None
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -147,23 +156,39 @@ class ModelRunner:
                 f"{perf_counter() - t_fp8_start:.1f}s",
                 flush=True,
             )
-        if (
-            getattr(config, "draft_model", None)
-            and getattr(config, "speculative_tokens", 0) >= 2
-        ):
-            from zipage.engine.spec_draft import DraftRunner
+        if getattr(config, "speculative_tokens", 0) >= 2:
+            if getattr(config, "draft_model", None) is not None:
+                from zipage.engine.spec_draft import DraftRunner
 
-            try:
-                self.draft_runner = DraftRunner(config.draft_model, config)
-            except Exception as exc:
-                print(
-                    f"[zipage] failed to load draft model "
-                    f"{config.draft_model}: {exc}; disabling speculative decoding",
-                    flush=True,
-                )
-                self.draft_runner = None
-                config.speculative_tokens = 0
-                torch.cuda.empty_cache()
+                try:
+                    self.draft_runner = DraftRunner(config.draft_model, config)
+                except Exception as exc:
+                    print(
+                        f"[zipage] failed to load draft model "
+                        f"{config.draft_model}: {exc}; disabling speculative decoding",
+                        flush=True,
+                    )
+                    self.draft_runner = None
+                    config.speculative_tokens = 0
+                    torch.cuda.empty_cache()
+            elif (
+                getattr(config, "use_mtp", True)
+                and hf_config.model_type in ("qwen3_5_text", "qwen3_5")
+            ):
+                from zipage.engine.spec_mtp import MtpRunner
+
+                try:
+                    self.mtp_runner = MtpRunner(
+                        config.model, config, self.model
+                    )
+                except Exception as exc:
+                    print(
+                        f"[zipage] failed to initialize built-in MTP head "
+                        f"({exc}); falling back to other draft sources",
+                        flush=True,
+                    )
+                    self.mtp_runner = None
+                    torch.cuda.empty_cache()
         self.sampler = Sampler(config.repetition_penalty)
         self.compress_stream = torch.cuda.Stream()
         self.run_stream = torch.cuda.Stream()
@@ -322,7 +347,13 @@ class ModelRunner:
             min(max_num_batched_tokens // warmup_len, self.config.max_num_seqs),
         )
         seqs = [Sequence([0] * warmup_len) for _ in range(num_seqs)]
-        self.run(seqs, True)
+        self._in_warmup = True
+        try:
+            self.run(seqs, True)
+        finally:
+            self._in_warmup = False
+            self._last_prefill_meta = None
+            self._last_decode_meta = None
         if self.is_hybrid:
             self.free_request_states([seq.request_id for seq in seqs])
         torch.cuda.empty_cache()
@@ -465,6 +496,8 @@ class ModelRunner:
             self.model.model, "clear_request_states"
         ):
             self.model.model.clear_request_states(request_ids)
+        if self.mtp_runner is not None:
+            self.mtp_runner.free_requests(request_ids)
 
     def max_pages_for(self, seq: Sequence) -> int:
         if self.dynamic_cache_ratio > 0:
@@ -510,6 +543,7 @@ class ModelRunner:
         slot_mapping = []
         query_slot_mapping = []
         block_tables = None
+        prefill_meta = [] if (self.mtp_runner is not None and not self._in_warmup) else None
         if self.is_hybrid:
             self.free_request_states(
                 [seq.request_id for seq in seqs if seq.prefill_pos == 0]
@@ -527,6 +561,16 @@ class ModelRunner:
             input_ids.extend(seq.token_ids[start_pos:end_pos])
             positions.extend(range(start_pos, end_pos))
             q_base = cu_seqlens_q[-1]
+            if prefill_meta is not None:
+                prefill_meta.append(
+                    {
+                        "seq": seq,
+                        "tokens": list(seq.token_ids[start_pos:end_pos]),
+                        "start_pos": start_pos,
+                        "row_start": q_base,
+                        "row_len": seqlen_q,
+                    }
+                )
             # Only the last block touched by this chunk can contribute to the
             # per-request query cache (avoid duplicate slot writes when a
             # chunk spans multiple pages). Only the final query_cache_len
@@ -592,6 +636,7 @@ class ModelRunner:
             ).cuda(non_blocking=True)
         else:
             query_slot_mapping = None
+        self._last_prefill_meta = prefill_meta
         set_context(
             True,
             cu_seqlens_q,
@@ -894,6 +939,11 @@ class ModelRunner:
             ).cuda(non_blocking=True)
         else:
             query_slot_mapping = None
+        self._last_decode_meta = (
+            [(seq.request_id, seq.last_token) for seq in seqs]
+            if (self.mtp_runner is not None and not self._in_warmup)
+            else None
+        )
         set_context(
             False,
             slot_mapping=slot_mapping,
@@ -1038,7 +1088,9 @@ class ModelRunner:
         host["block_tables"][:bs].zero_()
         query_rows = host["query_slot_mapping"]
         query_rows[:bs].fill_(-1)
+        consumed_tokens = []
         for i, seq in enumerate(seqs):
+            consumed_tokens.append(seq.last_token)
             logical = seq.kv_len
             block_idx = logical // self.block_size
             slot = logical % self.block_size
@@ -1072,6 +1124,10 @@ class ModelRunner:
         self._graph_copy_states(real_ids, slot_ids, True)
         graph.replay()
         self._graph_copy_states(real_ids, slot_ids, False)
+        if self.mtp_runner is not None and not self._in_warmup:
+            self.mtp_runner.on_normal_decode(
+                real_ids, consumed_tokens, gv["outputs"][:bs]
+            )
         if "logits" in gv:
             logits = gv["logits"][:bs]
         else:
@@ -1088,7 +1144,22 @@ class ModelRunner:
             or self.graph_vars is None
             or input_ids.size(0) > self.graph_max_bs
         ):
-            return self.model.compute_logits(self.model(input_ids, positions))
+            hidden = self.model(input_ids, positions)
+            logits = self.model.compute_logits(hidden)
+            if self.mtp_runner is not None and not self._in_warmup:
+                if is_prefill and self._last_prefill_meta:
+                    self.mtp_runner.on_prefill_hidden(
+                        self._last_prefill_meta, hidden
+                    )
+                    self._last_prefill_meta = None
+                elif not is_prefill and self._last_decode_meta:
+                    self.mtp_runner.on_normal_decode(
+                        [rid for rid, _ in self._last_decode_meta],
+                        [tok for _, tok in self._last_decode_meta],
+                        hidden,
+                    )
+                    self._last_decode_meta = None
+            return logits
         context = get_context()
         bs = input_ids.size(0)
         block_tables = context.block_tables
@@ -1126,6 +1197,13 @@ class ModelRunner:
         self._graph_copy_states(real_ids, slot_ids, True)
         graph.replay()
         self._graph_copy_states(real_ids, slot_ids, False)
+        if self.mtp_runner is not None and not self._in_warmup and self._last_decode_meta:
+            self.mtp_runner.on_normal_decode(
+                [rid for rid, _ in self._last_decode_meta],
+                [tok for _, tok in self._last_decode_meta],
+                gv["outputs"][:bs],
+            )
+            self._last_decode_meta = None
         if "logits" in gv:
             return gv["logits"][:bs]
         return self.model.compute_logits(gv["outputs"][:bs])
@@ -1353,6 +1431,9 @@ class ModelRunner:
             dtype=dtype,
             device=device,
         )
+        hidden_out = torch.zeros(
+            (max_T, int(hf_config.hidden_size)), dtype=dtype, device=device
+        )
         temperatures = torch.zeros(max_T, dtype=torch.float32, device=device)
         if self.kv_cache.numel() > 0:
             self.kv_cache[:, :, 0].zero_()
@@ -1375,15 +1456,13 @@ class ModelRunner:
             )
             capture_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(capture_stream):
-                logits[:T] = self.model.compute_logits(
-                    self.model(input_ids[:T], positions[:T])
-                )
+                hidden_out[:T] = self.model(input_ids[:T], positions[:T])
+                logits[:T] = self.model.compute_logits(hidden_out[:T])
             torch.cuda.current_stream().wait_stream(capture_stream)
             torch.cuda.synchronize()
             with torch.cuda.graph(graph, pool, stream=capture_stream):
-                logits[:T] = self.model.compute_logits(
-                    self.model(input_ids[:T], positions[:T])
-                )
+                hidden_out[:T] = self.model(input_ids[:T], positions[:T])
+                logits[:T] = self.model.compute_logits(hidden_out[:T])
             torch.cuda.synchronize()
             if pool is None:
                 pool = graph.pool()
@@ -1398,6 +1477,7 @@ class ModelRunner:
             context_lens=context_lens,
             block_tables=block_tables,
             logits=logits,
+            hidden=hidden_out,
             temperatures=temperatures,
         )
         self._verify_host = None
@@ -1478,7 +1558,9 @@ class ModelRunner:
         if k < 1:
             return None
         draft_tokens = None
-        if self.draft_runner is not None:
+        if self.mtp_runner is not None:
+            draft_tokens = self.mtp_runner.draft(seq, k)
+        elif self.draft_runner is not None:
             draft_tokens = self.draft_runner.draft(seq, k)
         else:
             draft_tokens = self._ngram_draft(seq, k)
@@ -1575,7 +1657,11 @@ class ModelRunner:
         if rec_dst:
             torch._foreach_copy_(rec_dst, rec_src)
             torch._foreach_copy_(conv_dst, conv_src)
-        if self.draft_runner is not None:
+        if self.mtp_runner is not None:
+            self.mtp_runner.commit(
+                seq, p, draft_tokens, self._verify_vars["hidden"][:T]
+            )
+        elif self.draft_runner is not None:
             if p <= k:
                 self.draft_runner.commit(seq, p)
             else:

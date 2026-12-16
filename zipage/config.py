@@ -60,6 +60,7 @@ class Config:
     # it defaults to 4.
     speculative_tokens: int = 0
     draft_model: str | None = None
+    use_mtp: bool = True
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
