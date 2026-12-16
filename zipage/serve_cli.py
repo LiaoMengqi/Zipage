@@ -112,8 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "For Qwen3.5-9B, automatically use a sibling Qwen3.5-0.8B "
-            "directory as the speculative draft model when present "
+            "For larger Qwen3.5 models (e.g. 9B), automatically use a sibling "
+            "Qwen3.5-0.8B directory as the speculative draft model when present "
             "(default: enabled). Disable with --no-auto-draft-model."
         ),
     )
@@ -220,7 +220,8 @@ def main(argv=None):
         and getattr(args, "auto_draft_model", True)
     ):
         model_norm = os.path.normpath(model_path)
-        if "9B" in os.path.basename(model_norm):
+        base_name = os.path.basename(model_norm)
+        if "Qwen3.5" in base_name and "0.8B" not in base_name:
             candidate = os.path.join(
                 os.path.dirname(model_norm), "Qwen3.5-0.8B"
             )

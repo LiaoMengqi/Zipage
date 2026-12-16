@@ -240,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--auto-draft-model",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Auto-use a sibling Qwen3.5-0.8B draft model for Qwen3.5-9B",
+        help="Auto-use a sibling Qwen3.5-0.8B draft model for larger Qwen3.5 models",
     )
     parser.add_argument(
         "--cuda-graph",
@@ -332,7 +332,8 @@ def main(argv=None):
         and getattr(args, "auto_draft_model", True)
     ):
         model_norm = os.path.normpath(model_path)
-        if "9B" in os.path.basename(model_norm):
+        base_name = os.path.basename(model_norm)
+        if "Qwen3.5" in base_name and "0.8B" not in base_name:
             candidate = os.path.join(
                 os.path.dirname(model_norm), "Qwen3.5-0.8B"
             )

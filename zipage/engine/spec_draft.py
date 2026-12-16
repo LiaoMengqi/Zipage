@@ -146,6 +146,13 @@ class DraftRunner:
             slot_mapping=torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
             context_lens=torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True),
         )
+        # Dedicated pinned staging buffers for bonus catch-up (no sync).
+        self._advance_host = dict(
+            input_ids=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
+            positions=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
+            slot_mapping=torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
+            context_lens=torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True),
+        )
         # Warm up prefill kernels so the first request does not pay JIT cost.
         try:
             self._prefill_tokens([0, 0], 0, 0)
@@ -417,11 +424,23 @@ class DraftRunner:
 
     @torch.inference_mode()
     def advance_one(self, token_id: int):
-        """Advance the draft context by one extra already-accepted token."""
+        """Advance the draft context by one already-accepted token (no sync)."""
         if token_id is None:
             return
         abs_pos = self._processed_len
         kv_pos = self._draft_kv_len
-        self._decode_one(int(token_id), abs_pos, kv_pos)
+        if 1 in self._draft_graphs:
+            host = self._advance_host
+            host["input_ids"][0] = int(token_id)
+            host["positions"][0] = abs_pos
+            host["slot_mapping"][0] = kv_pos
+            host["context_lens"][0] = kv_pos + 1
+            self._input_ids.copy_(host["input_ids"], non_blocking=True)
+            self._positions.copy_(host["positions"], non_blocking=True)
+            self._slot_mapping.copy_(host["slot_mapping"], non_blocking=True)
+            self._context_lens.copy_(host["context_lens"], non_blocking=True)
+            self._draft_graphs[1].replay()
+        else:
+            self._decode_one(int(token_id), abs_pos, kv_pos)
         self._processed_len += 1
         self._draft_kv_len += 1

@@ -176,3 +176,25 @@ def test_dispatch_events_marks_only_last_token_finished():
             break
     assert tokens == [7, 8, 9]
     assert handle.finished
+
+
+def test_detokenizer_records_matched_stop_string():
+    class Tok:
+        def decode(self, ids, **kwargs):
+            return "".join(chr(i) for i in ids)
+
+    from zipage.engine.detokenizer import IncrementalDetokenizer
+
+    det = IncrementalDetokenizer(
+        Tok(), skip_special_tokens=False, stop_strings=["END"]
+    )
+    out = ""
+    hit = False
+    for ch in "helloENDworld":
+        delta, hit = det.add_token(ord(ch))
+        out += delta
+        if hit:
+            break
+    assert hit
+    assert det.matched_stop == "END"
+    assert out == "hello"

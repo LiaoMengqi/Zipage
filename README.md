@@ -170,7 +170,8 @@ The server exposes monitoring endpoints on the same port:
 
 - `GET /stats` (alias `GET /monitor`): JSON snapshot with engine config, KV page
   usage/occupancy, scheduler waiting/running counts, active requests, persistent
-  sessions, timings, and serve-thread status.
+  sessions, timings (including speculative decoding counters), and serve-thread
+  status.
 - `GET /metrics`: Prometheus text format metrics (`zipage_up`,
   `zipage_kv_cache_used_pages`, `zipage_requests_active`, etc.).
 
@@ -188,9 +189,10 @@ logits for exact greedy or temperature sampling. Hybrid recurrent/conv states
 are snapshotted per verified token so rejected suffixes roll back cleanly, and
 accepted drafts can also emit one bonus token.
 
-For `Qwen3.5-9B`, a sibling `Qwen3.5-0.8B` checkpoint next to the target model
-directory is detected automatically (`--no-auto-draft-model` disables it), and
-CUDA graphs are enabled automatically when speculative decoding is active:
+For larger Qwen3.5 checkpoints (e.g. `Qwen3.5-9B`), a sibling `Qwen3.5-0.8B`
+checkpoint next to the target model directory is detected automatically
+(`--no-auto-draft-model` disables it), and CUDA graphs are enabled automatically
+when speculative decoding is active:
 
 ```shell
 zipage-serve Qwen3.5-9B --port 8000
@@ -208,14 +210,16 @@ Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization):
 Qwen3.5-9B single-token graph decode is ~85 tok/s; adding the Qwen3.5-0.8B
 draft model reaches ~145 tok/s on code generation and ~160-210 tok/s on
 structured/counting outputs, with `/stats.timings` exposing `spec_calls`,
-`spec_draft`, and `spec_tokens` for monitoring acceptance.
+`spec_draft`, `spec_tokens`, and `spec_bonus` for monitoring acceptance.
+During speculative steps `timings.decode` reports effective per-generated-token
+latency while `timings.decode_step` reports the full verification step time.
 
 Glossary of relevant server flags:
 
 - `--draft-model PATH`: explicit draft model path/name (e.g. `Qwen3.5-0.8B`).
 - `--speculative-tokens N`: maximum draft tokens verified per step (0 disables).
 - `--auto-draft-model / --no-auto-draft-model`: auto-use sibling
-  `Qwen3.5-0.8B` for `Qwen3.5-9B` (default enabled).
+  `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
 - `--cuda-graph`: capture decode and verification graphs (auto-enabled with
   speculative decoding).
 
