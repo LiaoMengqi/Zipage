@@ -25,6 +25,7 @@ class Scheduler:
         self.running: deque[Sequence] = deque()
         self.enable_hybrid_engine = config.enable_hybrid_engine
         self.block_size = self.block_manager.block_size
+        Sequence.block_size = self.block_size
         self.speculative_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
         self._last_was_prefill = False
 

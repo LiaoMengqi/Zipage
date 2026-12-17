@@ -19,10 +19,10 @@ class Config:
     hf_config: AutoConfig | None = None
     eos: int = -1
     pad: int = -1
-    kvcache_block_size: int = 256
+    kvcache_block_size: int = 512
     num_kvcache_blocks: int = -1
     # compress config
-    max_cache_blocks_per_seq: int = 8
+    max_cache_blocks_per_seq: int = 9
     # Dynamic KV budget: total page limit = max(min_cache_pages,
     # floor(num_tokens * dynamic_cache_ratio / kvcache_block_size)).
     # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.

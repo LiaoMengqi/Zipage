@@ -215,8 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Chat with a Zipage model in the terminal (multi-turn session).",
     )
     parser.add_argument("model", help="Model name (searched in ./models, /mnt/e/models, ZIPAGE_MODEL_DIR) or path")
-    parser.add_argument("--kv-budget", type=int, default=2048, help="Minimum compressed KV budget in tokens (default: 2048)")
-    parser.add_argument("--block-size", type=int, default=256, help="KV page size in tokens (default: 256)")
+    parser.add_argument("--kv-budget", type=int, default=4608, help="Minimum compressed KV budget in tokens (default: 4608)")
+    parser.add_argument("--block-size", type=int, default=512, help="KV page size in tokens (default: 512)")
     parser.add_argument("--max-cache-blocks-per-seq", type=int, default=None, help="Override compressed KV block budget directly (default: kv-budget / block-size)")
     parser.add_argument(
         "--kv-ratio",
@@ -228,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-pages",
         type=int,
         default=None,
-        help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1)",
+        help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1 = 10)",
     )
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)

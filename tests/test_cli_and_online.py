@@ -25,8 +25,8 @@ def test_cli_parser_defaults():
     parser = build_parser()
     args = parser.parse_args(["Qwen3-0.6B"])
     assert args.model == "Qwen3-0.6B"
-    assert args.kv_budget == 2048
-    assert args.block_size == 256
+    assert args.kv_budget == 4608
+    assert args.block_size == 512
     assert args.kv_ratio == pytest.approx(0.2)
     assert args.min_pages is None
     assert args.use_redundancy is True
