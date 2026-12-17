@@ -284,6 +284,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--speculative-draft-vocab",
+        type=int,
+        default=16384,
+        help=(
+            "Restrict the MTP draft lm_head to N candidate rows (a static "
+            "prefix plus recent context tokens) to cut draft weight traffic "
+            "(default 16384; 0 = full vocabulary). Target verification still "
+            "uses the full vocabulary, so outputs remain lossless."
+        ),
+    )
+    parser.add_argument(
         "--auto-draft-model",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -426,6 +437,7 @@ def main(argv=None):
         speculative_max_batch=args.speculative_max_batch,
         speculative_adaptive=args.speculative_adaptive,
         speculative_stochastic=args.speculative_stochastic,
+        speculative_draft_vocab=args.speculative_draft_vocab,
         use_mtp=use_mtp,
         enforce_eager=not (args.cuda_graph or speculative_tokens > 0 or draft_model is not None),
         enable_async_compress=args.enable_async_compress,

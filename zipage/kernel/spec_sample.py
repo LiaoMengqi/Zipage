@@ -71,23 +71,30 @@ def _spec_ratio_kernel(
     p_temps_ptr,
     q_temps_ptr,
     draft_tokens_ptr,
+    draft_local_tokens_ptr,
     ratio_ptr,
     T,
     k,
     max_batch,
     max_T,
     V,
+    W,
+    USE_MAP: tl.constexpr,
 ):
     i = tl.program_id(0)
     j = tl.program_id(1)
     tok = tl.load(draft_tokens_ptr + i * max_T + j)
+    if USE_MAP:
+        local = tl.load(draft_local_tokens_ptr + i * max_T + j)
+    else:
+        local = tok
     p_row = i * T + j
     q_row = j * max_batch + i
     pt = tl.load(p_temps_ptr + p_row).to(tl.float32)
     qt = tl.load(q_temps_ptr + i).to(tl.float32)
     lp = tl.load(t_logits_ptr + p_row * V + tok).to(tl.float32) / tl.maximum(pt, 1e-8)
     lp = lp - tl.load(p_lse_ptr + p_row)
-    lq = tl.load(d_logits_ptr + q_row * V + tok).to(tl.float32) / tl.maximum(qt, 1e-8)
+    lq = tl.load(d_logits_ptr + q_row * W + local).to(tl.float32) / tl.maximum(qt, 1e-8)
     lq = lq - tl.load(q_lse_ptr + q_row)
     tl.store(ratio_ptr + i * k + j, lp - lq)
 
@@ -100,14 +107,17 @@ def _resid_partial_kernel(
     q_lse_ptr,
     p_temps_ptr,
     q_temps_ptr,
+    inv_map_ptr,
     part_val_ptr,
     part_idx_ptr,
     T,
     k,
     max_batch,
     V,
+    W,
     seed,
     BLOCK: tl.constexpr,
+    USE_MAP: tl.constexpr,
 ):
     row = tl.program_id(0)
     blk = tl.program_id(1)
@@ -123,14 +133,23 @@ def _resid_partial_kernel(
     lse_q = tl.load(q_lse_ptr + q_row)
     offs = blk * BLOCK + tl.arange(0, BLOCK)
     mask = offs < V
+    if USE_MAP:
+        local = tl.load(inv_map_ptr + offs, mask=mask, other=-1)
+        qmask = local >= 0
+        qpos = tl.where(qmask, local, 0)
+    else:
+        qmask = offs < W
+        qpos = offs
     pv = tl.load(
         t_logits_ptr + p_row * V + offs, mask=mask, other=-float("inf")
     ).to(tl.float32)
     qv = tl.load(
-        d_logits_ptr + q_row * V + offs, mask=mask, other=-float("inf")
+        d_logits_ptr + q_row * W + qpos,
+        mask=qmask,
+        other=-float("inf"),
     ).to(tl.float32)
     p = tl.exp(pv * inv_tp - lse_p)
-    q = tl.exp(qv * inv_tq - lse_q)
+    q = tl.where(qmask, tl.exp(qv * inv_tq - lse_q), 0.0)
     diff = p - q
     u = tl.rand(seed, row * V + offs)
     u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
@@ -187,6 +206,8 @@ def spec_verify_sample(
     max_batch: int,
     ws: dict,
     seed: int,
+    draft_local_tokens: torch.Tensor | None = None,
+    inv_map: torch.Tensor | None = None,
 ):
     """Compute per-position log(p(draft)/q(draft)) and residual tokens.
 
@@ -196,6 +217,7 @@ def spec_verify_sample(
     ``(ratio_gpu[:B*k], resid_gpu[:B*k])``.
     """
     V = target_logits.shape[1]
+    W = draft_logits.shape[1]
     rows_t = B * T
     rows_d = k * max_batch
     max_T = draft_logits.shape[0] // max_batch
@@ -216,6 +238,7 @@ def spec_verify_sample(
         rows_d,
     )
     ratio = ws["ratio"]
+    use_map = draft_local_tokens is not None and inv_map is not None
     _spec_ratio_kernel[(B, k)](
         target_logits,
         draft_logits,
@@ -224,12 +247,15 @@ def spec_verify_sample(
         target_temps,
         draft_temps,
         draft_tokens,
+        draft_local_tokens if use_map else draft_tokens,
         ratio,
         T,
         k,
         max_batch,
         max_T,
         V,
+        W,
+        USE_MAP=use_map,
         num_warps=1,
     )
     rows_r = B * k
@@ -243,14 +269,17 @@ def spec_verify_sample(
         ws["q_lse"],
         target_temps,
         draft_temps,
+        inv_map if use_map else ws["p_lse"],
         r_val,
         r_idx,
         T,
         k,
         max_batch,
         V,
+        W,
         seed,
         BLOCK=4096,
+        USE_MAP=use_map,
         num_warps=8,
     )
     resid = ws["resid"]

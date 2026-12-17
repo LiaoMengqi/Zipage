@@ -93,6 +93,77 @@ def test_spec_verify_sample_ratio_and_residual_distribution():
     assert 35 <= counts[1].item() <= 85
 
 
+def test_spec_verify_sample_with_candidate_mapping():
+    torch.manual_seed(2)
+    V, W = 64, 6
+    cand_ids = [0, 3, 10, 20, 40, 60]
+    B, k, T, max_T, max_batch = 1, 1, 2, 2, 2
+    p = torch.full((V,), 1e-6, dtype=torch.float32)
+    q = torch.full((W,), 1e-6, dtype=torch.float32)
+    p[3], p[10], p[20], p[33] = 0.45, 0.25, 0.20, 0.10
+    p = p / p.sum()
+    q[1], q[2], q[3] = 0.55, 0.15, 0.20  # ids 3, 10, 20
+    q = q / q.sum()
+    target_logits = torch.zeros((B * T, V), dtype=torch.bfloat16, device="cuda")
+    target_logits[0] = torch.log(p.to("cuda")).to(torch.bfloat16)
+    draft_logits = torch.zeros(
+        (max_T * max_batch, W), dtype=torch.bfloat16, device="cuda"
+    )
+    draft_logits[0] = torch.log(q.to("cuda")).to(torch.bfloat16)
+    target_temps = torch.ones(B * T, dtype=torch.float32, device="cuda")
+    draft_temps = torch.ones(max_batch, dtype=torch.float32, device="cuda")
+    draft_tokens = torch.zeros((max_batch, max_T), dtype=torch.int64, device="cuda")
+    draft_tokens[0, 0] = 10
+    draft_local = torch.zeros((max_batch, max_T), dtype=torch.int64, device="cuda")
+    draft_local[0, 0] = 2
+    id_map = torch.tensor(cand_ids, dtype=torch.int64, device="cuda")
+    inv_map = torch.full((V,), -1, dtype=torch.int32, device="cuda")
+    inv_map[id_map] = torch.arange(W, dtype=torch.int32, device="cuda")
+    ws = _make_ws(V, B, max_T, max_batch)
+    ratio, _ = spec_verify_sample(
+        target_logits,
+        target_temps,
+        draft_logits,
+        draft_temps,
+        draft_tokens,
+        B,
+        k,
+        T,
+        max_batch,
+        ws,
+        seed=1,
+        draft_local_tokens=draft_local,
+        inv_map=inv_map,
+    )
+    expected = torch.log(p[10]) - torch.log(q[2])
+    torch.testing.assert_close(
+        ratio[0].float(), expected.to("cuda"), atol=3e-2, rtol=3e-2
+    )
+    # Residual (p - q)+ has mass on candidate id 10 and non-candidate id 33.
+    counts = torch.zeros(V, dtype=torch.int64)
+    n = 100
+    for s in range(n):
+        _, r = spec_verify_sample(
+            target_logits,
+            target_temps,
+            draft_logits,
+            draft_temps,
+            draft_tokens,
+            B,
+            k,
+            T,
+            max_batch,
+            ws,
+            seed=200 + s,
+            draft_local_tokens=draft_local,
+            inv_map=inv_map,
+        )
+        counts[int(r[0].item())] += 1
+    assert counts[10].item() + counts[33].item() == n
+    assert 25 <= counts[10].item() <= 75
+    assert 25 <= counts[33].item() <= 75
+
+
 def test_seedptr_sampler_greedy_matches_argmax():
     torch.manual_seed(1)
     V = 128
@@ -126,7 +197,7 @@ def test_choose_spec_k_adapts_and_updates_survival():
     runner._spec_surv = None
     runner._spec_last_k = 0
     runner._spec_steps = 0
-    assert runner._choose_spec_k(6) == 6
+    assert 3 <= runner._choose_spec_k(6) <= 4
     for _ in range(4):
         runner._update_spec_acceptance(6, [0])
     assert runner._choose_spec_k(6) <= 2

@@ -9,7 +9,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 
 ## News
 
-- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token), forward-time KV attention-score accumulation (removing per-request query slots and their concurrency limit), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
+- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token; batched multi-request draft/verify; adaptive draft length; lossless stochastic speculative sampling; candidate-restricted draft head; target-hidden MTP KV refresh), forward-time KV attention-score accumulation (removing per-request query slots and their concurrency limit), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
 - **2026-12-16**: Added `zipage-serve` unified Anthropic Messages (Claude Code) and OpenAI-compatible server, `zipage-chat` CLI, online engine with persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, kernel optimizations, and tests.
 - **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
@@ -203,8 +203,16 @@ zipage-serve Qwen3.5-9B --port 8000 --cuda-graph --mtp --speculative-tokens 6
 The MTP head keeps its own per-sequence KV context built from target prefill /
 decode hidden states, uses CUDA-graph unrolled drafting, rolls back via KV
 context length plus target hidden snapshots, and performs a one-step catch-up
-entry when the bonus token is accepted. Its context pages come from a bounded
-pool (64-512 pages) and are freed when requests/sessions close.
+entry when the bonus token is accepted. Draft steps after the first are
+computed from the head's recursive hidden state; after target verification, a
+single captured KV-only refresh pass rewrites the accepted entries with the
+true target hidden states so context drift does not accumulate. Draft logits
+are evaluated only over a fixed candidate vocabulary (a static prefix plus
+recent context tokens, `--speculative-draft-vocab`, default 16384) instead of
+the full 248k-row output head; verification always uses the full target
+vocabulary and exact accept/residual rules, so the output distribution is
+unchanged. Its context pages come from a bounded pool (64-512 pages) and are
+freed when requests/sessions close.
 
 Alternatives:
 
@@ -226,17 +234,24 @@ batched draft graph and one batched verify graph per step; larger batches or
 external draft/ngram sources fall back to standard batched decode / serialized
 speculation (MTP draft state is kept in sync on normal decode steps).
 
-Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization),
-using the external `Qwen3.5-0.8B` draft path: Qwen3.5-9B single-token graph
-decode is ~85 tok/s; speculative decoding reaches ~145 tok/s on code generation
-and ~160-210 tok/s on structured/counting outputs. `/stats.timings` exposes
-`spec_calls`, `spec_draft`, `spec_tokens`, and `spec_bonus` for monitoring
-acceptance; during speculative steps `timings.decode` reports effective
-per-generated-token latency while `timings.decode_step` reports the full
-verification step time. With the built-in MTP head and the default
-`--speculative-max-batch 4`, two concurrent streams share one batched draft
-and verify step per iteration, measured at ~1.7x aggregate throughput versus
-sequential decoding on the same setup (outputs match single-stream decoding).
+Measured on an RTX 5090 D (32 GB, WSL) with Qwen3.5-9B BF16 weights (no
+quantization), built-in MTP head, adaptive draft length, candidate draft vocab
+16384, and greedy decoding: with the default `--speculative-tokens 6`,
+single-stream decode-step throughput is about 270-290 tok/s on code generation,
+~180 tok/s on prose explanation, and ~420 tok/s on structured counting output
+(with `--speculative-tokens 12`, counting output reaches ~550 tok/s). Prose at
+temperature 1.0 with lossless stochastic speculative sampling runs at
+~165-190 tok/s. Four concurrent requests share the batched MTP draft/verify
+graphs and reach ~540-560 tok/s aggregate wall throughput (~620-665 tok/s
+decode-step throughput) on the same hardware. Speculative decoding uses the
+full target vocabulary for verification with exact greedy argmax and exact
+temperature accept/residual sampling; batched verification kernels can differ
+from single-token decode by floating-point rounding on near-tied logits, but
+the underlying model math and sampling distribution are unchanged.
+`/stats.timings` exposes `spec_calls`, `spec_draft`, `spec_tokens`, and
+`spec_bonus` for monitoring acceptance; during speculative steps
+`timings.decode` reports effective per-generated-token latency while
+`timings.decode_step` reports the full verification step time.
 
 Glossary of relevant server flags:
 
@@ -254,6 +269,9 @@ Glossary of relevant server flags:
   speculative accept/residual sampling (default enabled; MTP draft head only).
 - `--speculative-max-batch N`: maximum concurrent sequences verified together
   in one batched MTP speculative step (default 4).
+- `--speculative-draft-vocab N`: draft-head candidate vocabulary size (static
+  token-id prefix plus recent context tokens; default 16384; 0 = full
+  vocabulary). Verification remains full-vocabulary and lossless.
 - `--auto-draft-model / --no-auto-draft-model`: when not using MTP, auto-use a
   sibling `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
 - `--cuda-graph`: capture decode and verification graphs (auto-enabled with

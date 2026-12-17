@@ -1683,6 +1683,7 @@ class ModelRunner:
             rows_max = int(logits.shape[0])
             nblk = (vocab + 4095) // 4096
             mtp = self.mtp_runner
+            nblk_w = (mtp.draft_vocab_size + 4095) // 4096
             draft_rows = max(mtp.max_T * mtp.max_batch, 1)
             self._spec_ws = {
                 "p_lse": torch.empty(rows_max, dtype=torch.float32, device=device),
@@ -1694,10 +1695,10 @@ class ModelRunner:
                     (rows_max, nblk), dtype=torch.float32, device=device
                 ),
                 "q_part_max": torch.empty(
-                    (draft_rows, nblk), dtype=torch.float32, device=device
+                    (draft_rows, nblk_w), dtype=torch.float32, device=device
                 ),
                 "q_part_sum": torch.empty(
-                    (draft_rows, nblk), dtype=torch.float32, device=device
+                    (draft_rows, nblk_w), dtype=torch.float32, device=device
                 ),
                 "draft_temps_full": mtp._draft_temps_full,
                 "ratio": torch.empty(rows_max, dtype=torch.float32, device=device),
@@ -1826,8 +1827,10 @@ class ModelRunner:
     def _choose_spec_k(self, max_allowed: int) -> int:
         """Choose draft length maximizing expected tokens / step cost.
 
-        Uses an EWMA of per-position acceptance survival probabilities and a
-        simple cost model (verify cost + per-draft-token cost).
+        Tracks per-position conditional acceptance probabilities (draft j is
+        accepted given drafts 1..j-1 were accepted) with Beta smoothing so a
+        single miss cannot permanently collapse the draft length, then turns
+        them into survival probabilities for a simple cost model.
         """
         if max_allowed <= 1:
             return max_allowed
@@ -1837,52 +1840,90 @@ class ModelRunner:
             return max_allowed
         cfg_max = max(int(self.config.speculative_tokens), max_allowed)
         if self._spec_surv is None or len(self._spec_surv) <= cfg_max:
-            self._spec_surv = [0.85] * (cfg_max + 1)
+            self._spec_surv = [0.75] * (cfg_max + 1)
             self._spec_surv[0] = 1.0
-        surv = self._spec_surv
+            self._spec_succ = [0.0] * (cfg_max + 1)
+            self._spec_fail = [0.0] * (cfg_max + 1)
+        if getattr(self, "_spec_succ", None) is None or len(
+            self._spec_succ
+        ) <= cfg_max:
+            self._spec_succ = [0.0] * (cfg_max + 1)
+            self._spec_fail = [0.0] * (cfg_max + 1)
+        succ = self._spec_succ
+        fail = self._spec_fail
+        last_obs = self._spec_last_k
+        prior_mean, prior_strength = 0.75, 2.0
 
-        def est(j: int) -> float:
-            if j <= self._spec_last_k:
-                return max(0.0, min(1.0, surv[j]))
-            last = self._spec_last_k
-            if last <= 0:
-                return 0.8
-            p_last = surv[last]
-            p_prev = surv[last - 1] if last >= 1 else 1.0
-            ratio = p_last / max(p_prev, 1e-4)
-            ratio = min(max(ratio, 0.0), 1.0)
-            return max(0.0, min(1.0, p_last * (ratio ** (j - last))))
+        def p_est(j: int) -> float:
+            denom = succ[j] + fail[j] + prior_strength
+            return (succ[j] + prior_mean * prior_strength) / denom
 
+        alpha = float(
+            getattr(self.mtp_runner, "draft_cost_ratio", 0.16) or 0.16
+        )
+        alpha = max(0.01, alpha * 1.5)
+        if last_obs <= 0:
+            eff_max = min(max_allowed, 6)
+        else:
+            eff_max = min(max_allowed, last_obs + 1)
         best_k = 1
         best_score = -1.0
         tok = 1.0
-        for cand in range(1, max_allowed + 1):
-            tok += est(cand)
-            score = tok / (1.0 + 0.16 * cand)
+        surv = 1.0
+        for cand in range(1, eff_max + 1):
+            surv *= p_est(cand)
+            tok += surv
+            score = tok / (1.0 + alpha * cand)
             if score > best_score:
                 best_score = score
                 best_k = cand
-        if best_k < max_allowed and self._spec_steps % 16 == 15:
-            best_k += 1
+        if (
+            last_obs > 0
+            and best_k < eff_max
+            and self._spec_steps % 8 == 7
+        ):
+            best_k = eff_max
         return best_k
 
     def _update_spec_acceptance(self, k: int, accepted_list: list[int]) -> None:
         if self.mtp_runner is None or not accepted_list:
             return
         if self._spec_surv is None:
-            self._spec_surv = [0.85] * (int(self.config.speculative_tokens) + 1)
+            n = int(self.config.speculative_tokens) + 1
+            self._spec_surv = [0.75] * n
             self._spec_surv[0] = 1.0
-        surv = self._spec_surv
-        if len(surv) <= k:
-            surv.extend([0.85] * (k + 1 - len(surv)))
-        B = len(accepted_list)
-        prev_last = self._spec_last_k
+            self._spec_succ = [0.0] * n
+            self._spec_fail = [0.0] * n
+        succ = getattr(self, "_spec_succ", None)
+        fail = getattr(self, "_spec_fail", None)
+        if succ is None or fail is None or len(succ) != len(self._spec_surv):
+            n = len(self._spec_surv)
+            succ = [0.0] * n
+            fail = [0.0] * n
+            self._spec_succ = succ
+            self._spec_fail = fail
+        if len(succ) <= k:
+            add = k + 1 - len(succ)
+            succ.extend([0.0] * add)
+            fail.extend([0.0] * add)
+            self._spec_surv.extend([0.75] * add)
+        # Slow forgetting keeps the estimate responsive to distribution drift
+        # while retaining enough samples to suppress single-step noise.
+        for j in range(1, len(succ)):
+            succ[j] *= 0.97
+            fail[j] *= 0.97
         for j in range(1, k + 1):
-            obs = sum(1 for a in accepted_list if a >= j) / B
-            if j > prev_last:
-                surv[j] = obs
-            else:
-                surv[j] = 0.5 * surv[j] + 0.5 * obs
+            n_reach = 0
+            n_succ = 0
+            for a in accepted_list:
+                if a >= j - 1:
+                    n_reach += 1
+                    if a >= j:
+                        n_succ += 1
+            if n_reach == 0:
+                continue
+            succ[j] += n_succ
+            fail[j] += n_reach - n_succ
         self._spec_last_k = k
         self._spec_steps += 1
 
@@ -2045,7 +2086,7 @@ class ModelRunner:
             ratio_g, resid_g = spec_verify_sample(
                 vv["logits"][:rows],
                 vv["temperatures"][:rows],
-                mtp._draft_logits.view(-1, mtp.vocab_size),
+                mtp._draft_logits.view(-1, mtp.draft_vocab_size),
                 mtp._draft_temps,
                 mtp._draft_tokens_gpu,
                 B,
@@ -2054,6 +2095,10 @@ class ModelRunner:
                 mtp.max_batch,
                 ws,
                 seed=self._next_stochastic_seed(),
+                draft_local_tokens=(
+                    mtp._draft_local_tokens_gpu if mtp.candidate_mode else None
+                ),
+                inv_map=mtp._draft_inv_map if mtp.candidate_mode else None,
             )
             ws["ratio_host"][: B * k].copy_(ratio_g, non_blocking=True)
             ws["resid_host"][: B * k].copy_(resid_g, non_blocking=True)

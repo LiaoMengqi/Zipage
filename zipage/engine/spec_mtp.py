@@ -24,6 +24,13 @@ from zipage.kernel.sampling import (
     _sample_partial_kernel_seedptr,
     _sample_reduce_kernel,
 )
+from zipage.kernel.indexed_head import (
+    indexed_lmhead,
+    map_draft_tokens,
+    build_inverse_map,
+)
+from zipage.kernel.rotary import partial_rotary
+from zipage.layers.attention import store_kvcache
 from zipage.utils.context import reset_context, set_context
 
 
@@ -55,6 +62,23 @@ class MtpRunner:
             getattr(self.hf_config, "vocab_size", 0)
             or self.lm_head.weight.shape[0]
         )
+        req_vocab = int(getattr(target_config, "speculative_draft_vocab", 0) or 0)
+        self.draft_vocab_size = (
+            self.vocab_size
+            if req_vocab <= 0
+            else max(1, min(req_vocab, self.vocab_size))
+        )
+        self.candidate_mode = self.draft_vocab_size < self.vocab_size
+        if self.candidate_mode:
+            self.dyn_capacity = min(
+                1024,
+                max(1, self.draft_vocab_size // 16),
+                self.draft_vocab_size - 1,
+            )
+            self.base_prefix = self.draft_vocab_size - self.dyn_capacity
+        else:
+            self.dyn_capacity = 0
+            self.base_prefix = self.draft_vocab_size
 
         t0 = time.perf_counter()
         print(f"[zipage] loading built-in MTP head from {model_path} ...", flush=True)
@@ -141,7 +165,7 @@ class MtpRunner:
             pin_memory=True,
         )
         self._draft_logits = torch.zeros(
-            (self.max_T, self.max_batch, self.vocab_size),
+            (self.max_T, self.max_batch, self.draft_vocab_size),
             dtype=self.dtype,
             device=self.device,
         )
@@ -156,7 +180,7 @@ class MtpRunner:
         self._draft_seed = torch.zeros(
             (1,), dtype=torch.int32, device=self.device
         )
-        self._sample_num_blocks = (self.vocab_size + 4095) // 4096
+        self._sample_num_blocks = (self.draft_vocab_size + 4095) // 4096
         self._sample_block_n = triton.next_power_of_2(
             max(self._sample_num_blocks, 1)
         )
@@ -172,6 +196,73 @@ class MtpRunner:
         )
         self._sample_out = torch.empty(
             self.max_batch, dtype=torch.int64, device=self.device
+        )
+        self._draft_id_map = None
+        self._host_id_map = None
+        self._host_dyn = None
+        self._draft_inv_map = None
+        self._draft_local_tokens_gpu = None
+        self._sample_real = None
+        self._draft_logits_step = None
+        self._dyn_sig = None
+        self._inv_dirty = True
+        if self.candidate_mode:
+            self._host_id_map = torch.arange(
+                self.draft_vocab_size, dtype=torch.int64, device="cpu"
+            ).pin_memory()
+            self._draft_id_map = self._host_id_map.to(self.device)
+            self._host_dyn = torch.zeros(
+                self.dyn_capacity,
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=True,
+            )
+            self._draft_inv_map = torch.full(
+                (self.vocab_size,), -1, dtype=torch.int32, device=self.device
+            )
+            self._draft_local_tokens_gpu = torch.zeros(
+                (self.max_batch, self.max_T),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self._sample_real = torch.empty(
+                self.max_batch, dtype=torch.int64, device=self.device
+            )
+            self._draft_logits_step = torch.zeros(
+                (self.max_batch, self.draft_vocab_size),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        # Static buffers for the KV-refresh graph.  The graph only recomputes
+        # K/V for accepted token positions (skipping MLP attention output), so
+        # it is far cheaper than appending each entry separately.
+        self._ref_rows = self.max_batch * self.max_T
+        self._ref_token = torch.zeros(
+            self._ref_rows, dtype=torch.int64, device=self.device
+        )
+        self._ref_hidden = torch.zeros(
+            (self._ref_rows, h), dtype=self.dtype, device=self.device
+        )
+        self._ref_pos = torch.zeros(
+            self._ref_rows, dtype=torch.int64, device=self.device
+        )
+        self._ref_slots = torch.full(
+            (self._ref_rows,), -1, dtype=torch.int32, device=self.device
+        )
+        self._ref_host = dict(
+            token=torch.zeros(
+                self._ref_rows, dtype=torch.int64, device="cpu", pin_memory=True
+            ),
+            pos=torch.zeros(
+                self._ref_rows, dtype=torch.int64, device="cpu", pin_memory=True
+            ),
+            slots=torch.full(
+                (self._ref_rows,),
+                -1,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            ),
         )
         self._seed_counter = 12345
         self._host = dict(
@@ -261,10 +352,31 @@ class MtpRunner:
                 pin_memory=True,
             ),
         )
+        with torch.no_grad():
+            draft_layer_bytes = sum(
+                p.numel() * p.element_size()
+                for p in list(self.layer.parameters())
+                + list(self.fc.parameters())
+                + list(self.pre_emb.parameters())
+                + list(self.pre_hid.parameters())
+                + list(self.norm.parameters())
+            )
+            draft_head_bytes = (
+                self.draft_vocab_size * self.hidden_size * self.dtype.itemsize
+            )
+            target_bytes = sum(
+                p.numel() * p.element_size() for p in target_model.parameters()
+            )
+        self.draft_cost_ratio = (
+            (draft_layer_bytes + draft_head_bytes) / max(target_bytes, 1)
+        )
         self._graph_pool = None
         self._append_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         for bs in range(1, self.max_batch + 1):
             self._capture_append_graph(bs)
+        self._refresh_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        for bs in range(1, self.max_batch + 1):
+            self._capture_refresh_graph(bs)
         self._draft_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         for bs in range(1, self.max_batch + 1):
             for k in range(1, self.max_T + 1):
@@ -439,6 +551,55 @@ class MtpRunner:
             self._graph_pool = graph.pool()
 
     @torch.inference_mode()
+    def _capture_refresh_graph(self, bs: int):
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        rows = bs * self.max_T
+        self._ref_token[:rows].zero_()
+        self._ref_hidden[:rows].zero_()
+        self._ref_pos[:rows].zero_()
+        self._ref_slots[:rows].fill_(-1)
+
+        def ops():
+            attn = self.layer.self_attn
+            n = rows
+            token = self._ref_token[:rows]
+            hidden = self._ref_hidden[:rows]
+            pos = self._ref_pos[:rows]
+            slots = self._ref_slots[:rows]
+            emb = self.embed(token)
+            x = self.fc(
+                torch.cat(
+                    [self.pre_emb(emb), self.pre_hid(hidden)], dim=-1
+                )
+            )
+            h = self.layer.input_layernorm(x)
+            qkv = attn.qkv_proj(h)
+            q_size = attn.num_heads * attn.head_dim * 2
+            kv_size = attn.num_kv_heads * attn.head_dim
+            _, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
+            k = attn.k_norm(
+                k.reshape(n, attn.num_kv_heads, attn.head_dim)
+            )
+            v = v.reshape(n, attn.num_kv_heads, attn.head_dim)
+            cos, sin = self.rotary(pos, x.dtype)
+            k = partial_rotary(k, cos, sin)
+            store_kvcache(k, v, self.k_cache, self.v_cache, slots)
+
+        torch.cuda.synchronize()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            ops()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph, self._graph_pool, stream=stream):
+            ops()
+        torch.cuda.synchronize()
+        self._refresh_graphs[bs] = graph
+        if self._graph_pool is None:
+            self._graph_pool = graph.pool()
+
+    @torch.inference_mode()
     def _capture_draft_graph(self, bs: int, k: int):
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
@@ -480,7 +641,17 @@ class MtpRunner:
                 hid, res = self.layer(pos_j, x, None, rotary)
                 final, _ = self.norm(hid, res)
                 self._hidden_buf[:bs].copy_(final)
-                logits = self.target_model.compute_logits(final)
+                if self.candidate_mode:
+                    final = final.contiguous()
+                    logits = self._draft_logits_step[:bs]
+                    indexed_lmhead(
+                        final,
+                        self.lm_head.weight,
+                        self._draft_id_map,
+                        logits,
+                    )
+                else:
+                    logits = self.target_model.compute_logits(final)
                 self._draft_logits[j, :bs].copy_(logits)
                 _sample_partial_kernel_seedptr[
                     (bs, self._sample_num_blocks)
@@ -490,7 +661,7 @@ class MtpRunner:
                     self._draft_seed,
                     self._sample_part_val[:bs],
                     self._sample_part_idx[:bs],
-                    self.vocab_size,
+                    self.draft_vocab_size,
                     BLOCK=4096,
                     num_warps=8,
                 )
@@ -502,8 +673,22 @@ class MtpRunner:
                     BLOCK_N=self._sample_block_n,
                     num_warps=4,
                 )
-                self._draft_tokens_gpu[:bs, j].copy_(self._sample_out[:bs])
-                self._token_buf[:bs].copy_(self._sample_out[:bs])
+                if self.candidate_mode:
+                    map_draft_tokens(
+                        self._sample_out[:bs],
+                        self._draft_id_map,
+                        self._sample_real[:bs],
+                    )
+                    self._draft_local_tokens_gpu[:bs, j].copy_(
+                        self._sample_out[:bs]
+                    )
+                    self._draft_tokens_gpu[:bs, j].copy_(
+                        self._sample_real[:bs]
+                    )
+                    self._token_buf[:bs].copy_(self._sample_real[:bs])
+                else:
+                    self._draft_tokens_gpu[:bs, j].copy_(self._sample_out[:bs])
+                    self._token_buf[:bs].copy_(self._sample_out[:bs])
 
         torch.cuda.synchronize()
         stream.wait_stream(torch.cuda.current_stream())
@@ -742,6 +927,48 @@ class MtpRunner:
                 state.ctx_len = new_ctx
                 state.last_hidden.copy_(hidden_row.to(self.dtype))
 
+    def _update_draft_candidates(self, seqs, need_inverse: bool):
+        if not self.candidate_mode:
+            return
+        W = self.draft_vocab_size
+        base = self.base_prefix
+        D = self.dyn_capacity
+        seen = set()
+        dyn = []
+        for seq in seqs:
+            toks = seq.token_ids
+            start = max(0, len(toks) - 512)
+            for tok in reversed(toks[start:]):
+                t = int(tok)
+                if t >= base and t not in seen:
+                    seen.add(t)
+                    dyn.append(t)
+                    if len(dyn) >= D:
+                        break
+            if len(dyn) >= D:
+                break
+        fill = base
+        limit = min(W, self.vocab_size)
+        while len(dyn) < D:
+            while fill in seen and fill < limit:
+                fill += 1
+            if fill >= limit:
+                break
+            dyn.append(fill)
+            seen.add(fill)
+            fill += 1
+        sig = tuple(dyn)
+        if sig != self._dyn_sig:
+            self._dyn_sig = sig
+            self._host_dyn.numpy()[:] = dyn
+            self._draft_id_map[base:].copy_(
+                self._host_dyn, non_blocking=True
+            )
+            self._inv_dirty = True
+        if need_inverse and self._inv_dirty:
+            build_inverse_map(self._draft_id_map, self._draft_inv_map)
+            self._inv_dirty = False
+
     @torch.inference_mode()
     def draft_async_batch(self, seqs, k: int, greedy_draft: bool = True):
         """Launch the batched draft graph without synchronizing.
@@ -804,6 +1031,7 @@ class MtpRunner:
         self._block_tables[:B].copy_(
             host["block_tables"][:B], non_blocking=True
         )
+        self._update_draft_candidates(seqs, need_inverse=not greedy_draft)
         self._draft_graphs[(B, k)].replay()
         gpu_tokens = self._draft_tokens_gpu[:B]
         host_tokens = self._draft_host[:B]
@@ -829,10 +1057,21 @@ class MtpRunner:
 
     @torch.inference_mode()
     def commit_batch(self, seqs, ps, draft_tokens_batch, hidden_slices):
-        entries = []
-        pending = []
-        for seq, p, draft_tokens, hidden_rows in zip(
-            seqs, ps, draft_tokens_batch, hidden_slices
+        """Advance MTP context after target verification.
+
+        Draft steps j >= 1 stored their KV entries using the MTP head's own
+        recursive hidden state.  Target verification yields the true target
+        hidden for every accepted token, so refresh those entries (and the
+        bonus entry, when present) in one captured KV-only graph.
+        """
+        host = self._ref_host
+        host["token"].zero_()
+        host["pos"].zero_()
+        host["slots"].fill_(-1)
+        updates = []
+        any_entries = False
+        for i, (seq, p, draft_tokens, hidden_rows) in enumerate(
+            zip(seqs, ps, draft_tokens_batch, hidden_slices)
         ):
             state = self.states.get(seq.request_id)
             if state is None or not state.valid:
@@ -840,29 +1079,42 @@ class MtpRunner:
             k = len(draft_tokens)
             base = state.ctx_len
             if p <= k:
-                state.ctx_len = base + p
-                state.last_hidden.copy_(hidden_rows[p - 1].to(self.dtype))
-                continue
-            if p == k + 1:
-                logical = base + k
-                if not self._ensure_pages(state, logical + 1):
+                n_ref = p - 1
+                new_ctx = base + p
+                new_hidden = hidden_rows[p - 1]
+            elif p == k + 1:
+                if not self._ensure_pages(state, base + k + 1):
                     state.valid = False
                     continue
-                entries.append(
-                    (
-                        state,
-                        hidden_rows[k - 1].to(self.dtype),
-                        int(draft_tokens[k - 1]),
-                        logical,
-                        logical + 1,
-                    )
-                )
-                pending.append((state, base + k + 1, hidden_rows[k]))
-        if entries:
-            self._run_append_entries(entries)
-            for state, new_ctx, hidden_row in pending:
-                state.ctx_len = new_ctx
-                state.last_hidden.copy_(hidden_row.to(self.dtype))
+                n_ref = k
+                new_ctx = base + k + 1
+                new_hidden = hidden_rows[k]
+            else:
+                continue
+            row0 = i * self.max_T
+            for r in range(min(n_ref, self.max_T)):
+                logical = base + 1 + r
+                slot, _ = self._physical_slot(state, logical)
+                idx = row0 + r
+                host["token"][idx] = int(draft_tokens[r])
+                host["pos"][idx] = logical
+                host["slots"][idx] = slot
+                self._ref_hidden[idx].copy_(hidden_rows[r].to(self.dtype))
+                any_entries = True
+            updates.append((state, new_ctx, new_hidden))
+        if any_entries:
+            rows = min(len(seqs), self.max_batch) * self.max_T
+            self._ref_token[:rows].copy_(
+                host["token"][:rows], non_blocking=True
+            )
+            self._ref_pos[:rows].copy_(host["pos"][:rows], non_blocking=True)
+            self._ref_slots[:rows].copy_(
+                host["slots"][:rows], non_blocking=True
+            )
+            self._refresh_graphs[min(len(seqs), self.max_batch)].replay()
+        for state, new_ctx, hidden_row in updates:
+            state.ctx_len = new_ctx
+            state.last_hidden.copy_(hidden_row.to(self.dtype))
 
     @torch.inference_mode()
     def commit(

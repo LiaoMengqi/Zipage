@@ -17,10 +17,13 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 
+try:
+    from fla.ops.utils.softplus import softplus as _softplus
+except ImportError:  # pragma: no cover - older flash-linear-attention
 
-@triton.jit
-def _softplus(x):
-    return tl.where(x < 20.0, tl.log(1.0 + tl.exp(x)), x)
+    @triton.jit
+    def _softplus(x):
+        return tl.where(x < 20.0, tl.log(1.0 + tl.exp(x)), x)
 
 
 def _use_triton(x: torch.Tensor) -> bool:

@@ -63,6 +63,7 @@ class Config:
     speculative_max_batch: int = 4
     speculative_adaptive: bool = True
     speculative_stochastic: bool = True
+    speculative_draft_vocab: int = 16384
     draft_model: str | None = None
     use_mtp: bool = True
 
@@ -122,6 +123,7 @@ class Config:
                 self.speculative_tokens = 4
         assert 0 <= self.speculative_tokens <= 16
         assert 1 <= self.speculative_max_batch <= 8
+        assert 0 <= self.speculative_draft_vocab
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2
