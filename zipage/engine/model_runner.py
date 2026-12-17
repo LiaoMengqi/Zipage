@@ -19,6 +19,7 @@ from zipage.utils.loader import load_model
 from zipage.kernel.compress_kv import compress_kv
 from zipage.kernel.compress_score import compress_score
 from zipage.kernel.attn_score_cache import (
+    attn_score_decode_step,
     attn_score_rows_apply,
     read_attn_scores,
 )
@@ -208,6 +209,7 @@ class ModelRunner:
             self.query_cache_len,
             self.max_blocks_per_seq,
         )
+        self.warmup_kernel_jit()
         t_kv = perf_counter()
         print(
             f"[zipage] KV cache allocated in {t_kv - t_warmup:.1f}s "
@@ -492,6 +494,108 @@ class ModelRunner:
                         self.block_size - self.query_cache_len
                     )
                 layer_id += 1
+
+    @torch.inference_mode()
+    def warmup_kernel_jit(self):
+        """Pre-compile Triton kernels used by attention scoring and
+        compression so the first request does not pay JIT latency."""
+        t0 = perf_counter()
+        hf = self.config.hf_config
+        dtype = hf.dtype
+        device = "cuda"
+        BS = self.block_size
+        QCL = self.query_cache_len
+        tail = BS - QCL
+        num_q_heads = hf.num_attention_heads // self.world_size
+        num_kv_heads = hf.num_key_value_heads // self.world_size
+        head_dim = getattr(hf, "head_dim", None) or (
+            hf.hidden_size // hf.num_attention_heads
+        )
+        q_apply = torch.randn(QCL, num_q_heads, head_dim, device=device, dtype=dtype)
+        q_dec = q_apply[:1].contiguous()
+        k_dummy = torch.randn(2, BS, num_kv_heads, head_dim, device=device, dtype=dtype)
+        v_dummy = torch.empty_like(k_dummy)
+        score_dummy = torch.zeros(2, BS, num_kv_heads, device=device, dtype=torch.float32)
+        row_q = torch.zeros(1, device=device, dtype=torch.int32)
+        row_batch = torch.zeros(1, device=device, dtype=torch.int32)
+        row_slots = torch.tensor([tail], device=device, dtype=torch.int32)
+        scale = float(head_dim) ** -0.5
+        # Two block-table stride classes (divisible / non-divisible by 16).
+        for width in (9, 16):
+            bt = torch.zeros((1, width), device=device, dtype=torch.int32)
+            attn_score_rows_apply(
+                q_apply,
+                k_dummy,
+                score_dummy,
+                bt,
+                row_q,
+                row_batch,
+                row_slots,
+                scale,
+                BS,
+                tail,
+            )
+            cl = torch.tensor([tail + 1], device=device, dtype=torch.int32)
+            sm = torch.zeros(1, device=device, dtype=torch.int32)
+            attn_score_decode_step(
+                q_dec,
+                k_dummy,
+                score_dummy,
+                cl,
+                bt,
+                sm,
+                scale,
+                BS,
+                tail,
+            )
+            read_attn_scores(score_dummy.unsqueeze(0), bt, QCL, dtype)
+        if self.use_redudancy:
+            k_comp = k_dummy.unsqueeze(0)
+            v_comp = v_dummy.unsqueeze(0)
+            target = torch.zeros((1, 1), device=device, dtype=torch.int32)
+            for width in (9, 16):
+                bt = torch.zeros((1, width), device=device, dtype=torch.int32)
+                flag = torch.zeros(
+                    (1, 1, num_kv_heads, width, BS), device=device, dtype=torch.bool
+                )
+                scores = torch.zeros(
+                    (1, 1, num_kv_heads, width, BS), device=device, dtype=dtype
+                )
+                window_mask(scores, bt, QCL)
+                # Warm the torch ops of the top-k mask stage (both keep/drop
+                # paths and first-call CUDA op module loads).
+                scores = scores.masked_fill(
+                    (bt == -1).unsqueeze(1).unsqueeze(-1).unsqueeze(0),
+                    -float("inf"),
+                )
+                scores = scores.view(1, 1, num_kv_heads, -1)
+                topk_mask(scores, BS)
+                topk_mask(scores, BS * (width - 1))
+                if self.lightning_redudancy:
+                    lightning_redudancy_score(
+                        k_comp, bt, temperature=self.redudancy_temperature
+                    )
+                else:
+                    raw_redudancy_score(
+                        k_comp, bt, temperature=self.redudancy_temperature
+                    )
+                compress_kv(k_comp, v_comp, flag, bt, target)
+                if self.use_global_score:
+                    sc = torch.zeros(
+                        (1, 2, BS, num_kv_heads), device=device, dtype=dtype
+                    )
+                    global_score(
+                        scores,
+                        sc,
+                        bt,
+                        torch.zeros(1, device=device, dtype=torch.bool),
+                        self.decay_factor,
+                    )
+                    compress_score(sc, flag, bt, target)
+        torch.cuda.synchronize()
+        dt = perf_counter() - t0
+        if dt > 0.05:
+            print(f"[zipage] pre-compiled attention/compression kernels in {dt:.1f}s", flush=True)
 
     def free_request_states(self, request_ids):
         if not request_ids:
