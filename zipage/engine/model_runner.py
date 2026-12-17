@@ -53,6 +53,8 @@ class ModelRunner:
     _slot_commit_dst_cache = None
     _slot_commit_src_cache = None
     _slot_synced_rids = None
+    _replay_manager = None
+    _replay_modules = []
     _spec_surv = None
     _spec_last_k = 0
     _spec_steps = 0
@@ -99,6 +101,8 @@ class ModelRunner:
         self._verify_slot_ids = None
         self.spec_max_batch = 1
         self._linear_state_modules = []
+        self._replay_manager = None
+        self._replay_modules = []
         self.draft_runner = None
         self.mtp_runner = None
         self._in_warmup = False
@@ -221,6 +225,8 @@ class ModelRunner:
                     )
                     self.mtp_runner = None
                     torch.cuda.empty_cache()
+        if getattr(config, "use_replayssm", True):
+            self._configure_replayssm()
         self.sampler = Sampler(config.repetition_penalty)
         self.compress_stream = torch.cuda.Stream()
         self.run_stream = torch.cuda.Stream()
@@ -367,6 +373,62 @@ class ModelRunner:
                 event.clear()
         return res
 
+    def _configure_replayssm(self):
+        """Enable ReplaySSM checkpoint+ring state on GDN linear-attention layers."""
+        from zipage.models.qwen3_5 import ReplayStateManager
+
+        config = self.config
+        modules = [
+            module
+            for module in self.model.modules()
+            if hasattr(module, "configure_replayssm")
+        ]
+        if not modules:
+            return
+        spec_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
+        max_spec_len = spec_tokens + 1 if spec_tokens >= 2 else 1
+        buffer_len = int(getattr(config, "replayssm_buffer_len", 16))
+        flush_threshold = buffer_len + max_spec_len
+        ring_len = 1 << (flush_threshold - 1).bit_length()
+        dtype = config.hf_config.dtype
+        per_slot_bytes = 0
+        for module in modules:
+            per_slot_bytes += (
+                module.num_v_heads
+                * module.head_k_dim
+                * module.head_v_dim
+                * 4
+            )
+            per_slot_bytes += ring_len * (
+                module.num_v_heads * module.head_v_dim
+                + module.num_k_heads * module.head_k_dim
+            ) * dtype.itemsize
+            per_slot_bytes += module.num_v_heads * ring_len * 4
+        free = int(torch.cuda.mem_get_info()[0])
+        max_by_mem = max(1, int(free * 0.25) // max(per_slot_bytes, 1))
+        requested = max(1, int(config.max_num_seqs))
+        max_active = min(requested, max_by_mem)
+        if max_active < requested:
+            print(
+                f"[zipage] ReplaySSM state pool capped at {max_active} active "
+                f"requests (requested max_num_seqs={requested}); reducing "
+                f"max_num_seqs to {max_active}",
+                flush=True,
+            )
+            config.max_num_seqs = max_active
+        manager = ReplayStateManager(max_active, max_spec_len, buffer_len)
+        self._replay_manager = manager
+        self._replay_modules = modules
+        for module in modules:
+            module.configure_replayssm(manager)
+        print(
+            f"[zipage] ReplaySSM enabled: {len(modules)} GDN layers, "
+            f"{manager.total_slots - 1} slots, buffer_len={buffer_len}, "
+            f"max_spec_len={max_spec_len}, ring={ring_len} "
+            f"(~{per_slot_bytes * manager.total_slots / 2**20:.0f} MiB)",
+            flush=True,
+        )
+
     def warmup_model(self):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -421,15 +483,21 @@ class ModelRunner:
             key_dim = hf_config.linear_num_key_heads * hf_config.linear_key_head_dim
             value_dim = hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
             conv_dim = key_dim * 2 + value_dim
-            state_bytes = (
+            conv_state_bytes = (
+                conv_dim
+                * max(hf_config.linear_conv_kernel_dim - 1, 0)
+                * hf_config.dtype.itemsize
+            )
+            rec_state_bytes = (
                 hf_config.linear_num_value_heads
                 * hf_config.linear_key_head_dim
                 * hf_config.linear_value_head_dim
                 * 4
-                + conv_dim
-                * max(hf_config.linear_conv_kernel_dim - 1, 0)
-                * hf_config.dtype.itemsize
             )
+            if self._replay_modules:
+                state_bytes = conv_state_bytes
+            else:
+                state_bytes = rec_state_bytes + conv_state_bytes
             linear_state_bytes = n_lin * state_bytes
         available_bytes = int(
             total * config.gpu_memory_utilization - used - peak + current
@@ -650,6 +718,9 @@ class ModelRunner:
             self.model.model.clear_request_states(request_ids)
         if self.mtp_runner is not None:
             self.mtp_runner.free_requests(request_ids)
+        if self._replay_manager is not None:
+            for rid in request_ids:
+                self._replay_manager.release(rid)
 
     def max_pages_for(self, seq: Sequence) -> int:
         if self.dynamic_cache_ratio > 0:
@@ -1072,6 +1143,23 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
+        replay_kwargs = {}
+        if self._replay_manager is not None:
+            rows = [self._replay_manager.cursor(seq.request_id) for seq in seqs]
+            replay_kwargs = dict(
+                replay_indices=torch.tensor(
+                    [r[0] for r in rows], dtype=torch.int32, pin_memory=True
+                ).cuda(non_blocking=True),
+                replay_write_pos=torch.tensor(
+                    [r[1] for r in rows], dtype=torch.int32, pin_memory=True
+                ).cuda(non_blocking=True),
+                replay_cache_base=torch.tensor(
+                    [r[2] for r in rows], dtype=torch.int32, pin_memory=True
+                ).cuda(non_blocking=True),
+                replay_is_flush=torch.tensor(
+                    [r[3] for r in rows], dtype=torch.int8, pin_memory=True
+                ).cuda(non_blocking=True),
+            )
         self._last_decode_meta = (
             [(seq.request_id, seq.last_token) for seq in seqs]
             if (self.mtp_runner is not None and not self._in_warmup)
@@ -1085,6 +1173,7 @@ class ModelRunner:
             context_lens=context_lens,
             block_tables=block_tables,
             seq_ids=[seq.request_id for seq in seqs],
+            **replay_kwargs,
         )
         return input_ids, positions
 
@@ -1128,7 +1217,8 @@ class ModelRunner:
                 if state is None:
                     state = module._init_state(rid, device, dtype)
                 conv.append(state["conv"])
-                rec.append(state["recurrent"])
+                if not getattr(module, "replayssm_enabled", False) and "recurrent" in state:
+                    rec.append(state["recurrent"])
             refs = (conv, rec)
             self._state_refs_cache[rid] = refs
         return refs
@@ -1149,7 +1239,8 @@ class ModelRunner:
                 dst_c, dst_r, src_c, src_r = rc, rr, sc, sr
             if dst_c[0].is_cuda:
                 torch._foreach_copy_(dst_c, src_c)
-                torch._foreach_copy_(dst_r, src_r)
+                if dst_r:
+                    torch._foreach_copy_(dst_r, src_r)
             else:
                 for d, src in zip(dst_c, src_c):
                     d.copy_(src)
@@ -1173,7 +1264,8 @@ class ModelRunner:
             return
         if conv_dst[0].is_cuda:
             torch._foreach_copy_(conv_dst, conv_src)
-            torch._foreach_copy_(rec_dst, rec_src)
+            if rec_dst:
+                torch._foreach_copy_(rec_dst, rec_src)
         else:
             for d, s in zip(conv_dst, conv_src):
                 d.copy_(s)
@@ -1222,6 +1314,14 @@ class ModelRunner:
                 (max_bs, width), dtype=torch.int32, pin_memory=True
             ),
             temperatures=torch.zeros(max_bs, dtype=torch.float32, pin_memory=True),
+            replay_indices=torch.zeros(max_bs, dtype=torch.int32, pin_memory=True),
+            replay_write_pos=torch.zeros(
+                max_bs, dtype=torch.int32, pin_memory=True
+            ),
+            replay_cache_base=torch.zeros(
+                max_bs, dtype=torch.int32, pin_memory=True
+            ),
+            replay_is_flush=torch.zeros(max_bs, dtype=torch.int8, pin_memory=True),
         )
 
     @torch.inference_mode()
@@ -1264,11 +1364,39 @@ class ModelRunner:
         gv["context_lens"][:bucket].copy_(host["context_lens"][:bucket], non_blocking=True)
         gv["block_tables"][:bucket].copy_(host["block_tables"][:bucket], non_blocking=True)
         gv["temperatures"][:bucket].copy_(host["temperatures"][:bucket], non_blocking=True)
+        mgr = self._replay_manager
+        if mgr is not None:
+            if bucket > bs:
+                host["replay_indices"][bs:bucket].zero_()
+                host["replay_write_pos"][bs:bucket].zero_()
+                host["replay_cache_base"][bs:bucket].zero_()
+                host["replay_is_flush"][bs:bucket].zero_()
+            for i, seq in enumerate(seqs):
+                slot, wp, cb, fl = mgr.cursor(seq.request_id)
+                host["replay_indices"][i] = slot
+                host["replay_write_pos"][i] = wp
+                host["replay_cache_base"][i] = cb
+                host["replay_is_flush"][i] = fl
+            gv["replay_indices"][:bucket].copy_(
+                host["replay_indices"][:bucket], non_blocking=True
+            )
+            gv["replay_write_pos"][:bucket].copy_(
+                host["replay_write_pos"][:bucket], non_blocking=True
+            )
+            gv["replay_cache_base"][:bucket].copy_(
+                host["replay_cache_base"][:bucket], non_blocking=True
+            )
+            gv["replay_is_flush"][:bucket].copy_(
+                host["replay_is_flush"][:bucket], non_blocking=True
+            )
         real_ids = [seq.request_id for seq in seqs]
         slot_ids = self.graph_slot_ids[:bs]
         self._graph_copy_states(real_ids, slot_ids, True)
         graph.replay()
         self._graph_copy_states(real_ids, slot_ids, False)
+        if mgr is not None:
+            for seq in seqs:
+                mgr.commit(seq.request_id, 1)
         if self.mtp_runner is not None and not self._in_warmup:
             self.mtp_runner.on_normal_decode(
                 real_ids, consumed_tokens, gv["outputs"][:bs]
@@ -1330,6 +1458,11 @@ class ModelRunner:
         gv["block_tables"].zero_()
         width = block_tables.size(1)
         gv["block_tables"][:bs, :width].copy_(block_tables)
+        if self._replay_manager is not None and context.replay_indices is not None:
+            gv["replay_indices"][:bs].copy_(context.replay_indices)
+            gv["replay_write_pos"][:bs].copy_(context.replay_write_pos)
+            gv["replay_cache_base"][:bs].copy_(context.replay_cache_base)
+            gv["replay_is_flush"][:bs].copy_(context.replay_is_flush)
         real_ids = (
             context.seq_ids[:bs]
             if context.seq_ids is not None
@@ -1366,6 +1499,9 @@ class ModelRunner:
                 self.prepare_sample(seqs) if self.rank == 0 else (None, None)
             )
             logits = self.run_model(input_ids, positions, is_prefill)
+            if not is_prefill and self._replay_manager is not None:
+                for seq in seqs:
+                    self._replay_manager.commit(seq.request_id, 1)
             if self.rank == 0:
                 if is_prefill:
                     complete_indices = [
@@ -1436,6 +1572,10 @@ class ModelRunner:
             else None
         )
         temperatures = torch.zeros(max_bs, dtype=torch.float32, device=device)
+        replay_indices = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        replay_write_pos = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        replay_cache_base = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        replay_is_flush = torch.zeros(max_bs, dtype=torch.int8, device=device)
         buckets = sorted(
             set(
                 [b for b in (1, 2, 4, 8) if b <= max_bs]
@@ -1467,6 +1607,10 @@ class ModelRunner:
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
                 seq_ids=self.graph_slot_ids[:bs],
+                replay_indices=replay_indices[:bs],
+                replay_write_pos=replay_write_pos[:bs],
+                replay_cache_base=replay_cache_base[:bs],
+                replay_is_flush=replay_is_flush[:bs],
             )
             capture_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(capture_stream):
@@ -1494,6 +1638,10 @@ class ModelRunner:
             block_tables=block_tables,
             outputs=outputs,
             temperatures=temperatures,
+            replay_indices=replay_indices,
+            replay_write_pos=replay_write_pos,
+            replay_cache_base=replay_cache_base,
+            replay_is_flush=replay_is_flush,
         )
         if has_logits:
             self.graph_vars["logits"] = logits
@@ -1532,13 +1680,14 @@ class ModelRunner:
         )
         per_seq_bytes = 0
         for module in linear_modules:
-            per_seq_bytes += (
-                max_T
-                * module.num_v_heads
-                * module.head_k_dim
-                * module.head_v_dim
-                * 4
-            )
+            if not getattr(module, "replayssm_enabled", False):
+                per_seq_bytes += (
+                    max_T
+                    * module.num_v_heads
+                    * module.head_k_dim
+                    * module.head_v_dim
+                    * 4
+                )
             per_seq_bytes += (
                 max_T
                 * module.conv_dim
@@ -1559,17 +1708,18 @@ class ModelRunner:
         rec_bufs = [None] * num_layers
         conv_bufs = [None] * num_layers
         for module in linear_modules:
-            rec_bufs[module.layer_idx] = torch.empty(
-                (
-                    max_spec_bs,
-                    max_T,
-                    module.num_v_heads,
-                    module.head_k_dim,
-                    module.head_v_dim,
-                ),
-                dtype=torch.float32,
-                device=device,
-            )
+            if not getattr(module, "replayssm_enabled", False):
+                rec_bufs[module.layer_idx] = torch.empty(
+                    (
+                        max_spec_bs,
+                        max_T,
+                        module.num_v_heads,
+                        module.head_k_dim,
+                        module.head_v_dim,
+                    ),
+                    dtype=torch.float32,
+                    device=device,
+                )
             conv_bufs[module.layer_idx] = torch.empty(
                 (
                     max_spec_bs,
@@ -1617,6 +1767,18 @@ class ModelRunner:
             (rows_max, int(hf_config.hidden_size)), dtype=dtype, device=device
         )
         temperatures = torch.zeros(rows_max, dtype=torch.float32, device=device)
+        replay_indices = torch.zeros(
+            max_spec_bs, dtype=torch.int32, device=device
+        )
+        replay_write_pos = torch.zeros(
+            max_spec_bs, dtype=torch.int32, device=device
+        )
+        replay_cache_base = torch.zeros(
+            max_spec_bs, dtype=torch.int32, device=device
+        )
+        replay_is_flush = torch.zeros(
+            max_spec_bs, dtype=torch.int8, device=device
+        )
         num_q_heads = hf_config.num_attention_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", None) or (
             hf_config.hidden_size // hf_config.num_attention_heads
@@ -1646,6 +1808,10 @@ class ModelRunner:
                     is_spec_verify=True,
                     verify_buffers=verify_buffers,
                     q_capture=verify_q,
+                    replay_indices=replay_indices[:bs],
+                    replay_write_pos=replay_write_pos[:bs],
+                    replay_cache_base=replay_cache_base[:bs],
+                    replay_is_flush=replay_is_flush[:bs],
                 )
                 capture_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(capture_stream):
@@ -1676,6 +1842,10 @@ class ModelRunner:
             hidden=hidden_out,
             temperatures=temperatures,
             q_capture=verify_q,
+            replay_indices=replay_indices,
+            replay_write_pos=replay_write_pos,
+            replay_cache_base=replay_cache_base,
+            replay_is_flush=replay_is_flush,
         )
         self._verify_host = None
         if self.mtp_runner is not None:
@@ -1750,6 +1920,18 @@ class ModelRunner:
             ),
             temperatures=torch.zeros(
                 rows_max, dtype=torch.float32, pin_memory=True
+            ),
+            replay_indices=torch.zeros(
+                max_bs, dtype=torch.int32, pin_memory=True
+            ),
+            replay_write_pos=torch.zeros(
+                max_bs, dtype=torch.int32, pin_memory=True
+            ),
+            replay_cache_base=torch.zeros(
+                max_bs, dtype=torch.int32, pin_memory=True
+            ),
+            replay_is_flush=torch.zeros(
+                max_bs, dtype=torch.int8, pin_memory=True
             ),
         )
 
@@ -2061,6 +2243,26 @@ class ModelRunner:
         vv["block_tables"][:B].copy_(
             host["block_tables"][:B], non_blocking=True
         )
+        mgr = self._replay_manager
+        if mgr is not None:
+            for i, seq in enumerate(seqs):
+                slot, wp, cb, fl = mgr.cursor(seq.request_id)
+                host["replay_indices"][i] = slot
+                host["replay_write_pos"][i] = wp
+                host["replay_cache_base"][i] = cb
+                host["replay_is_flush"][i] = fl
+            vv["replay_indices"][:B].copy_(
+                host["replay_indices"][:B], non_blocking=True
+            )
+            vv["replay_write_pos"][:B].copy_(
+                host["replay_write_pos"][:B], non_blocking=True
+            )
+            vv["replay_cache_base"][:B].copy_(
+                host["replay_cache_base"][:B], non_blocking=True
+            )
+            vv["replay_is_flush"][:B].copy_(
+                host["replay_is_flush"][:B], non_blocking=True
+            )
         if draft_gpu is not None:
             for i in range(B):
                 vv["input_ids"][i * T + 1 : i * T + T].copy_(
@@ -2167,6 +2369,9 @@ class ModelRunner:
         if self.mtp_runner is not None:
             self._update_spec_acceptance(k, accepted_list)
         ps = [len(k) for k in kept_batch]
+        if self._replay_manager is not None:
+            for seq, p_i in zip(seqs, ps):
+                self._replay_manager.commit(seq.request_id, p_i)
 
         if self._linear_state_modules:
             real_key = tuple(seq.request_id for seq in seqs)
@@ -2180,7 +2385,11 @@ class ModelRunner:
                         state = module._states.get(rid)
                         if state is None:
                             state = module._init_state(rid, device, dtype)
-                        rec_dst.append(state["recurrent"])
+                        if (
+                            not getattr(module, "replayssm_enabled", False)
+                            and "recurrent" in state
+                        ):
+                            rec_dst.append(state["recurrent"])
                         conv_dst.append(state["conv"])
                 dst_lists = (rec_dst, conv_dst)
                 self._real_linear_order_cache[real_key] = dst_lists
@@ -2193,7 +2402,8 @@ class ModelRunner:
                 for i, p_i in enumerate(ps):
                     for module in self._linear_state_modules:
                         idx = module.layer_idx
-                        rec_src.append(vbuf_rec[idx][i][p_i - 1])
+                        if not getattr(module, "replayssm_enabled", False):
+                            rec_src.append(vbuf_rec[idx][i][p_i - 1])
                         conv_src.append(vbuf_conv[idx][i][p_i - 1])
                 src_lists = (rec_src, conv_src)
                 self._commit_src_cache[ps_key] = src_lists
@@ -2223,8 +2433,9 @@ class ModelRunner:
                 self._slot_commit_src_cache[ps_key] = comb_src
             rec_dst, conv_dst = comb_dst
             rec_src, conv_src = comb_src
-            if rec_dst:
-                torch._foreach_copy_(rec_dst, rec_src)
+            if conv_dst:
+                if rec_dst:
+                    torch._foreach_copy_(rec_dst, rec_src)
                 torch._foreach_copy_(conv_dst, conv_src)
             if synced is not None:
                 for i in range(B):

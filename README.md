@@ -9,7 +9,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 
 ## News
 
-- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token; batched multi-request draft/verify; adaptive draft length; lossless stochastic speculative sampling; candidate-restricted draft head; target-hidden MTP KV refresh), forward-time KV attention-score accumulation (removing per-request query slots and their concurrency limit), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
+- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token; batched multi-request draft/verify; adaptive draft length; lossless stochastic speculative sampling; candidate-restricted draft head; target-hidden MTP KV refresh), ReplaySSM checkpoint+ring GatedDeltaNet state (fp32 checkpoints, bf16 ring inputs, cheap speculative rollback, default enabled), forward-time KV attention-score accumulation (removing per-request query slots and their concurrency limit), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
 - **2026-12-16**: Added `zipage-serve` unified Anthropic Messages (Claude Code) and OpenAI-compatible server, `zipage-chat` CLI, online engine with persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, kernel optimizations, and tests.
 - **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
@@ -22,6 +22,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 * **Online & Offline Serving** - Streaming `add_request` / `abort` APIs, background serving loop, `zipage-serve` HTTP server (Anthropic Messages + OpenAI-compatible endpoints, Claude Code integration), and the `zipage-chat` terminal client.
 * **Hybrid Model Support** - Standard Transformer models plus Qwen3.5 / MiniCPM-V hybrid linear-attention models via `flash-linear-attention` GatedDeltaNet kernels.
 * **Lossless Speculative Decoding** - Uses Qwen3.5's built-in checkpoint MTP head by default, with optional external draft model (e.g. Qwen3.5-0.8B + Qwen3.5-9B) or n-gram lookup drafting, CUDA-graph multi-token verification, hybrid recurrent/conv state snapshots and rollback, and exact target sampling (greedy or temperature).
+* **ReplaySSM Hybrid State** - GatedDeltaNet layers keep an fp32 checkpoint plus a bounded ring of recent per-token SSM inputs instead of materializing per-token recurrent states; rollback is a ring-cursor move and speculative verification reads the checkpoint + recycled window without full-state snapshots (no quantization).
 * **Optimized Compression Suite** - Fused attention-score reduction, lightning redundancy scoring, parallelized KV compaction, configurable compression scoring, prefix caching, asynchronous compression, and tensor parallelism.
 
 Supported models
@@ -214,6 +215,26 @@ vocabulary and exact accept/residual rules, so the output distribution is
 unchanged. Its context pages come from a bounded pool (64-512 pages) and are
 freed when requests/sessions close.
 
+### ReplaySSM State (GatedDeltaNet)
+
+For Qwen3.5's GatedDeltaNet layers, Zipage uses ReplaySSM
+([paper](https://arxiv.org/abs/2610.13778)) by default (`--replayssm`). Each
+request has a fp32 checkpoint state in a shared slot pool plus a circular ring
+of recent delta-rule inputs (`d`, `k` in activation bf16 and `g` in fp32; no
+low-precision state quantization). Normal decode and speculative verification
+reconstruct outputs from the checkpoint + ring in a single kernel; a flush
+every `--replayssm-buffer-len` tokens (default 16) folds the committed history
+into the checkpoint. Speculative rollback only adjusts ring cursors
+(`write_pos`, `cache_base`), so verification no longer writes a full recurrent
+state snapshot per draft token and commit no longer copies T state snapshots.
+The ring window is sized for the configured speculative draft length; the
+checkpoint is transposed once at prefill and materialized for chunked/session
+prefill continuations. On Qwen3.5-9B with 8 active slots the shared ReplaySSM
+pool is ~514 MiB and replaces the per-request recurrent states, graph-slot
+copies and multi-token verify snapshots (about 2 GiB of recurrent buffers),
+while decode throughput is unchanged or slightly faster. Disable with
+`--no-replayssm`.
+
 Alternatives:
 
 ```shell
@@ -242,8 +263,11 @@ single-stream decode-step throughput is about 270-290 tok/s on code generation,
 (with `--speculative-tokens 12`, counting output reaches ~550 tok/s). Prose at
 temperature 1.0 with lossless stochastic speculative sampling runs at
 ~165-190 tok/s. Four concurrent requests share the batched MTP draft/verify
-graphs and reach ~540-560 tok/s aggregate wall throughput (~620-665 tok/s
-decode-step throughput) on the same hardware. Speculative decoding uses the
+graphs and reach ~500-560 tok/s aggregate wall throughput (~580-665 tok/s
+decode-step throughput) on the same hardware. ReplaySSM (default) keeps decode
+throughput within noise of the snapshot path (~285 tok/s code, ~181 tok/s
+prose, ~420 tok/s counting in the same setup) while removing the per-token
+recurrent state snapshots and roughly halving recurrent-state memory traffic. Speculative decoding uses the
 full target vocabulary for verification with exact greedy argmax and exact
 temperature accept/residual sampling; batched verification kernels can differ
 from single-token decode by floating-point rounding on near-tied logits, but
@@ -272,6 +296,10 @@ Glossary of relevant server flags:
 - `--speculative-draft-vocab N`: draft-head candidate vocabulary size (static
   token-id prefix plus recent context tokens; default 16384; 0 = full
   vocabulary). Verification remains full-vocabulary and lossless.
+- `--replayssm / --no-replayssm`: use ReplaySSM checkpoint+ring state for
+  GatedDeltaNet layers (default enabled; fp32 checkpoint, bf16 ring inputs).
+- `--replayssm-buffer-len N`: ReplaySSM ring window between checkpoint flushes
+  (default 16).
 - `--auto-draft-model / --no-auto-draft-model`: when not using MTP, auto-use a
   sibling `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
 - `--cuda-graph`: capture decode and verification graphs (auto-enabled with

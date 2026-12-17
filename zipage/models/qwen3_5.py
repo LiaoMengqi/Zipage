@@ -8,6 +8,7 @@ part for text generation; vision towers / MTP weights are skipped at load.
 
 from __future__ import annotations
 
+from collections import deque
 import math
 
 import torch
@@ -30,6 +31,7 @@ from zipage.kernel.swiglu import swiglu
 from zipage.kernel.conv_state import causal_conv1d_state_silu
 from zipage.kernel.conv_verify import causal_conv1d_verify
 from zipage.kernel.gdn_verify import gdn_verify
+from zipage.kernel.gdn_replayssm import gdn_replayssm_spec_decode
 from zipage.kernel.fp8_linear import fp8_linear, quantize_weight_fp8
 
 
@@ -233,6 +235,88 @@ class Qwen3_5Attention(nn.Module):
         return self.o_proj(o)
 
 
+class ReplayStateManager:
+    """Shared ReplaySSM ring cursors for all GDN layers of one model.
+
+    Slot 0 is reserved as a null/padding slot.  Slots ``1..max_active`` map
+    one-to-one to active requests (shared by every GDN layer); cursors are
+    kept on host and copied into the static graph buffers before each step.
+    """
+
+    def __init__(self, max_active: int, max_spec_len: int, buffer_len: int):
+        self.max_active = max(1, int(max_active))
+        self.total_slots = self.max_active + 1
+        self.max_spec_len = max(1, int(max_spec_len))
+        self.buffer_len = max(1, int(buffer_len))
+        self.flush_threshold = self.buffer_len + self.max_spec_len
+        self.ring_len = 1 << (self.flush_threshold - 1).bit_length()
+        self.ring_mask = self.ring_len - 1
+        self.free_slots = deque(range(1, self.total_slots))
+        self.rid_to_slot: dict[int, int] = {}
+        self.write_pos = [0] * self.total_slots
+        self.cache_base = [0] * self.total_slots
+        self.is_flush = [0] * self.total_slots
+
+    def acquire(self, rid: int) -> int:
+        slot = self.rid_to_slot.get(rid)
+        if slot is not None:
+            return slot
+        if not self.free_slots:
+            raise RuntimeError(
+                "ReplaySSM state slots exhausted; increase --max-num-seqs or "
+                "disable --replayssm"
+            )
+        slot = self.free_slots.popleft()
+        self.rid_to_slot[rid] = slot
+        return slot
+
+    def slot(self, rid: int) -> int:
+        return self.rid_to_slot[rid]
+
+    def release(self, rid: int):
+        slot = self.rid_to_slot.pop(rid, None)
+        if slot is not None:
+            self.write_pos[slot] = 0
+            self.cache_base[slot] = 0
+            self.is_flush[slot] = 0
+            self.free_slots.append(slot)
+
+    def reset_cursor(self, rid: int):
+        slot = self.acquire(rid)
+        self.write_pos[slot] = 0
+        self.cache_base[slot] = 0
+        self.is_flush[slot] = int(
+            2 * self.max_spec_len > self.flush_threshold
+        )
+        return slot
+
+    def cursor(self, rid: int):
+        slot = self.acquire(rid)
+        return (
+            slot,
+            self.write_pos[slot],
+            self.cache_base[slot],
+            self.is_flush[slot],
+        )
+
+    def commit(self, rid: int, accepted: int):
+        slot = self.acquire(rid)
+        wp = self.write_pos[slot]
+        cb = self.cache_base[slot]
+        fl = self.is_flush[slot]
+        total = int(accepted)
+        if total > 0 and fl:
+            cb = (cb + wp) & self.ring_mask
+            wp = total
+        else:
+            wp = wp + total
+        self.write_pos[slot] = wp
+        self.cache_base[slot] = cb
+        self.is_flush[slot] = int(
+            wp + 2 * self.max_spec_len > self.flush_threshold
+        )
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     def __init__(self, config, layer_idx: int):
         super().__init__()
@@ -272,6 +356,102 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             ],
         )
         self._states: dict[int, dict] = {}
+        self.replayssm_enabled = False
+        self._replay_manager: ReplayStateManager | None = None
+        self._replay_checkpoint = None
+        self._replay_d = None
+        self._replay_k = None
+        self._replay_g = None
+
+    def configure_replayssm(self, manager: ReplayStateManager):
+        """Enable ReplaySSM checkpoint+ring state for this layer."""
+        if self.replayssm_enabled:
+            return
+        device = self.conv1d.weight.device
+        dtype = self.conv1d.weight.dtype
+        slots = manager.total_slots
+        ring = manager.ring_len
+        self._replay_manager = manager
+        self._replay_checkpoint = torch.zeros(
+            (
+                slots,
+                self.num_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+            ),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._replay_d = torch.zeros(
+            (slots, self.num_v_heads, ring, self.head_v_dim),
+            dtype=dtype,
+            device=device,
+        )
+        self._replay_k = torch.zeros(
+            (slots, self.num_k_heads, ring, self.head_k_dim),
+            dtype=dtype,
+            device=device,
+        )
+        self._replay_g = torch.zeros(
+            (slots, self.num_v_heads, ring),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.replayssm_enabled = True
+
+    def _replay_materialize(self, slot: int) -> torch.Tensor:
+        """Fold checkpoint + ring history into a full [HV, K, V] state."""
+        mgr = self._replay_manager
+        wp = mgr.write_pos[slot]
+        base = mgr.cache_base[slot]
+        ckpt = self._replay_checkpoint[slot]  # [HV, V, K]
+        if wp <= 0:
+            return ckpt.transpose(-1, -2).clone()
+        idx = (
+            (base + torch.arange(wp, device=ckpt.device, dtype=torch.int64))
+            & mgr.ring_mask
+        )
+        g = self._replay_g[slot][:, idx].float()  # [HV, wp]
+        G = g.cumsum(dim=-1)
+        g_total = G[:, -1]
+        decay = torch.exp(g_total[:, None] - G)
+        d = self._replay_d[slot][:, idx, :].float() * decay[:, :, None]
+        k = self._replay_k[slot][:, idx, :].float()  # [H, wp, K]
+        rep = self.num_v_heads // self.num_k_heads
+        if rep > 1:
+            k = k.repeat_interleave(rep, dim=0)
+        state = ckpt.float() * torch.exp(g_total)[:, None, None] + torch.einsum(
+            "hwv,hwk->hkv", d, k
+        )
+        return state.to(torch.float32)
+
+    def _replay_prefill_init(self, rid: int, device, dtype):
+        was_new = rid not in self._states
+        state = self._init_state(rid, device, dtype)
+        if not self.replayssm_enabled:
+            return state, state["recurrent"]
+        slot = self._replay_manager.acquire(rid)
+        if was_new:
+            init_rec = torch.zeros(
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            init_rec = self._replay_materialize(slot)
+        return state, init_rec
+
+    def _replay_prefill_finish(self, rid: int, new_state: torch.Tensor):
+        if self.replayssm_enabled:
+            slot = self._replay_manager.slot(rid)
+            self._replay_checkpoint[slot].copy_(
+                new_state.to(torch.float32).transpose(-1, -2)
+            )
+            self._replay_manager.reset_cursor(rid)
+        else:
+            self._states[rid]["recurrent"].copy_(new_state)
 
     def _project_inputs(self, hidden_states):
         proj = self.in_proj(hidden_states)
@@ -297,14 +477,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     device=device,
                     dtype=dtype,
                 ),
-                "recurrent": torch.zeros(
+            }
+            if not self.replayssm_enabled:
+                state["recurrent"] = torch.zeros(
                     self.num_v_heads,
                     self.head_k_dim,
                     self.head_v_dim,
                     device=device,
                     dtype=torch.float32,
-                ),
-            }
+                )
             self._states[request_id] = state
         return state
 
@@ -316,7 +497,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         for sid in slot_ids:
             state = self._init_state(sid, device, dtype)
             state["conv"].zero_()
-            state["recurrent"].zero_()
+            if "recurrent" in state:
+                state["recurrent"].zero_()
 
     def graph_copy_in(self, request_ids, slot_ids):
         conv_dst, conv_src = [], []
@@ -326,12 +508,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             src = self._init_state(rid, dst["conv"].device, dst["conv"].dtype)
             conv_dst.append(dst["conv"])
             conv_src.append(src["conv"])
-            rec_dst.append(dst["recurrent"])
-            rec_src.append(src["recurrent"])
+            if "recurrent" in dst and "recurrent" in src:
+                rec_dst.append(dst["recurrent"])
+                rec_src.append(src["recurrent"])
         if conv_dst:
             if conv_dst[0].is_cuda:
                 torch._foreach_copy_(conv_dst, conv_src)
-                torch._foreach_copy_(rec_dst, rec_src)
+                if rec_dst:
+                    torch._foreach_copy_(rec_dst, rec_src)
             else:
                 for d, s in zip(conv_dst, conv_src):
                     d.copy_(s)
@@ -346,12 +530,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             dst = self._init_state(rid, src["conv"].device, src["conv"].dtype)
             conv_dst.append(dst["conv"])
             conv_src.append(src["conv"])
-            rec_dst.append(dst["recurrent"])
-            rec_src.append(src["recurrent"])
+            if "recurrent" in dst and "recurrent" in src:
+                rec_dst.append(dst["recurrent"])
+                rec_src.append(src["recurrent"])
         if conv_dst:
             if conv_dst[0].is_cuda:
                 torch._foreach_copy_(conv_dst, conv_src)
-                torch._foreach_copy_(rec_dst, rec_src)
+                if rec_dst:
+                    torch._foreach_copy_(rec_dst, rec_src)
             else:
                 for d, s in zip(conv_dst, conv_src):
                     d.copy_(s)
@@ -359,7 +545,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     d.copy_(s)
 
     def _linear_attn_prefill_seq(self, hidden_states, request_id):
-        state = self._init_state(request_id, hidden_states.device, hidden_states.dtype)
+        state, init_rec = self._replay_prefill_init(
+            request_id, hidden_states.device, hidden_states.dtype
+        )
         mixed_qkv, z, b, a = self._project_inputs(hidden_states)
         z = z.reshape(-1, self.num_v_heads, self.head_v_dim)
 
@@ -393,7 +581,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             v=value.unsqueeze(0),
             g=a.unsqueeze(0),
             beta=b.unsqueeze(0),
-            initial_state=state["recurrent"].unsqueeze(0),
+            initial_state=init_rec.unsqueeze(0),
             output_final_state=True,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
@@ -402,7 +590,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             use_beta_sigmoid_in_kernel=True,
         )
         core_attn_out = core_attn_out.squeeze(0)
-        state["recurrent"].copy_(new_state.squeeze(0))
+        self._replay_prefill_finish(request_id, new_state.squeeze(0))
         core = core_attn_out.reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
@@ -416,10 +604,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         k_state = self.conv_kernel_size - 1
         conv_outputs = []
         states = []
+        init_recs = []
         for i, rid in enumerate(seq_ids):
             start, end = cu_list[i], cu_list[i + 1]
-            state = self._init_state(rid, hidden_states.device, hidden_states.dtype)
+            state, init_rec = self._replay_prefill_init(
+                rid, hidden_states.device, hidden_states.dtype
+            )
             states.append(state)
+            init_recs.append(init_rec)
             chunk_qkv = mixed_qkv[start:end]
             if k_state > 0:
                 conv_state_t = state["conv"].transpose(0, 1)
@@ -454,7 +646,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         query = query.reshape(total, self.num_k_heads, self.head_k_dim)
         key = key.reshape(total, self.num_k_heads, self.head_k_dim)
         value = value.reshape(total, self.num_v_heads, self.head_v_dim)
-        init_states = torch.stack([s["recurrent"] for s in states], dim=0)
+        init_states = torch.stack(init_recs, dim=0)
         cu_seqlens = torch.tensor(
             cu_list, dtype=torch.long, device=hidden_states.device
         )
@@ -473,8 +665,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             use_beta_sigmoid_in_kernel=True,
             cu_seqlens=cu_seqlens,
         )
-        for i, state in enumerate(states):
-            state["recurrent"].copy_(new_states[i])
+        for rid, new_state in zip(seq_ids, new_states):
+            self._replay_prefill_finish(rid, new_state)
         core = core_attn_out.squeeze(0).reshape(-1, self.head_v_dim)
         z_flat = z.reshape(-1, self.head_v_dim)
         core = self.norm(core, z_flat).reshape(-1, self.value_dim)
@@ -524,6 +716,58 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             conv_out = F.silu(conv_out.to(mixed_qkv.dtype))
         else:
             conv_out = conv_out.to(mixed_qkv.dtype)
+        if self.replayssm_enabled:
+            mgr = self._replay_manager
+            ctx = get_context()
+            if ctx.replay_indices is not None:
+                state_idx = ctx.replay_indices[:batch]
+                wp_t = ctx.replay_write_pos[:batch]
+                cb_t = ctx.replay_cache_base[:batch]
+                fl_t = ctx.replay_is_flush[:batch]
+            else:
+                rows = [mgr.cursor(rid) for rid in seq_ids]
+                state_idx = torch.tensor(
+                    [r[0] for r in rows], dtype=torch.int32, device=conv_out.device
+                )
+                wp_t = torch.tensor(
+                    [r[1] for r in rows], dtype=torch.int32, device=conv_out.device
+                )
+                cb_t = torch.tensor(
+                    [r[2] for r in rows], dtype=torch.int32, device=conv_out.device
+                )
+                fl_t = torch.tensor(
+                    [r[3] for r in rows], dtype=torch.int8, device=conv_out.device
+                )
+            out = torch.empty(
+                (batch, self.num_v_heads, self.head_v_dim),
+                dtype=conv_out.dtype,
+                device=conv_out.device,
+            )
+            gdn_replayssm_spec_decode(
+                conv_out.contiguous(),
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                self._replay_checkpoint,
+                self._replay_d,
+                self._replay_k,
+                self._replay_g,
+                out,
+                1,
+                state_idx,
+                wp_t,
+                cb_t,
+                fl_t,
+                mgr.flush_threshold,
+                mgr.max_spec_len,
+                scale=self.head_k_dim**-0.5,
+            )
+            core = self.norm(
+                out.reshape(-1, self.head_v_dim),
+                z.reshape(-1, self.head_v_dim),
+            ).reshape(batch, self.value_dim)
+            return self.out_proj(core)
         query, key, value = torch.split(
             conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
         )
@@ -594,6 +838,40 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 out=conv_out[seg],
                 states_out=conv_states_all[i, :T],
             )
+        if self.replayssm_enabled:
+            mgr = self._replay_manager
+            rec_out = torch.empty(
+                (rows, self.num_v_heads, self.head_v_dim),
+                dtype=conv_out.dtype,
+                device=conv_out.device,
+            )
+            state_idx = context.replay_indices[:bs]
+            wp_t = context.replay_write_pos[:bs]
+            cb_t = context.replay_cache_base[:bs]
+            fl_t = context.replay_is_flush[:bs]
+            gdn_replayssm_spec_decode(
+                conv_out.contiguous(),
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                self._replay_checkpoint,
+                self._replay_d,
+                self._replay_k,
+                self._replay_g,
+                rec_out,
+                T,
+                state_idx,
+                wp_t,
+                cb_t,
+                fl_t,
+                mgr.flush_threshold,
+                mgr.max_spec_len,
+                scale=self.head_k_dim**-0.5,
+            )
+            z3 = z.reshape(rows, self.num_v_heads, self.head_v_dim)
+            core = self.norm(rec_out, z3).reshape(rows, self.value_dim)
+            return self.out_proj(core)
         query, key, value = torch.split(
             conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
         )
@@ -633,9 +911,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         state = self._states.get(request_id)
         if state is None:
             return
-        state["recurrent"].copy_(
-            verify_buffers["rec"][self.layer_idx][seq_index][p - 1]
-        )
+        if not self.replayssm_enabled:
+            state["recurrent"].copy_(
+                verify_buffers["rec"][self.layer_idx][seq_index][p - 1]
+            )
         state["conv"].copy_(
             verify_buffers["conv"][self.layer_idx][seq_index][p - 1]
         )

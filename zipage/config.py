@@ -66,6 +66,9 @@ class Config:
     speculative_draft_vocab: int = 16384
     draft_model: str | None = None
     use_mtp: bool = True
+    # ReplaySSM: GDN state as checkpoint + bounded ring of recent SSM inputs.
+    use_replayssm: bool = True
+    replayssm_buffer_len: int = 16
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -124,6 +127,7 @@ class Config:
         assert 0 <= self.speculative_tokens <= 16
         assert 1 <= self.speculative_max_batch <= 8
         assert 0 <= self.speculative_draft_vocab
+        assert 1 <= self.replayssm_buffer_len <= 64
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2

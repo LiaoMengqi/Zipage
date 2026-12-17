@@ -22,6 +22,11 @@ class Context:
     score_row_slots: torch.Tensor | None = None
     # Spec-verify query capture buffer.
     q_capture: torch.Tensor | None = None
+    # ReplaySSM per-row metadata (uniform window T, state slots, ring cursors).
+    replay_indices: torch.Tensor | None = None
+    replay_write_pos: torch.Tensor | None = None
+    replay_cache_base: torch.Tensor | None = None
+    replay_is_flush: torch.Tensor | None = None
 
 
 _CONTEXT = Context()
@@ -48,6 +53,10 @@ def set_context(
     score_row_batch=None,
     score_row_slots=None,
     q_capture=None,
+    replay_indices=None,
+    replay_write_pos=None,
+    replay_cache_base=None,
+    replay_is_flush=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -67,6 +76,10 @@ def set_context(
         score_row_batch,
         score_row_slots,
         q_capture,
+        replay_indices,
+        replay_write_pos,
+        replay_cache_base,
+        replay_is_flush,
     )
 
 

@@ -148,6 +148,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--replayssm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use ReplaySSM checkpoint+ring state for GatedDeltaNet layers "
+            "(default: enabled; fp32 checkpoint, bf16 ring inputs, no "
+            "quantization)."
+        ),
+    )
+    parser.add_argument(
+        "--replayssm-buffer-len",
+        type=int,
+        default=16,
+        help="ReplaySSM ring window length between checkpoint flushes (default 16).",
+    )
+    parser.add_argument(
         "--auto-draft-model",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -330,6 +346,8 @@ def main(argv=None):
         speculative_stochastic=args.speculative_stochastic,
         speculative_draft_vocab=args.speculative_draft_vocab,
         use_mtp=use_mtp,
+        use_replayssm=getattr(args, "replayssm", True),
+        replayssm_buffer_len=getattr(args, "replayssm_buffer_len", 16),
     )
     print(
         f"Model loaded in {time.perf_counter() - load_start:.1f}s: {model_path}",
