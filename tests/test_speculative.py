@@ -268,3 +268,57 @@ def test_engine_prefers_serialized_spec_for_two_streams():
     assert len(engine._maybe_limit_spec_batch(seqs, False)) == 2
     engine.time_record = {"spec_calls": 10, "spec_tokens": 40}
     assert len(engine._maybe_limit_spec_batch(seqs, True)) == 2
+
+
+def test_engine_batches_spec_decode_for_mtp():
+    from types import SimpleNamespace
+    from collections import defaultdict
+    from zipage.engine.zipage_engine import LLMEngine
+
+    engine = object.__new__(LLMEngine)
+    engine.speculative_enabled = True
+    engine.spec_batch_enabled = True
+    engine.spec_max_batch = 2
+    engine.speculative_tokens = 4
+    engine._spec_serial_rr = 0
+    engine.time_record = defaultdict(int)
+
+    class FakeRunner:
+        def __init__(self):
+            self.sampler = SimpleNamespace(repetition_penalty_processor=None)
+            self.calls = []
+            self._last_spec_stats = {
+                "draft": 8,
+                "accepted": 6,
+                "bonus": 1,
+                "tokens": 7,
+                "batch": 2,
+            }
+
+        def call(self, name, *args):
+            self.calls.append((name, args))
+            if name == "spec_decode_batch":
+                return [[10, 11, 12], [20]]
+            raise AssertionError(f"unexpected call {name}")
+
+    class FakeScheduler:
+        def postprocess_spec(self, seq, tokens):
+            return [(seq, tok) for tok in tokens]
+
+    engine.model_runner = FakeRunner()
+    engine.scheduler = FakeScheduler()
+    seqs = [Sequence([1, 2]), Sequence([3, 4])]
+    # With batched verify supported, do not serialize the two streams.
+    assert len(engine._maybe_limit_spec_batch(seqs, False)) == 2
+    out = engine._spec_decode_seqs(seqs)
+    assert out is not None
+    events, count = out
+    assert count == 4 and len(events) == 4
+    assert engine.model_runner.calls[0][0] == "spec_decode_batch"
+    assert engine.time_record["spec_calls"] == 1
+    assert engine.time_record["spec_tokens"] == 4
+    assert engine.time_record["spec_draft"] == 8
+    assert engine.time_record["spec_bonus"] == 1
+    # Sequences requiring compression skip speculation.
+    seqs[0].require_compress = True
+    assert engine._spec_decode_seqs(seqs) is None

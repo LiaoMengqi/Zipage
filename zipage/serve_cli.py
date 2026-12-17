@@ -108,6 +108,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--speculative-max-batch",
+        type=int,
+        default=4,
+        help=(
+            "Maximum concurrent sequences verified together in one batched "
+            "speculative step (default: 4; MTP draft source only)."
+        ),
+    )
+    parser.add_argument(
         "--auto-draft-model",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -285,6 +294,7 @@ def main(argv=None):
         max_compress_blocks=args.max_compress_blocks,
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,
+        speculative_max_batch=args.speculative_max_batch,
         use_mtp=use_mtp,
     )
     print(

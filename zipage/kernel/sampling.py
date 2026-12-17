@@ -84,6 +84,9 @@ def sample_logits(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     seed: int = 0,
+    out: torch.Tensor | None = None,
+    part_val: torch.Tensor | None = None,
+    part_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token per row from [B, V] logits.
 
@@ -104,15 +107,21 @@ def sample_logits(
         return torch.tensor(out, dtype=torch.int64, device=logits.device)
 
     logits = logits.contiguous()
-    out = torch.empty((rows,), dtype=torch.int64, device=logits.device)
     block = 4096
     num_blocks = triton.cdiv(vocab, block)
-    part_val = torch.empty(
-        (rows, num_blocks), dtype=torch.float32, device=logits.device
-    )
-    part_idx = torch.empty(
-        (rows, num_blocks), dtype=torch.int64, device=logits.device
-    )
+    if out is None or out.shape[0] != rows:
+        out = torch.empty((rows,), dtype=torch.int64, device=logits.device)
+    if part_val is None or part_val.shape != (rows, num_blocks):
+        part_val = torch.empty(
+            (rows, num_blocks), dtype=torch.float32, device=logits.device
+        )
+        part_idx = torch.empty(
+            (rows, num_blocks), dtype=torch.int64, device=logits.device
+        )
+    elif part_idx is None or part_idx.shape != (rows, num_blocks):
+        part_idx = torch.empty(
+            (rows, num_blocks), dtype=torch.int64, device=logits.device
+        )
     _sample_partial_kernel[(rows, num_blocks)](
         logits,
         temperatures,

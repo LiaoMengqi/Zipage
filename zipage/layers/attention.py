@@ -116,15 +116,22 @@ class Attention(nn.Module):
         elif context.is_spec_verify:
             if context.q_capture is not None and self._kv_layer_idx is not None:
                 context.q_capture[self._kv_layer_idx, : q.shape[0]].copy_(q)
+            rows = q.shape[0]
+            bs = (
+                context.context_lens.shape[0]
+                if context.context_lens is not None
+                else 1
+            )
+            T = rows // bs
             o = flash_attn_with_kvcache(
-                q.unsqueeze(0),
+                q.reshape(bs, T, self.num_heads, self.head_dim),
                 k_cache,
                 v_cache,
                 cache_seqlens=context.context_lens,
                 block_table=context.block_tables,
                 softmax_scale=self.scale,
                 causal=True,
-            ).squeeze(0)
+            ).reshape(rows, self.num_heads, self.head_dim)
         else:  # decode
             if self.score_cache.numel() and self.score_block_size:
                 attn_score_decode_step(

@@ -563,11 +563,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _linear_attn_verify(self, hidden_states):
         context = get_context()
         bufs = context.verify_buffers
-        T = hidden_states.shape[0]
-        rid = context.seq_ids[0] if context.seq_ids else 0
-        state = self._init_state(rid, hidden_states.device, hidden_states.dtype)
+        seq_ids = context.seq_ids or [0]
+        bs = len(seq_ids)
+        rows = hidden_states.shape[0]
+        T = rows // bs
         # Keep projections as contiguous views: the strided verify kernels
-        # consume them directly and avoid extra copies.
+        # consume them directly and avoid extra copies.  Projections run once
+        # across all sequences so weights are read a single time per batch.
         proj = self.in_proj(hidden_states)
         conv_dim = self.conv_dim
         value_dim = self.value_dim
@@ -577,50 +579,66 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         b = proj[:, conv_dim + value_dim : conv_dim + value_dim + num_b]
         a = proj[:, conv_dim + value_dim + num_b :]
         conv_out = torch.empty(
-            (T, conv_dim), dtype=hidden_states.dtype, device=hidden_states.device
+            (rows, conv_dim), dtype=hidden_states.dtype, device=hidden_states.device
         )
-        conv_states = bufs["conv"][self.layer_idx]
-        causal_conv1d_verify(
-            state["conv"],
-            mixed_qkv,
-            self.conv1d.weight[:, 0, :],
-            out=conv_out,
-            states_out=conv_states[:T],
-        )
+        conv_states_all = bufs["conv"][self.layer_idx]
+        for i, rid in enumerate(seq_ids):
+            seg = slice(i * T, (i + 1) * T)
+            state = self._init_state(
+                rid, hidden_states.device, hidden_states.dtype
+            )
+            causal_conv1d_verify(
+                state["conv"],
+                mixed_qkv[seg],
+                self.conv1d.weight[:, 0, :],
+                out=conv_out[seg],
+                states_out=conv_states_all[i, :T],
+            )
         query, key, value = torch.split(
             conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
         )
-        query = query.reshape(T, self.num_k_heads, self.head_k_dim)
-        key = key.reshape(T, self.num_k_heads, self.head_k_dim)
-        value = value.reshape(T, self.num_v_heads, self.head_v_dim)
+        query = query.reshape(rows, self.num_k_heads, self.head_k_dim)
+        key = key.reshape(rows, self.num_k_heads, self.head_k_dim)
+        value = value.reshape(rows, self.num_v_heads, self.head_v_dim)
         rec_out = torch.empty(
-            (T, self.num_v_heads, self.head_v_dim),
+            (rows, self.num_v_heads, self.head_v_dim),
             dtype=value.dtype,
             device=value.device,
         )
-        rec_states = bufs["rec"][self.layer_idx]
-        gdn_verify(
-            query.unsqueeze(0),
-            key.unsqueeze(0),
-            value.unsqueeze(0),
-            a.reshape(T, self.num_v_heads).unsqueeze(0),
-            b.reshape(T, self.num_v_heads).unsqueeze(0),
-            self.A_log,
-            self.dt_bias,
-            state["recurrent"].unsqueeze(0),
-            rec_states[:T],
-            out=rec_out.unsqueeze(0),
-        )
-        z3 = z.reshape(T, self.num_v_heads, self.head_v_dim)
-        core = self.norm(rec_out, z3).reshape(T, self.value_dim)
+        rec_states_all = bufs["rec"][self.layer_idx]
+        a_flat = a.reshape(rows, self.num_v_heads)
+        b_flat = b.reshape(rows, self.num_v_heads)
+        for i, rid in enumerate(seq_ids):
+            seg = slice(i * T, (i + 1) * T)
+            state = self._init_state(
+                rid, hidden_states.device, hidden_states.dtype
+            )
+            gdn_verify(
+                query[seg].unsqueeze(0),
+                key[seg].unsqueeze(0),
+                value[seg].unsqueeze(0),
+                a_flat[seg].unsqueeze(0),
+                b_flat[seg].unsqueeze(0),
+                self.A_log,
+                self.dt_bias,
+                state["recurrent"].unsqueeze(0),
+                rec_states_all[i, :T],
+                out=rec_out[seg].unsqueeze(0),
+            )
+        z3 = z.reshape(rows, self.num_v_heads, self.head_v_dim)
+        core = self.norm(rec_out, z3).reshape(rows, self.value_dim)
         return self.out_proj(core)
 
-    def commit_verify_state(self, request_id, p, verify_buffers):
+    def commit_verify_state(self, request_id, p, verify_buffers, seq_index: int = 0):
         state = self._states.get(request_id)
         if state is None:
             return
-        state["recurrent"].copy_(verify_buffers["rec"][self.layer_idx][p - 1])
-        state["conv"].copy_(verify_buffers["conv"][self.layer_idx][p - 1])
+        state["recurrent"].copy_(
+            verify_buffers["rec"][self.layer_idx][seq_index][p - 1]
+        )
+        state["conv"].copy_(
+            verify_buffers["conv"][self.layer_idx][seq_index][p - 1]
+        )
 
     def forward(self, positions, hidden_states):
         context = get_context()

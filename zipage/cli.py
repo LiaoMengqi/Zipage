@@ -255,6 +255,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Draft tokens verified per step (0 disables; default 4 with draft model)",
     )
     parser.add_argument(
+        "--speculative-max-batch",
+        type=int,
+        default=4,
+        help=(
+            "Maximum concurrent sequences verified together in one batched "
+            "speculative step (default: 4; MTP draft source only)."
+        ),
+    )
+    parser.add_argument(
         "--auto-draft-model",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -394,6 +403,7 @@ def main(argv=None):
         fp8_weights=args.fp8_weights,
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,
+        speculative_max_batch=args.speculative_max_batch,
         use_mtp=use_mtp,
         enforce_eager=not (args.cuda_graph or speculative_tokens > 0 or draft_model is not None),
         enable_async_compress=args.enable_async_compress,

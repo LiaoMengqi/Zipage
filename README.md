@@ -220,10 +220,11 @@ zipage-serve Qwen3.5-9B --port 8000 --no-mtp --no-auto-draft-model \
 When `--no-mtp` is used for a larger Qwen3.5 model, a sibling `Qwen3.5-0.8B`
 checkpoint next to the target model directory is detected automatically
 (`--no-auto-draft-model` disables it). CUDA graphs are enabled automatically
-when speculative decoding is active. Speculative decoding runs for a single
-active decode sequence and falls back to standard batched decoding when
-multiple sequences decode concurrently (MTP draft state is kept in sync on
-normal decode steps).
+when speculative decoding is active. With the built-in MTP head, up to
+`--speculative-max-batch` (default 4) concurrent decode sequences share one
+batched draft graph and one batched verify graph per step; larger batches or
+external draft/ngram sources fall back to standard batched decode / serialized
+speculation (MTP draft state is kept in sync on normal decode steps).
 
 Measured on an RTX 5090 D (32 GB, WSL) with BF16 weights (no quantization),
 using the external `Qwen3.5-0.8B` draft path: Qwen3.5-9B single-token graph
@@ -232,7 +233,10 @@ and ~160-210 tok/s on structured/counting outputs. `/stats.timings` exposes
 `spec_calls`, `spec_draft`, `spec_tokens`, and `spec_bonus` for monitoring
 acceptance; during speculative steps `timings.decode` reports effective
 per-generated-token latency while `timings.decode_step` reports the full
-verification step time.
+verification step time. With the built-in MTP head and the default
+`--speculative-max-batch 4`, two concurrent streams share one batched draft
+and verify step per iteration, measured at ~1.7x aggregate throughput versus
+sequential decoding on the same setup (outputs match single-stream decoding).
 
 Glossary of relevant server flags:
 
@@ -242,6 +246,8 @@ Glossary of relevant server flags:
   `Qwen3.5-0.8B`); overrides MTP and defaults `--speculative-tokens` to 4.
 - `--speculative-tokens N`: maximum draft tokens verified per step (0 disables;
   defaults to 4 when a draft head or draft model is available).
+- `--speculative-max-batch N`: maximum concurrent sequences verified together
+  in one batched MTP speculative step (default 4).
 - `--auto-draft-model / --no-auto-draft-model`: when not using MTP, auto-use a
   sibling `Qwen3.5-0.8B` for larger Qwen3.5 models (default enabled).
 - `--cuda-graph`: capture decode and verification graphs (auto-enabled with

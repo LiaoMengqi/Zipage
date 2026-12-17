@@ -42,6 +42,14 @@ class _NoopCudaEvent:
 class ModelRunner:
     draft_runner = None
     mtp_runner = None
+    spec_max_batch = 1
+    _verify_slot_ids = None
+    _state_refs_cache = None
+    _real_linear_order_cache = None
+    _commit_src_cache = None
+    _slot_commit_dst_cache = None
+    _slot_commit_src_cache = None
+    _slot_synced_rids = None
     _in_warmup = False
     _last_prefill_meta = None
     _last_decode_meta = None
@@ -80,13 +88,20 @@ class ModelRunner:
         self._verify_vars = None
         self._verify_buffers = None
         self._verify_host = None
-        self._verify_slot_id = None
+        self._verify_slot_ids = None
+        self.spec_max_batch = 1
         self._linear_state_modules = []
         self.draft_runner = None
         self.mtp_runner = None
         self._in_warmup = False
         self._last_prefill_meta = None
         self._last_decode_meta = None
+        self._state_refs_cache = {}
+        self._real_linear_order_cache = {}
+        self._commit_src_cache = {}
+        self._slot_commit_dst_cache = {}
+        self._slot_commit_src_cache = {}
+        self._slot_synced_rids = None
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -600,6 +615,22 @@ class ModelRunner:
     def free_request_states(self, request_ids):
         if not request_ids:
             return
+        if self._state_refs_cache is not None:
+            for rid in request_ids:
+                self._state_refs_cache.pop(rid, None)
+        if self._real_linear_order_cache is not None:
+            self._real_linear_order_cache.clear()
+        if self._slot_commit_dst_cache is not None:
+            self._slot_commit_dst_cache.clear()
+        if self._slot_synced_rids is not None:
+            for rid in request_ids:
+                for i, s in enumerate(self._slot_synced_rids):
+                    if s == rid:
+                        self._slot_synced_rids[i] = None
+        if self._commit_src_cache is not None:
+            # Source lists index verify buffers by ps only; independent of
+            # requests, so they stay valid across request churn.
+            pass
         if hasattr(self.model, "model") and hasattr(
             self.model.model, "clear_request_states"
         ):
@@ -738,6 +769,8 @@ class ModelRunner:
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         self._last_prefill_meta = prefill_meta
+        if self._slot_synced_rids is not None:
+            self._slot_synced_rids[:] = [None] * len(self._slot_synced_rids)
         set_context(
             True,
             cu_seqlens_q,
@@ -975,6 +1008,9 @@ class ModelRunner:
             groups.setdefault(pages, []).append(seq)
 
         times = []
+        # Forward-time attention-score updates run on run_stream; make sure
+        # they are visible before compression reads the score cache.
+        self.compress_stream.wait_stream(self.run_stream)
         with torch.cuda.stream(self.compress_stream):
             for max_pages, group in groups.items():
                 times.extend(self._compress_group(group, max_pages, record))
@@ -1028,6 +1064,8 @@ class ModelRunner:
             if (self.mtp_runner is not None and not self._in_warmup)
             else None
         )
+        if self._slot_synced_rids is not None:
+            self._slot_synced_rids[:] = [None] * len(self._slot_synced_rids)
         set_context(
             False,
             slot_mapping=slot_mapping,
@@ -1062,37 +1100,62 @@ class ModelRunner:
             assert token_ids.shape[0] == temperatures.shape[0]
         return token_ids, temperatures
 
+    def _get_state_refs(self, rid):
+        refs = self._state_refs_cache.get(rid)
+        if refs is None:
+            conv = []
+            rec = []
+            device = torch.device("cuda")
+            dtype = self.config.hf_config.dtype
+            for module in self._graph_state_modules:
+                states = getattr(module, "_states", None)
+                if states is None:
+                    continue
+                state = states.get(rid)
+                if state is None:
+                    state = module._init_state(rid, device, dtype)
+                conv.append(state["conv"])
+                rec.append(state["recurrent"])
+            refs = (conv, rec)
+            self._state_refs_cache[rid] = refs
+        return refs
+
     def _graph_copy_states(
         self, real_ids: list[int], slot_ids: list[int], copy_in: bool
     ):
+        if not self._graph_state_modules:
+            return
+        if len(real_ids) == 1:
+            rc, rr = self._get_state_refs(real_ids[0])
+            sc, sr = self._get_state_refs(slot_ids[0])
+            if not rc:
+                return
+            if copy_in:
+                dst_c, dst_r, src_c, src_r = sc, sr, rc, rr
+            else:
+                dst_c, dst_r, src_c, src_r = rc, rr, sc, sr
+            if dst_c[0].is_cuda:
+                torch._foreach_copy_(dst_c, src_c)
+                torch._foreach_copy_(dst_r, src_r)
+            else:
+                for d, src in zip(dst_c, src_c):
+                    d.copy_(src)
+                for d, src in zip(dst_r, src_r):
+                    d.copy_(src)
+            return
         conv_dst, conv_src = [], []
         rec_dst, rec_src = [], []
-        for module in self._graph_state_modules:
-            states = getattr(module, "_states", None)
-            if states is None:
-                continue
-            for rid, sid in zip(real_ids, slot_ids):
-                slot_state = states.get(sid)
-                if slot_state is None:
-                    continue
-                if copy_in:
-                    src = module._init_state(
-                        rid,
-                        slot_state["conv"].device,
-                        slot_state["conv"].dtype,
-                    )
-                    dst = slot_state
-                else:
-                    dst = module._init_state(
-                        rid,
-                        slot_state["conv"].device,
-                        slot_state["conv"].dtype,
-                    )
-                    src = slot_state
-                conv_dst.append(dst["conv"])
-                conv_src.append(src["conv"])
-                rec_dst.append(dst["recurrent"])
-                rec_src.append(src["recurrent"])
+        for rid, sid in zip(real_ids, slot_ids):
+            rc, rr = self._get_state_refs(rid)
+            sc, sr = self._get_state_refs(sid)
+            if copy_in:
+                dst_c, dst_r, src_c, src_r = sc, sr, rc, rr
+            else:
+                dst_c, dst_r, src_c, src_r = rc, rr, sc, sr
+            conv_dst.extend(dst_c)
+            conv_src.extend(src_c)
+            rec_dst.extend(dst_r)
+            rec_src.extend(src_r)
         if not conv_dst:
             return
         if conv_dst[0].is_cuda:
@@ -1445,11 +1508,47 @@ class ModelRunner:
         device = torch.device("cuda", self.rank)
         dtype = hf_config.dtype
         num_layers = hf_config.num_hidden_layers
+
+        desired_batch = max(
+            1,
+            min(
+                int(getattr(config, "speculative_max_batch", 1) or 1),
+                int(config.max_num_seqs),
+                8,
+            ),
+        )
+        per_seq_bytes = 0
+        for module in linear_modules:
+            per_seq_bytes += (
+                max_T
+                * module.num_v_heads
+                * module.head_k_dim
+                * module.head_v_dim
+                * 4
+            )
+            per_seq_bytes += (
+                max_T
+                * module.conv_dim
+                * max(module.conv_kernel_size - 1, 0)
+                * dtype.itemsize
+            )
+        if desired_batch > 1 and per_seq_bytes > 0:
+            free, _ = torch.cuda.mem_get_info()
+            reserve = 1 << 30
+            while (
+                desired_batch > 1
+                and desired_batch * per_seq_bytes > max(free - reserve, 0)
+            ):
+                desired_batch -= 1
+        max_spec_bs = desired_batch
+        self.spec_max_batch = max_spec_bs
+
         rec_bufs = [None] * num_layers
         conv_bufs = [None] * num_layers
         for module in linear_modules:
             rec_bufs[module.layer_idx] = torch.empty(
                 (
+                    max_spec_bs,
                     max_T,
                     module.num_v_heads,
                     module.head_k_dim,
@@ -1460,6 +1559,7 @@ class ModelRunner:
             )
             conv_bufs[module.layer_idx] = torch.empty(
                 (
+                    max_spec_bs,
                     max_T,
                     module.conv_dim,
                     module.conv_kernel_size - 1,
@@ -1471,70 +1571,87 @@ class ModelRunner:
             "rec": rec_bufs,
             "conv": conv_bufs,
             "max_T": max_T,
+            "max_batch": max_spec_bs,
         }
         self._verify_buffers = verify_buffers
-        verify_slot_id = (1 << 60) + 100000
-        self._verify_slot_id = verify_slot_id
-        graph_slot_base = 1 << 60
-        init_slot_ids = [verify_slot_id]
-        for module in self._graph_state_modules:
-            module.graph_init_states(init_slot_ids, device, dtype)
-        input_ids = torch.zeros(max_T, dtype=torch.int64, device=device)
-        positions = torch.zeros(max_T, dtype=torch.int64, device=device)
-        slot_mapping = torch.full((max_T,), -1, dtype=torch.int32, device=device)
+
+        if self.graph_slot_ids and len(self.graph_slot_ids) >= max_spec_bs:
+            verify_slot_ids = list(self.graph_slot_ids[:max_spec_bs])
+        else:
+            base = (1 << 60) + 100000
+            verify_slot_ids = [base + i for i in range(max_spec_bs)]
+            for module in self._graph_state_modules:
+                module.graph_init_states(verify_slot_ids, device, dtype)
+        self._verify_slot_ids = verify_slot_ids
+        self._slot_synced_rids = [None] * max_spec_bs
+
+        rows_max = max_spec_bs * max_T
+        input_ids = torch.zeros(rows_max, dtype=torch.int64, device=device)
+        positions = torch.zeros(rows_max, dtype=torch.int64, device=device)
+        slot_mapping = torch.full((rows_max,), -1, dtype=torch.int32, device=device)
+        context_lens = torch.full(
+            (max_spec_bs,), 1, dtype=torch.int32, device=device
+        )
+        block_tables = torch.zeros(
+            (max_spec_bs, max_num_blocks), dtype=torch.int32, device=device
+        )
+        logits = torch.zeros(
+            (rows_max, int(getattr(hf_config, "vocab_size", 0))),
+            dtype=dtype,
+            device=device,
+        )
+        hidden_out = torch.zeros(
+            (rows_max, int(hf_config.hidden_size)), dtype=dtype, device=device
+        )
+        temperatures = torch.zeros(rows_max, dtype=torch.float32, device=device)
         num_q_heads = hf_config.num_attention_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", None) or (
             hf_config.hidden_size // hf_config.num_attention_heads
         )
         verify_q = torch.zeros(
-            (self.num_kv_layers, max_T, num_q_heads, head_dim),
+            (self.num_kv_layers, rows_max, num_q_heads, head_dim),
             dtype=dtype,
             device=device,
         )
-        context_lens = torch.full((1,), 1, dtype=torch.int32, device=device)
-        block_tables = torch.zeros((1, max_num_blocks), dtype=torch.int32, device=device)
-        logits = torch.zeros(
-            (max_T, int(getattr(hf_config, "vocab_size", 0))),
-            dtype=dtype,
-            device=device,
-        )
-        hidden_out = torch.zeros(
-            (max_T, int(hf_config.hidden_size)), dtype=dtype, device=device
-        )
-        temperatures = torch.zeros(max_T, dtype=torch.float32, device=device)
         if self.kv_cache.numel() > 0:
             self.kv_cache[:, :, 0].zero_()
         graphs = {}
         pool = None
         capture_stream = torch.cuda.Stream()
         torch.cuda.synchronize()
-        for T in range(2, max_T + 1):
-            graph = torch.cuda.CUDAGraph()
-            context_lens.fill_(T)
-            set_context(
-                False,
-                slot_mapping=slot_mapping[:T],
-                context_lens=context_lens,
-                block_tables=block_tables,
-                seq_ids=[verify_slot_id],
-                is_spec_verify=True,
-                verify_buffers=verify_buffers,
-                q_capture=verify_q,
-            )
-            capture_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(capture_stream):
-                hidden_out[:T] = self.model(input_ids[:T], positions[:T])
-                logits[:T] = self.model.compute_logits(hidden_out[:T])
-            torch.cuda.current_stream().wait_stream(capture_stream)
-            torch.cuda.synchronize()
-            with torch.cuda.graph(graph, pool, stream=capture_stream):
-                hidden_out[:T] = self.model(input_ids[:T], positions[:T])
-                logits[:T] = self.model.compute_logits(hidden_out[:T])
-            torch.cuda.synchronize()
-            if pool is None:
-                pool = graph.pool()
-            graphs[T] = graph
-            reset_context()
+        for bs in range(1, max_spec_bs + 1):
+            for T in range(2, max_T + 1):
+                graph = torch.cuda.CUDAGraph()
+                rows = bs * T
+                context_lens[:bs].fill_(T)
+                set_context(
+                    False,
+                    slot_mapping=slot_mapping[:rows],
+                    context_lens=context_lens[:bs],
+                    block_tables=block_tables[:bs],
+                    seq_ids=verify_slot_ids[:bs],
+                    is_spec_verify=True,
+                    verify_buffers=verify_buffers,
+                    q_capture=verify_q,
+                )
+                capture_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(capture_stream):
+                    hidden_out[:rows] = self.model(
+                        input_ids[:rows], positions[:rows]
+                    )
+                    logits[:rows] = self.model.compute_logits(hidden_out[:rows])
+                torch.cuda.current_stream().wait_stream(capture_stream)
+                torch.cuda.synchronize()
+                with torch.cuda.graph(graph, pool, stream=capture_stream):
+                    hidden_out[:rows] = self.model(
+                        input_ids[:rows], positions[:rows]
+                    )
+                    logits[:rows] = self.model.compute_logits(hidden_out[:rows])
+                torch.cuda.synchronize()
+                if pool is None:
+                    pool = graph.pool()
+                graphs[(bs, T)] = graph
+                reset_context()
         self._verify_graphs = graphs
         self._verify_vars = dict(
             input_ids=input_ids,
@@ -1548,9 +1665,12 @@ class ModelRunner:
             q_capture=verify_q,
         )
         self._verify_host = None
+        batch_note = (
+            f", batch up to {max_spec_bs}" if max_spec_bs > 1 else ""
+        )
         print(
             f"[zipage] captured speculative verify graphs for T=2..{max_T} "
-            f"(up to {max_draft} draft tokens + bonus)",
+            f"(up to {max_draft} draft tokens + bonus{batch_note})",
             flush=True,
         )
 
@@ -1558,15 +1678,22 @@ class ModelRunner:
         if self._verify_host is not None:
             return
         vv = self._verify_vars
-        max_T = vv["input_ids"].size(0)
+        rows_max = vv["input_ids"].size(0)
+        max_bs = vv["context_lens"].size(0)
         width = vv["block_tables"].size(1)
         self._verify_host = dict(
-            input_ids=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
-            positions=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
-            slot_mapping=torch.full((max_T,), -1, dtype=torch.int32, pin_memory=True),
-            context_lens=torch.ones(1, dtype=torch.int32, pin_memory=True),
-            block_tables=torch.zeros((1, width), dtype=torch.int32, pin_memory=True),
-            temperatures=torch.zeros(max_T, dtype=torch.float32, pin_memory=True),
+            input_ids=torch.zeros(rows_max, dtype=torch.int64, pin_memory=True),
+            positions=torch.zeros(rows_max, dtype=torch.int64, pin_memory=True),
+            slot_mapping=torch.full(
+                (rows_max,), -1, dtype=torch.int32, pin_memory=True
+            ),
+            context_lens=torch.ones(max_bs, dtype=torch.int32, pin_memory=True),
+            block_tables=torch.zeros(
+                (max_bs, width), dtype=torch.int32, pin_memory=True
+            ),
+            temperatures=torch.zeros(
+                rows_max, dtype=torch.float32, pin_memory=True
+            ),
         )
 
     def _ngram_draft(self, seq: Sequence, k: int, window: int = 512):
@@ -1589,31 +1716,35 @@ class ModelRunner:
         return None
 
     @torch.inference_mode()
-    def _apply_verify_attn_scores(self, seq: Sequence, kv0: int, p: int):
+    def _apply_verify_attn_scores_batch(self, seqs, kv0s, ps, T):
         """Accumulate attention scores for accepted tail queries captured by
-        the speculative verify graph."""
+        the speculative verify graph (batched over sequences)."""
         if not hasattr(self, "attn_score_cache") or self.attn_score_cache.numel() == 0:
             return
         tail_start = self.block_size - self.query_cache_len
-        rows = []
-        slots = []
-        for j in range(p):
-            logical = kv0 + j
-            if logical % self.block_size >= tail_start:
-                rows.append(j)
-                slots.append(logical)
-        if not rows:
+        q_rows = []
+        row_batch = []
+        row_slots = []
+        for i, (seq, kv0, p) in enumerate(zip(seqs, kv0s, ps)):
+            base_row = i * T
+            for j in range(p):
+                logical = kv0 + j
+                if logical % self.block_size >= tail_start:
+                    q_rows.append(base_row + j)
+                    row_batch.append(i)
+                    row_slots.append(logical)
+        if not q_rows:
             return
         vv = self._verify_vars
         q_capture = vv.get("q_capture")
         if q_capture is None:
             return
         device = q_capture.device
-        row_q = torch.tensor(rows, dtype=torch.int32, device=device)
-        row_slots = torch.tensor(slots, dtype=torch.int32, device=device)
-        row_batch = torch.zeros(len(rows), dtype=torch.int32, device=device)
+        row_q = torch.tensor(q_rows, dtype=torch.int32, device=device)
+        row_b = torch.tensor(row_batch, dtype=torch.int32, device=device)
+        row_slots_t = torch.tensor(row_slots, dtype=torch.int32, device=device)
         scale = float(q_capture.shape[-1]) ** -0.5
-        block_tables = vv["block_tables"][0:1]
+        block_tables = vv["block_tables"][: len(seqs)]
         for layer in range(self.num_kv_layers):
             attn_score_rows_apply(
                 q_capture[layer],
@@ -1621,182 +1752,293 @@ class ModelRunner:
                 self.attn_score_cache[layer],
                 block_tables,
                 row_q,
-                row_batch,
-                row_slots,
+                row_b,
+                row_slots_t,
                 scale,
                 self.block_size,
                 tail_start,
             )
-        torch.cuda.current_stream().synchronize()
+        # No host sync here: compress_stream waits on run_stream before reading
+        # the accumulated scores.
+
+    @torch.inference_mode()
+    def spec_decode_batch(self, seqs: list[Sequence], max_k: int):
+        with torch.cuda.stream(self.run_stream):
+            return self._spec_decode_batch_impl(seqs, max_k)
 
     @torch.inference_mode()
     def spec_decode(self, seq: Sequence, max_k: int):
-        """Try one speculative decoding step for a single sequence.
-
-        Returns the list of committed output tokens (with model state and
-        seq.kv_len/prefill_pos updated) or None when speculation is skipped.
-        """
+        """Try one speculative decoding step for a single sequence."""
         with torch.cuda.stream(self.run_stream):
-            return self._spec_decode_impl(seq, max_k)
+            out = self._spec_decode_batch_impl([seq], max_k)
+            return out[0] if out else None
 
     @torch.inference_mode()
-    def _spec_decode_impl(self, seq: Sequence, max_k: int):
+    def _spec_decode_batch_impl(self, seqs: list[Sequence], max_k: int):
         self._last_spec_stats = None
         graphs = self._verify_graphs
-        if not graphs or self._verify_vars is None:
+        if not graphs or self._verify_vars is None or not seqs:
             return None
+        B = len(seqs)
+        if B > getattr(self, "spec_max_batch", 1):
+            return None
+        vv = self._verify_vars
         max_draft = int(self.config.speculative_tokens)
         max_T = max_draft + 1
-        if not seq.block_table:
-            return None
-        if len(seq.block_table) > self._verify_vars["block_tables"].size(1):
-            return None
-        cap = (
-            min(
-                len(seq.block_table) * self.block_size,
-                self.max_pages_for(seq) * self.block_size,
+        caps = []
+        for seq in seqs:
+            if not seq.block_table:
+                return None
+            if len(seq.block_table) > vv["block_tables"].size(1):
+                return None
+            cap = (
+                min(
+                    len(seq.block_table) * self.block_size,
+                    self.max_pages_for(seq) * self.block_size,
+                )
+                - seq.kv_len
             )
-            - seq.kv_len
-        )
-        # Verification consumes k draft tokens plus the bonus row (T = k + 1).
-        k = min(int(max_k), max_draft, cap - 1)
+            caps.append(cap)
+        k = min(int(max_k), max_draft, min(caps) - 1)
         if k < 1:
             return None
-        draft_tokens = None
+        T = k + 1
+        if T > max_T or (B, T) not in graphs:
+            return None
+
         draft_gpu = None
         draft_host = None
-        T = k + 1
-        if T > max_T or T > cap or T not in graphs:
-            return None
+        draft_tokens_batch = None
         if self.mtp_runner is not None:
-            # Launch the MTP draft graph asynchronously, then stage the
-            # verify inputs while the GPU drafts to hide host overhead.
-            res = self.mtp_runner.draft_async(seq, k)
+            res = self.mtp_runner.draft_async_batch(seqs, k)
             if res is None:
                 return None
             draft_gpu, draft_host = res
         elif self.draft_runner is not None:
-            draft_tokens = self.draft_runner.draft(seq, k)
-            if not draft_tokens:
+            if B != 1:
                 return None
-            if len(draft_tokens) > k:
-                draft_tokens = draft_tokens[:k]
-            k = len(draft_tokens)
+            drafts = self.draft_runner.draft(seqs[0], k)
+            if not drafts:
+                return None
+            if len(drafts) > k:
+                drafts = drafts[:k]
+            k = len(drafts)
             T = k + 1
-            if k < 1 or T > max_T or T > cap or T not in graphs:
+            if T > max_T or (B, T) not in graphs:
                 return None
+            draft_tokens_batch = [drafts]
         else:
-            draft_tokens = self._ngram_draft(seq, k)
-            if not draft_tokens:
+            if B != 1:
                 return None
-            if len(draft_tokens) > k:
-                draft_tokens = draft_tokens[:k]
-            k = len(draft_tokens)
+            drafts = self._ngram_draft(seqs[0], k)
+            if not drafts:
+                return None
+            if len(drafts) > k:
+                drafts = drafts[:k]
+            k = len(drafts)
             T = k + 1
-            if k < 1 or T > max_T or T > cap or T not in graphs:
+            if T > max_T or (B, T) not in graphs:
                 return None
-        vv = self._verify_vars
+            draft_tokens_batch = [drafts]
+
+        rows = B * T
         self._ensure_verify_host()
         host = self._verify_host
-        old_len = len(seq)
-        kv0 = seq.kv_len
-        position0 = old_len - 1
-        host["input_ids"][0] = seq.last_token
-        if draft_gpu is None:
-            for j in range(1, T):
-                host["input_ids"][j] = draft_tokens[j - 1]
-        for j in range(T):
-            logical = kv0 + j
-            block_idx = logical // self.block_size
-            slot = logical % self.block_size
-            host["positions"][j] = position0 + j
-            host["slot_mapping"][j] = (
-                seq.block_table[block_idx] * self.block_size + slot
-            )
-            host["temperatures"][j] = float(seq.temperature)
-        host["context_lens"][0] = kv0 + T
-        bt = host["block_tables"]
-        bt[0].zero_()
-        for j, page in enumerate(seq.block_table):
-            bt[0, j] = page
+        old_lens = []
+        kv0s = []
+        position0s = []
+        for i, seq in enumerate(seqs):
+            old_len = len(seq)
+            kv0 = seq.kv_len
+            position0 = old_len - 1
+            old_lens.append(old_len)
+            kv0s.append(kv0)
+            position0s.append(position0)
+            base_row = i * T
+            host["input_ids"][base_row] = seq.last_token
+            if draft_gpu is None:
+                drafts = draft_tokens_batch[i]
+                for j in range(1, T):
+                    host["input_ids"][base_row + j] = drafts[j - 1]
+            for j in range(T):
+                logical = kv0 + j
+                block_idx = logical // self.block_size
+                slot = logical % self.block_size
+                host["positions"][base_row + j] = position0 + j
+                host["slot_mapping"][base_row + j] = (
+                    seq.block_table[block_idx] * self.block_size + slot
+                )
+                host["temperatures"][base_row + j] = float(seq.temperature)
+            host["block_tables"][i].zero_()
+            for j, page in enumerate(seq.block_table):
+                host["block_tables"][i, j] = page
+            host["context_lens"][i] = kv0 + T
+        vv["input_ids"][:rows].copy_(host["input_ids"][:rows], non_blocking=True)
+        vv["positions"][:rows].copy_(host["positions"][:rows], non_blocking=True)
+        vv["slot_mapping"][:rows].copy_(
+            host["slot_mapping"][:rows], non_blocking=True
+        )
+        vv["temperatures"][:rows].copy_(
+            host["temperatures"][:rows], non_blocking=True
+        )
+        vv["context_lens"][:B].copy_(
+            host["context_lens"][:B], non_blocking=True
+        )
+        vv["block_tables"][:B].copy_(
+            host["block_tables"][:B], non_blocking=True
+        )
         if draft_gpu is not None:
-            vv["input_ids"][:1].copy_(host["input_ids"][:1], non_blocking=True)
-            vv["input_ids"][1:T].copy_(draft_gpu, non_blocking=True)
+            for i in range(B):
+                vv["input_ids"][i * T + 1 : i * T + T].copy_(
+                    draft_gpu[i, :k], non_blocking=True
+                )
+        real_ids = [seq.request_id for seq in seqs]
+        slot_ids = self._verify_slot_ids[:B]
+        synced = self._slot_synced_rids
+        if synced is None:
+            self._graph_copy_states(real_ids, slot_ids, True)
         else:
-            vv["input_ids"][:T].copy_(host["input_ids"][:T], non_blocking=True)
-        vv["positions"][:T].copy_(host["positions"][:T], non_blocking=True)
-        vv["slot_mapping"][:T].copy_(host["slot_mapping"][:T], non_blocking=True)
-        vv["context_lens"].copy_(host["context_lens"], non_blocking=True)
-        vv["block_tables"].copy_(host["block_tables"], non_blocking=True)
-        vv["temperatures"][:T].copy_(host["temperatures"][:T], non_blocking=True)
-        real_id = seq.request_id
-        slot_id = self._verify_slot_id
-        self._graph_copy_states([real_id], [slot_id], True)
-        graphs[T].replay()
-        y = self.sampler(vv["logits"][:T], vv["temperatures"][:T], None).tolist()
+            unsynced = [i for i in range(B) if synced[i] != real_ids[i]]
+            if unsynced:
+                self._graph_copy_states(
+                    [real_ids[i] for i in unsynced],
+                    [slot_ids[i] for i in unsynced],
+                    True,
+                )
+        graphs[(B, T)].replay()
+        y_flat = self.sampler(
+            vv["logits"][:rows], vv["temperatures"][:rows], None
+        ).tolist()
         if draft_host is not None:
-            # The sampler readback synchronized the stream, so the pinned
-            # draft-token copy enqueued before the verify graph is ready.
-            draft_tokens = draft_host.tolist()
-        accepted = 0
-        while accepted < k and y[accepted] == draft_tokens[accepted]:
-            accepted += 1
-        if accepted == k:
-            cand = list(draft_tokens) + [int(y[k])]
-        else:
-            cand = list(draft_tokens[:accepted]) + [int(y[accepted])]
-        # Truncate at stop/EOS/max_tokens so committed state matches outputs.
-        remaining = seq.max_tokens - seq.num_completion_tokens
-        if remaining <= 0:
-            return None
-        limit = min(len(cand), remaining)
-        kept = []
-        stop_ids = getattr(seq, "stop_token_ids", ())
+            draft_tokens_batch = [
+                draft_host[i, :k].tolist() for i in range(B)
+            ]
+
+        kept_batch = []
+        accepted_list = []
         eos = getattr(self.config, "eos", -1)
-        for tok in cand[:limit]:
-            kept.append(tok)
-            hit_eos = (not getattr(seq, "ignore_eos", False)) and tok == eos
-            hit_stop = tok in stop_ids
-            hit_len = seq.num_completion_tokens + len(kept) == seq.max_tokens
-            if hit_eos or hit_stop or hit_len:
-                break
-        if not kept:
-            return None
-        p = len(kept)
-        rec_dst, rec_src = [], []
-        conv_dst, conv_src = [], []
-        for module in self._linear_state_modules:
-            state = module._states.get(real_id)
-            if state is None:
-                continue
-            idx = module.layer_idx
-            rec_dst.append(state["recurrent"])
-            rec_src.append(self._verify_buffers["rec"][idx][p - 1])
-            conv_dst.append(state["conv"])
-            conv_src.append(self._verify_buffers["conv"][idx][p - 1])
-        if rec_dst:
-            torch._foreach_copy_(rec_dst, rec_src)
-            torch._foreach_copy_(conv_dst, conv_src)
+        for i, seq in enumerate(seqs):
+            yi = y_flat[i * T : i * T + T]
+            drafts = draft_tokens_batch[i]
+            accepted = 0
+            while accepted < k and yi[accepted] == drafts[accepted]:
+                accepted += 1
+            if accepted == k:
+                cand = list(drafts) + [int(yi[k])]
+            else:
+                cand = list(drafts[:accepted]) + [int(yi[accepted])]
+            remaining = seq.max_tokens - seq.num_completion_tokens
+            if remaining <= 0:
+                return None
+            limit = min(len(cand), remaining)
+            kept = []
+            stop_ids = getattr(seq, "stop_token_ids", ())
+            for tok in cand[:limit]:
+                kept.append(tok)
+                hit_eos = (not getattr(seq, "ignore_eos", False)) and tok == eos
+                hit_stop = tok in stop_ids
+                hit_len = seq.num_completion_tokens + len(kept) == seq.max_tokens
+                if hit_eos or hit_stop or hit_len:
+                    break
+            if not kept:
+                return None
+            kept_batch.append(kept)
+            accepted_list.append(accepted)
+        ps = [len(k) for k in kept_batch]
+
+        if self._linear_state_modules:
+            real_key = tuple(seq.request_id for seq in seqs)
+            dst_lists = self._real_linear_order_cache.get(real_key)
+            if dst_lists is None:
+                rec_dst, conv_dst = [], []
+                device = torch.device("cuda")
+                dtype = self.config.hf_config.dtype
+                for rid in real_key:
+                    for module in self._linear_state_modules:
+                        state = module._states.get(rid)
+                        if state is None:
+                            state = module._init_state(rid, device, dtype)
+                        rec_dst.append(state["recurrent"])
+                        conv_dst.append(state["conv"])
+                dst_lists = (rec_dst, conv_dst)
+                self._real_linear_order_cache[real_key] = dst_lists
+            ps_key = tuple(ps)
+            src_lists = self._commit_src_cache.get(ps_key)
+            if src_lists is None:
+                rec_src, conv_src = [], []
+                vbuf_rec = self._verify_buffers["rec"]
+                vbuf_conv = self._verify_buffers["conv"]
+                for i, p_i in enumerate(ps):
+                    for module in self._linear_state_modules:
+                        idx = module.layer_idx
+                        rec_src.append(vbuf_rec[idx][i][p_i - 1])
+                        conv_src.append(vbuf_conv[idx][i][p_i - 1])
+                src_lists = (rec_src, conv_src)
+                self._commit_src_cache[ps_key] = src_lists
+            # Copy snapshots into both the real request states and the verify
+            # slot states so the next verify step can skip its copy-in.
+            comb_key = (real_key, B)
+            comb_dst = self._slot_commit_dst_cache.get(comb_key)
+            if comb_dst is None:
+                real_rec_dst, real_conv_dst = dst_lists
+                slot_rec_dst, slot_conv_dst = [], []
+                for i in range(B):
+                    slot_conv, slot_rec = self._get_state_refs(slot_ids[i])
+                    slot_rec_dst.extend(slot_rec)
+                    slot_conv_dst.extend(slot_conv)
+                comb_dst = (
+                    list(real_rec_dst) + slot_rec_dst,
+                    list(real_conv_dst) + slot_conv_dst,
+                )
+                self._slot_commit_dst_cache[comb_key] = comb_dst
+            comb_src = self._slot_commit_src_cache.get(ps_key)
+            if comb_src is None:
+                rec_src, conv_src = src_lists
+                comb_src = (
+                    list(rec_src) + list(rec_src),
+                    list(conv_src) + list(conv_src),
+                )
+                self._slot_commit_src_cache[ps_key] = comb_src
+            rec_dst, conv_dst = comb_dst
+            rec_src, conv_src = comb_src
+            if rec_dst:
+                torch._foreach_copy_(rec_dst, rec_src)
+                torch._foreach_copy_(conv_dst, conv_src)
+            if synced is not None:
+                for i in range(B):
+                    synced[i] = real_ids[i]
+
+        hidden_all = vv["hidden"]
         if self.mtp_runner is not None:
-            self.mtp_runner.commit(
-                seq, p, draft_tokens, self._verify_vars["hidden"][:T]
+            hidden_slices = [
+                hidden_all[i * T : i * T + T] for i in range(B)
+            ]
+            self.mtp_runner.commit_batch(
+                seqs, ps, draft_tokens_batch, hidden_slices
             )
         elif self.draft_runner is not None:
-            if p <= k:
-                self.draft_runner.commit(seq, p)
-            else:
-                # Bonus token accepted: draft processed only k inputs; catch
-                # up on the last draft token to stay prefix-aligned.
-                self.draft_runner.commit(seq, k)
-                self.draft_runner.advance_one(draft_tokens[k - 1])
+            for i, seq in enumerate(seqs):
+                drafts = draft_tokens_batch[i]
+                if ps[i] <= k:
+                    self.draft_runner.commit(seq, ps[i])
+                else:
+                    self.draft_runner.commit(seq, k)
+                    self.draft_runner.advance_one(drafts[k - 1])
+
         self._last_spec_stats = {
-            "draft": k,
-            "accepted": accepted,
-            "bonus": 1 if (accepted == k and p == k + 1) else 0,
-            "tokens": p,
+            "draft": k * B,
+            "accepted": sum(accepted_list),
+            "bonus": sum(
+                1
+                for accepted, p_i in zip(accepted_list, ps)
+                if accepted == k and p_i == k + 1
+            ),
+            "tokens": sum(ps),
+            "batch": B,
         }
-        seq.kv_len = kv0 + p
-        seq.prefill_pos = old_len + p - 1
-        seq.num_cached_tokens = seq.kv_len
-        self._apply_verify_attn_scores(seq, kv0, p)
-        return kept
+        for i, seq in enumerate(seqs):
+            seq.kv_len = kv0s[i] + ps[i]
+            seq.prefill_pos = old_lens[i] + ps[i] - 1
+            seq.num_cached_tokens = seq.kv_len
+        self._apply_verify_attn_scores_batch(seqs, kv0s, ps, T)
+        return kept_batch

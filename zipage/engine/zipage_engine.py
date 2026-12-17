@@ -65,10 +65,24 @@ class LLMEngine:
             and bool(getattr(self.model_runner, "_verify_graphs", None))
         )
         self._spec_serial_rr = 0
+        self.spec_max_batch = max(
+            1, int(getattr(self.model_runner, "spec_max_batch", 1) or 1)
+        )
+        self.spec_batch_enabled = (
+            self.speculative_enabled
+            and self.spec_max_batch > 1
+            and getattr(self.model_runner, "mtp_runner", None) is not None
+        )
         if self.speculative_enabled:
+            batch_note = (
+                f", batch up to {self.spec_max_batch}"
+                if self.spec_batch_enabled
+                else ""
+            )
             print(
                 f"[zipage] speculative decoding enabled: "
-                f"up to {self.speculative_tokens} draft tokens/step",
+                f"up to {self.speculative_tokens} draft tokens/step"
+                f"{batch_note}",
                 flush=True,
             )
 
@@ -409,6 +423,7 @@ class LLMEngine:
         if (
             is_prefill
             or not self.speculative_enabled
+            or getattr(self, "spec_batch_enabled", False)
             or len(seqs) <= 1
             or len(seqs) > 2
         ):
@@ -422,6 +437,56 @@ class LLMEngine:
         idx = self._spec_serial_rr % len(seqs)
         self._spec_serial_rr += 1
         return [seqs[idx]]
+
+    def _spec_decode_seqs(self, seqs: list[Sequence]):
+        """Run one speculative decoding call on one or a batch of sequences.
+
+        Returns ``(events, spec_count)`` or ``None`` if speculation is not
+        available for this step.
+        """
+        if (
+            not self.speculative_enabled
+            or not seqs
+            or self.model_runner.sampler.repetition_penalty_processor is not None
+        ):
+            return None
+        if any(seq.require_compress for seq in seqs):
+            return None
+        if len(seqs) == 1:
+            toks = self.model_runner.call(
+                "spec_decode", seqs[0], self.speculative_tokens
+            )
+            if not toks:
+                return None
+            results = [toks]
+        elif (
+            getattr(self, "spec_batch_enabled", False)
+            and len(seqs) <= self.spec_max_batch
+        ):
+            results = self.model_runner.call(
+                "spec_decode_batch", seqs, self.speculative_tokens
+            )
+            if not results:
+                return None
+        else:
+            return None
+        events = []
+        spec_count = 0
+        for seq, toks in zip(seqs, results):
+            if not toks:
+                continue
+            spec_count += len(toks)
+            events.extend(self.scheduler.postprocess_spec(seq, toks))
+        if not events:
+            return None
+        stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
+        self.time_record["spec_calls"] += 1
+        self.time_record["spec_tokens"] += spec_count
+        self.time_record["spec_draft"] += int(
+            stats.get("draft", self.speculative_tokens)
+        )
+        self.time_record["spec_bonus"] += int(stats.get("bonus", 0))
+        return events, spec_count
 
     def step(self):
         self._apply_pending_commands()
@@ -448,26 +513,10 @@ class LLMEngine:
         start_time = perf_counter()
         events = None
         spec_count = 0
-        if (
-            not is_prefill
-            and self.speculative_enabled
-            and len(seqs) == 1
-            and not seqs[0].require_compress
-            and self.model_runner.sampler.repetition_penalty_processor is None
-        ):
-            spec_tokens = self.model_runner.call(
-                "spec_decode", seqs[0], self.speculative_tokens
-            )
-            if spec_tokens:
-                spec_count = len(spec_tokens)
-                events = self.scheduler.postprocess_spec(seqs[0], spec_tokens)
-                stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
-                self.time_record["spec_calls"] += 1
-                self.time_record["spec_tokens"] += spec_count
-                self.time_record["spec_draft"] += int(
-                    stats.get("draft", self.speculative_tokens)
-                )
-                self.time_record["spec_bonus"] += int(stats.get("bonus", 0))
+        if not is_prefill:
+            spec_out = self._spec_decode_seqs(seqs)
+            if spec_out is not None:
+                events, spec_count = spec_out
         if events is None:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             events = self.scheduler.postprocess(seqs, token_ids)
@@ -555,28 +604,10 @@ class LLMEngine:
         start_time = perf_counter()
         spec_events = None
         spec_count = 0
-        if (
-            not is_prefill
-            and self.speculative_enabled
-            and len(run_seqs) == 1
-            and not run_seqs[0].require_compress
-            and self.model_runner.sampler.repetition_penalty_processor is None
-        ):
-            spec_tokens = self.model_runner.call(
-                "spec_decode", run_seqs[0], self.speculative_tokens
-            )
-            if spec_tokens:
-                spec_count = len(spec_tokens)
-                spec_events = self.scheduler.postprocess_spec(
-                    run_seqs[0], spec_tokens
-                )
-                stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
-                self.time_record["spec_calls"] += 1
-                self.time_record["spec_tokens"] += spec_count
-                self.time_record["spec_draft"] += int(
-                    stats.get("draft", self.speculative_tokens)
-                )
-                self.time_record["spec_bonus"] += int(stats.get("bonus", 0))
+        if not is_prefill:
+            spec_out = self._spec_decode_seqs(run_seqs)
+            if spec_out is not None:
+                spec_events, spec_count = spec_out
         if spec_events is not None:
             self.run_future = None
             events = spec_events

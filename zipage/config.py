@@ -60,6 +60,7 @@ class Config:
     # 0 disables speculative decoding; when draft_model is set and this is 0
     # it defaults to 4.
     speculative_tokens: int = 0
+    speculative_max_batch: int = 4
     draft_model: str | None = None
     use_mtp: bool = True
 
@@ -118,6 +119,7 @@ class Config:
             if self.speculative_tokens == 0:
                 self.speculative_tokens = 4
         assert 0 <= self.speculative_tokens <= 16
+        assert 1 <= self.speculative_max_batch <= 8
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2

@@ -16,6 +16,7 @@ class Sampler(nn.Module):
         else:
             self.repetition_penalty_processor = None
         self._seed = 1
+        self._sample_ws = {}
 
     @torch.compile
     def calculate_probs(self, logits: torch.Tensor, temperatures: torch.Tensor):
@@ -49,7 +50,34 @@ class Sampler(nn.Module):
                 logits = self.repetition_penalty_processor(past_tokens, logits)
         if logits.is_cuda:
             self._seed = (self._seed * 1103515245 + 12345) & 0x7FFFFFFF
-            return sample_logits(logits, temperatures, seed=self._seed)
+            rows, vocab = logits.shape
+            key = (rows, vocab, logits.device)
+            ws = self._sample_ws.get(key)
+            if ws is None:
+                num_blocks = (vocab + 4095) // 4096
+                ws = (
+                    torch.empty((rows,), dtype=torch.int64, device=logits.device),
+                    torch.empty(
+                        (rows, num_blocks),
+                        dtype=torch.float32,
+                        device=logits.device,
+                    ),
+                    torch.empty(
+                        (rows, num_blocks),
+                        dtype=torch.int64,
+                        device=logits.device,
+                    ),
+                )
+                self._sample_ws[key] = ws
+            out, part_val, part_idx = ws
+            return sample_logits(
+                logits,
+                temperatures,
+                seed=self._seed,
+                out=out,
+                part_val=part_val,
+                part_idx=part_idx,
+            )
         probs = self.calculate_probs(logits, temperatures)
         sample_tokens = self.sample(probs)
         return sample_tokens
