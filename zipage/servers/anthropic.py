@@ -1019,6 +1019,7 @@ class Conversation:
     last_output_tokens: int = 0
     prev_last_token_id: int | None = None
     prev_message_fingerprints: list[dict] | None = None
+    prev_last_message: dict | None = None
     last_used: float = field(default_factory=time.time)
 
 
@@ -1139,6 +1140,59 @@ def prepare_request(
     )
 
 
+def _appended_last_user_delta(
+    prev_message, current_message
+) -> list[dict] | None:
+    """Return the appended chat suffix when the last user message was extended.
+
+    Claude Code can re-send the same request after appending a retry reminder
+    (for example "[Your previous response had no visible output...]") to the
+    last user message.  The message count does not grow, but everything before
+    that appended text is unchanged.  Treat the appended part as a new user
+    suffix so the persistent session's KV/recurrent prefix can still be reused.
+    """
+    if not isinstance(prev_message, dict) or not isinstance(current_message, dict):
+        return None
+    if prev_message.get("role") != "user" or current_message.get("role") != "user":
+        return None
+    old_chat = _convert_user_message(prev_message.get("content"))
+    new_chat = _convert_user_message(current_message.get("content"))
+    if not old_chat or not new_chat or len(new_chat) < len(old_chat):
+        return None
+    if old_chat[:-1] != new_chat[: len(old_chat) - 1]:
+        return None
+    old_last = old_chat[-1]
+    if len(new_chat) == len(old_chat):
+        new_last = new_chat[-1]
+        if old_last.get("role") != "user" or new_last.get("role") != "user":
+            return None
+        old_text = str(old_last.get("content", ""))
+        new_text = str(new_last.get("content", ""))
+        if new_text == old_text:
+            return None
+        if new_text.startswith(old_text):
+            delta_text = new_text[len(old_text) :]
+        else:
+            old_stripped = old_text.rstrip()
+            if not old_stripped or not new_text.startswith(old_stripped):
+                return None
+            delta_text = new_text[len(old_stripped) :]
+        delta_text = delta_text.strip()
+        if not delta_text:
+            return None
+        return [{"role": "user", "content": delta_text}]
+    # A tool-result-only user message can become [tool, user(reminder)] when
+    # an extra text block is appended to it.
+    if new_chat[len(old_chat) - 1] != old_last:
+        return None
+    extra = new_chat[len(old_chat) :]
+    if not extra or any(item.get("role") != "user" for item in extra):
+        return None
+    if not any(str(item.get("content", "")).strip() for item in extra):
+        return None
+    return extra
+
+
 def plan_session_turn(
     llm: ZipLLM, prep: PreparedRequest, conv: Conversation
 ) -> tuple[list[int], str, int, bool, bool, str]:
@@ -1150,6 +1204,8 @@ def plan_session_turn(
     raw_messages = prep.raw_messages
     reason = "new_session"
     can_reuse = False
+    reuse_suffix_chat: list[dict] | None = None
+    appended_last_message = False
     current_fingerprints = [
         _message_fingerprint(message) for message in raw_messages
     ]
@@ -1181,10 +1237,40 @@ def plan_session_turn(
                     and len(new_entries) >= 2
                 ):
                     can_reuse = True
+                    reuse_suffix_chat = []
+                    for entry in raw_messages[prev_count + 1 :]:
+                        reuse_suffix_chat.extend(
+                            _convert_user_message(entry.get("content"))
+                        )
                 else:
                     reason = "unexpected_suffix"
             else:
                 reason = "previous_message_changed"
+        elif prev_count > 0 and conv.prev_last_message is not None:
+            # Clients such as Claude Code may append a retry reminder to the
+            # last user message in place (message count unchanged).  Keep the
+            # session prefix and treat the appended text as a new user suffix.
+            prev_prefixes_ok = (
+                conv.prev_message_fingerprints is not None
+                and len(conv.prev_message_fingerprints) >= prev_count
+                and all(
+                    conv.prev_message_fingerprints[i].get("canonical")
+                    == current_fingerprints[i].get("canonical")
+                    for i in range(prev_count - 1)
+                )
+            )
+            if prev_prefixes_ok:
+                delta_chat = _appended_last_user_delta(
+                    conv.prev_last_message, raw_messages[-1]
+                )
+                if delta_chat:
+                    reuse_suffix_chat = delta_chat
+                    appended_last_message = True
+                    can_reuse = True
+                else:
+                    reason = "message_count_not_increased"
+            else:
+                reason = "message_count_not_increased"
         else:
             reason = "message_count_not_increased"
     else:
@@ -1193,9 +1279,7 @@ def plan_session_turn(
 
     if can_reuse:
         prev_count = conv.prev_message_count
-        suffix_chat: list[dict] = []
-        for entry in raw_messages[prev_count + 1 :]:
-            suffix_chat.extend(_convert_user_message(entry.get("content")))
+        suffix_chat = reuse_suffix_chat or []
         try:
             delta_ids, thinking_open = render_suffix_delta_ex(
                 llm.tokenizer,
@@ -1217,7 +1301,12 @@ def plan_session_turn(
             try:
                 prep._session_diag = {
                     "prefix_compare": last_prefix_compare,
-                    "new_roles": [m.get("role") for m in raw_messages[prev_count:]],
+                    "new_roles": (
+                        [m.get("role") for m in raw_messages[prev_count:]]
+                        if not appended_last_message
+                        else ["user"]
+                    ),
+                    "last_message_appended": appended_last_message,
                 }
             except Exception:
                 pass
@@ -1258,6 +1347,8 @@ def plan_session_turn(
     conv.session_id = session_id
     conv.prev_message_count = None
     conv.prev_last_digest = None
+    conv.prev_message_fingerprints = None
+    conv.prev_last_message = None
     return prompt_ids, session_id, len(prompt_ids), False, thinking_open, reason
 
 
@@ -1269,6 +1360,7 @@ def _invalidate_conversation(
     conv.prev_message_count = None
     conv.prev_last_digest = None
     conv.prev_message_fingerprints = None
+    conv.prev_last_message = None
     conv.last_input_tokens = 0
     conv.last_output_tokens = 0
     conv.prev_last_token_id = None
@@ -1291,6 +1383,9 @@ def _commit_turn(
     conv.prev_message_fingerprints = [
         _message_fingerprint(message) for message in prep.raw_messages
     ]
+    conv.prev_last_message = (
+        prep.raw_messages[-1] if prep.raw_messages else None
+    )
     conv.last_input_tokens = input_tokens
     conv.last_output_tokens = output_tokens
     conv.prev_last_token_id = last_token_id
@@ -1866,12 +1961,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--kv-budget", type=int, default=4608)
-    parser.add_argument("--block-size", type=int, default=512)
+    parser.add_argument("--kv-budget", type=int, default=4864)
+    parser.add_argument("--block-size", type=int, default=256)
     parser.add_argument("--max-cache-blocks-per-seq", type=int, default=None)
     parser.add_argument("--kv-ratio", type=float, default=0.2)
     parser.add_argument("--min-pages", type=int, default=None)
-    parser.add_argument("--max-model-len", type=int, default=32768)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        help="Maximum sequence length (default: model max_position_embeddings)",
+    )
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

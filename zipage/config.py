@@ -12,17 +12,17 @@ class Config:
     fp8_weights: bool = False
     max_concurrency:int = -1
     max_compress_blocks:int = 600
-    max_model_len: int = 4096
+    max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
     enforce_eager: bool = True
     hf_config: AutoConfig | None = None
     eos: int = -1
     pad: int = -1
-    kvcache_block_size: int = 512
+    kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
     # compress config
-    max_cache_blocks_per_seq: int = 9
+    max_cache_blocks_per_seq: int = 19
     # Dynamic KV budget: total page limit = max(min_cache_pages,
     # floor(num_tokens * dynamic_cache_ratio / kvcache_block_size)).
     # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.
@@ -112,7 +112,16 @@ class Config:
                     "linear-attention model (recurrent state is per-sequence)"
                 )
                 self.enable_prefix_cache = False
-        self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
+        model_max_len = int(
+            getattr(self.hf_config, "max_position_embeddings", 0) or 0
+        )
+        if model_max_len <= 0:
+            model_max_len = 32768
+        if self.max_model_len is None or int(self.max_model_len) <= 0:
+            self.max_model_len = model_max_len
+        else:
+            self.max_model_len = min(int(self.max_model_len), model_max_len)
+        assert self.max_model_len >= 1
         assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0

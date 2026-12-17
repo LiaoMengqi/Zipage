@@ -1,5 +1,6 @@
 import atexit
 from dataclasses import fields
+import time
 from time import perf_counter, sleep
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
@@ -98,6 +99,7 @@ class LLMEngine:
         # Add threading events for task completion
         self.compress_task_event = threading.Event()
         self.time_record = defaultdict(int)
+        self._monitor_state = self._new_monitor_state()
 
         # Online serving state: commands are applied between engine steps.
         self._command_lock = threading.RLock()
@@ -158,6 +160,8 @@ class LLMEngine:
                         raise ValueError(
                             f"session {session_id!r} already has an active request"
                         )
+                    seq.time_arrived = time.time()
+                    seq._metrics_recorded = False
                     handle = RequestHandle(request_id, seq, self)
                     self._request_handles[request_id] = handle
                     self._seq_handles[seq.request_id] = handle
@@ -168,6 +172,7 @@ class LLMEngine:
                     self._condition.notify_all()
                     return handle
                 seq = Sequence(token_ids, sampling_params)
+                seq.time_arrived = time.time()
                 seq.session_id = session_id
                 seq.persistent = True
                 self._sessions[session_id] = seq
@@ -179,6 +184,7 @@ class LLMEngine:
                 self._condition.notify_all()
                 return handle
             seq = Sequence(token_ids, sampling_params)
+            seq.time_arrived = time.time()
             handle = RequestHandle(request_id, seq, self) if stream else None
             if stream:
                 self._request_handles[request_id] = handle
@@ -251,6 +257,10 @@ class LLMEngine:
                 if hasattr(self.model_runner, "free_request_states"):
                     self.model_runner.free_request_states([seq.request_id])
                 if active_turn is not None:
+                    if not getattr(seq, "_metrics_recorded", False):
+                        if not getattr(seq, "time_finished", 0):
+                            seq.time_finished = time.time()
+                        self._record_finished_metrics(seq, active_turn)
                     with self._condition:
                         handle = self._request_handles.get(active_turn)
                     if handle is not None and not handle.finished:
@@ -286,6 +296,10 @@ class LLMEngine:
                 self.scheduler.abort(seq)
                 if hasattr(self.model_runner, "free_request_states"):
                     self.model_runner.free_request_states([seq.request_id])
+            if not getattr(seq, "_metrics_recorded", False):
+                if not getattr(seq, "time_finished", 0):
+                    seq.time_finished = time.time()
+                self._record_finished_metrics(seq, request_id)
             handle.put(
                 StreamEvent(
                     request_id=request_id,
@@ -314,6 +328,9 @@ class LLMEngine:
                 for seq in order
             ]
         for seq, handle, token_ids in items:
+            if seq.is_finished:
+                rid = handle.request_id if handle is not None else str(seq.request_id)
+                self._record_finished_metrics(seq, rid)
             if handle is None or handle.finished:
                 continue
             finished = seq.is_finished
@@ -647,6 +664,230 @@ class LLMEngine:
             else -(spec_count if spec_count else len(run_seqs))
         )
         return outputs, num_tokens
+
+    _TTFT_BUCKETS = (
+        0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+    )
+    _TPOT_BUCKETS = (
+        0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0,
+    )
+    _DURATION_BUCKETS = (
+        0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+    )
+
+    def _new_monitor_state(self):
+        return {
+            "lock": threading.Lock(),
+            "recent": deque(maxlen=200),
+            "completed": 0,
+            "ttft_count": 0,
+            "ttft_sum": 0.0,
+            "ttft_buckets": [0] * len(self._TTFT_BUCKETS),
+            "tpot_count": 0,
+            "tpot_sum": 0.0,
+            "tpot_buckets": [0] * len(self._TPOT_BUCKETS),
+            "duration_count": 0,
+            "duration_sum": 0.0,
+            "duration_buckets": [0] * len(self._DURATION_BUCKETS),
+            "prompt_tokens": 0,
+            "generation_tokens": 0,
+        }
+
+    def _metrics_state(self):
+        state = getattr(self, "_monitor_state", None)
+        if state is None:
+            state = self._new_monitor_state()
+            self._monitor_state = state
+        return state
+
+    def _record_finished_metrics(self, seq: Sequence, request_id: str):
+        if getattr(seq, "_metrics_recorded", False):
+            return
+        seq._metrics_recorded = True
+        arrival = float(getattr(seq, "time_arrived", 0.0) or 0.0)
+        first = float(getattr(seq, "time_prefilled", 0.0) or 0.0)
+        finish = float(getattr(seq, "time_finished", 0.0) or 0.0) or time.time()
+        prompt_tokens = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+        output_tokens = int(getattr(seq, "num_completion_tokens", 0) or 0)
+        ttft = (
+            max(0.0, first - arrival)
+            if arrival > 0.0 and first > 0.0
+            else None
+        )
+        tpot = (
+            max(0.0, finish - first) / max(output_tokens - 1, 1)
+            if first > 0.0 and finish >= first and output_tokens >= 2
+            else None
+        )
+        duration = (
+            max(0.0, finish - arrival) if arrival > 0.0 else None
+        )
+        entry = {
+            "request_id": request_id,
+            "time": time.strftime("%H:%M:%S", time.localtime(finish)),
+            "finished_at": finish,
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "ttft_ms": round(ttft * 1000.0, 3) if ttft is not None else None,
+            "tpot_ms": round(tpot * 1000.0, 3) if tpot is not None else None,
+            "total_ms": round(duration * 1000.0, 3) if duration is not None else None,
+            "finish_reason": getattr(seq, "finish_reason", None),
+            "session_id": getattr(seq, "session_id", None),
+        }
+        state = self._metrics_state()
+        with state["lock"]:
+            state["recent"].append(entry)
+            state["completed"] += 1
+            state["prompt_tokens"] += prompt_tokens
+            state["generation_tokens"] += output_tokens
+            if ttft is not None:
+                state["ttft_count"] += 1
+                state["ttft_sum"] += ttft
+                for i, bound in enumerate(self._TTFT_BUCKETS):
+                    if ttft <= bound:
+                        state["ttft_buckets"][i] += 1
+            if tpot is not None:
+                state["tpot_count"] += 1
+                state["tpot_sum"] += tpot
+                for i, bound in enumerate(self._TPOT_BUCKETS):
+                    if tpot <= bound:
+                        state["tpot_buckets"][i] += 1
+            if duration is not None:
+                state["duration_count"] += 1
+                state["duration_sum"] += duration
+                for i, bound in enumerate(self._DURATION_BUCKETS):
+                    if duration <= bound:
+                        state["duration_buckets"][i] += 1
+
+    @staticmethod
+    def _percentile(sorted_values: list[float], q: float):
+        if not sorted_values:
+            return None
+        idx = min(
+            len(sorted_values) - 1,
+            max(0, int(round(q * (len(sorted_values) - 1)))),
+        )
+        return sorted_values[idx]
+
+    def get_monitor_metrics(self) -> dict:
+        state = self._metrics_state()
+        with state["lock"]:
+            recent = list(state["recent"])
+            completed = state["completed"]
+            ttft_count = state["ttft_count"]
+            ttft_sum = state["ttft_sum"]
+            ttft_buckets = list(state["ttft_buckets"])
+            tpot_count = state["tpot_count"]
+            tpot_sum = state["tpot_sum"]
+            tpot_buckets = list(state["tpot_buckets"])
+            duration_count = state["duration_count"]
+            duration_sum = state["duration_sum"]
+            duration_buckets = list(state["duration_buckets"])
+            prompt_tokens = state["prompt_tokens"]
+            generation_tokens = state["generation_tokens"]
+        ttft_vals = sorted(
+            e["ttft_ms"] for e in recent if e.get("ttft_ms") is not None
+        )
+        tpot_vals = sorted(
+            e["tpot_ms"] for e in recent if e.get("tpot_ms") is not None
+        )
+        duration_vals = sorted(
+            e["total_ms"] for e in recent if e.get("total_ms") is not None
+        )
+        return {
+            "completed_requests": completed,
+            "prompt_tokens_total": prompt_tokens,
+            "generation_tokens_total": generation_tokens,
+            "ttft": {
+                "count": ttft_count,
+                "sum_ms": round(ttft_sum * 1000.0, 3),
+                "avg_ms": round(ttft_sum / ttft_count * 1000.0, 3)
+                if ttft_count
+                else None,
+                "recent_p50_ms": round(pp, 3)
+                if (pp := self._percentile(ttft_vals, 0.50)) is not None
+                else None,
+                "recent_p95_ms": round(pp, 3)
+                if (pp := self._percentile(ttft_vals, 0.95)) is not None
+                else None,
+                "buckets": [
+                    {"le": bound, "count": ttft_buckets[i]}
+                    for i, bound in enumerate(self._TTFT_BUCKETS)
+                ],
+            },
+            "tpot": {
+                "count": tpot_count,
+                "sum_ms": round(tpot_sum * 1000.0, 3),
+                "avg_ms": round(tpot_sum / tpot_count * 1000.0, 3)
+                if tpot_count
+                else None,
+                "recent_p50_ms": round(pp, 3)
+                if (pp := self._percentile(tpot_vals, 0.50)) is not None
+                else None,
+                "recent_p95_ms": round(pp, 3)
+                if (pp := self._percentile(tpot_vals, 0.95)) is not None
+                else None,
+                "buckets": [
+                    {"le": bound, "count": tpot_buckets[i]}
+                    for i, bound in enumerate(self._TPOT_BUCKETS)
+                ],
+            },
+            "request_duration": {
+                "count": duration_count,
+                "sum_ms": round(duration_sum * 1000.0, 3),
+                "avg_ms": round(duration_sum / duration_count * 1000.0, 3)
+                if duration_count
+                else None,
+                "recent_p50_ms": round(pp, 3)
+                if (pp := self._percentile(duration_vals, 0.50)) is not None
+                else None,
+                "recent_p95_ms": round(pp, 3)
+                if (pp := self._percentile(duration_vals, 0.95)) is not None
+                else None,
+                "buckets": [
+                    {"le": bound, "count": duration_buckets[i]}
+                    for i, bound in enumerate(self._DURATION_BUCKETS)
+                ],
+            },
+            "recent": recent,
+        }
+
+    def get_request_metrics(self, request_id: str):
+        state = self._metrics_state()
+        with state["lock"]:
+            for entry in reversed(state["recent"]):
+                if entry.get("request_id") == request_id:
+                    return dict(entry)
+        return None
+
+    @staticmethod
+    def live_request_timing(seq: Sequence):
+        now = time.time()
+        arrival = float(getattr(seq, "time_arrived", 0.0) or 0.0)
+        first = float(getattr(seq, "time_prefilled", 0.0) or 0.0)
+        output_tokens = int(getattr(seq, "num_completion_tokens", 0) or 0)
+        ttft_ms = (
+            round(max(0.0, first - arrival) * 1000.0, 3)
+            if arrival > 0.0 and first > 0.0
+            else None
+        )
+        elapsed_ms = (
+            round(max(0.0, now - arrival) * 1000.0, 3)
+            if arrival > 0.0
+            else None
+        )
+        tpot_ms = (
+            round(max(0.0, now - first) * 1000.0 / max(output_tokens - 1, 1), 3)
+            if first > 0.0 and output_tokens >= 2
+            else None
+        )
+        return {
+            "time_arrived": arrival,
+            "time_first_token": first,
+            "ttft_ms": ttft_ms,
+            "tpot_ms": tpot_ms,
+            "elapsed_ms": elapsed_ms,
+        }
 
     def is_finished(self):
         with self._condition:

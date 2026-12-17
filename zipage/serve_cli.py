@@ -37,8 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--kv-budget", type=int, default=4608)
-    parser.add_argument("--block-size", type=int, default=512)
+    parser.add_argument("--kv-budget", type=int, default=4864)
+    parser.add_argument("--block-size", type=int, default=256)
     parser.add_argument(
         "--max-cache-blocks-per-seq",
         type=int,
@@ -58,9 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-pages",
         type=int,
         default=None,
-        help="Minimum total KV pages per sequence (default: max_cache_blocks + 1 = 10)",
+        help="Minimum total KV pages per sequence (default: max_cache_blocks + 1 = 20)",
     )
-    parser.add_argument("--max-model-len", type=int, default=32768)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        help="Maximum sequence length (default: model max_position_embeddings)",
+    )
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

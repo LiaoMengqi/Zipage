@@ -38,8 +38,13 @@ from zipage.utils.context import reset_context, set_context
 class _MtpState:
     block_table: list[int] = field(default_factory=list)
     ctx_len: int = 0
+    # Number of oldest context tokens dropped by sliding-window eviction.
+    # Stored KV entries keep their original RoPE positions, so new queries use
+    # ``pos_offset + logical_slot`` to preserve relative positions.
+    pos_offset: int = 0
     last_hidden: torch.Tensor | None = None
     valid: bool = True
+    last_used: int = 0
 
 
 class MtpRunner:
@@ -114,6 +119,8 @@ class MtpRunner:
         pages_per_ctx = (int(target_config.max_model_len) + self.block_size - 1) // self.block_size
         self.num_pages = min(512, max(64, 4 * pages_per_ctx))
         self.max_pages_width = max(2, pages_per_ctx + 4)
+        self.max_pages_width = min(self.max_pages_width, self.num_pages)
+        self._state_tick = 0
         self.k_cache = torch.zeros(
             (
                 self.num_pages,
@@ -482,14 +489,66 @@ class MtpRunner:
                     self.used_pages.remove(page)
                     self.free_pages.append(page)
 
+    def _touch_state(self, state: _MtpState):
+        self._state_tick += 1
+        state.last_used = self._state_tick
+
+    def _drop_state_oldest_page(self, state: _MtpState) -> int:
+        """Drop one oldest page from ``state`` and update its sliding cursor."""
+        page = state.block_table.pop(0)
+        if state.ctx_len >= self.block_size:
+            state.ctx_len -= self.block_size
+            state.pos_offset += self.block_size
+        else:
+            state.pos_offset += state.ctx_len
+            state.ctx_len = 0
+        self.used_pages.discard(page)
+        return page
+
+    def _trim_state_for(self, state: _MtpState, incoming_slots: int):
+        """Evict this state's own oldest pages until ``incoming_slots`` fit.
+
+        Persistent sessions can grow their token history past ``max_model_len``
+        (the target side compresses KV pages), so the MTP context must slide
+        instead of permanently invalidating the state.
+        """
+        max_slots = self.max_pages_width * self.block_size
+        target_ctx = max(0, max_slots - incoming_slots)
+        while state.block_table and state.ctx_len > target_ctx:
+            page = self._drop_state_oldest_page(state)
+            self.free_pages.append(page)
+
+    def _evict_oldest_page(self, exclude_state: _MtpState | None = None):
+        """Recycle the oldest page of the least-recently-used MTP state.
+
+        Dropping the oldest page turns that state's MTP context into a sliding
+        window; ``pos_offset`` preserves absolute RoPE positions of the
+        remaining cached keys.
+        """
+        victim = None
+        best_key = None
+        for st in self.states.values():
+            if st is exclude_state or not st.valid or not st.block_table:
+                continue
+            key = (st.last_used,)
+            if best_key is None or key < best_key:
+                best_key = key
+                victim = st
+        if victim is None:
+            return None
+        return self._drop_state_oldest_page(victim)
+
     def _ensure_pages(self, state: _MtpState, needed_slots: int) -> bool:
         needed_pages = (needed_slots + self.block_size - 1) // self.block_size
         if needed_pages > self.max_pages_width:
             return False
         while len(state.block_table) < needed_pages:
-            if not self.free_pages:
-                return False
-            page = self.free_pages.popleft()
+            if self.free_pages:
+                page = self.free_pages.popleft()
+            else:
+                page = self._evict_oldest_page(exclude_state=state)
+                if page is None:
+                    return False
             self.used_pages.add(page)
             state.block_table.append(page)
         return True
@@ -722,7 +781,7 @@ class MtpRunner:
             slot, _ = self._physical_slot(state, logical_slot)
             host["token"][i] = int(token_id)
             host["slot"][i] = slot
-            host["pos"][i] = logical_slot
+            host["pos"][i] = state.pos_offset + logical_slot
             host["length"][i] = ctx_after
             row = host["block_tables"][i]
             row.fill_(-1)
@@ -821,7 +880,9 @@ class MtpRunner:
                     dim=0,
                 )
             count = len(pair_tokens)
+            self._touch_state(state)
             if count > 0:
+                self._trim_state_for(state, count)
                 if not self._ensure_pages(state, state.ctx_len + count):
                     state.valid = False
                     continue
@@ -844,7 +905,7 @@ class MtpRunner:
                     dtype=torch.int64,
                     device=self.device,
                 )
-                positions = logical
+                positions = logical + state.pos_offset
                 rotary = self.rotary(positions, x.dtype)
                 page_idx = torch.div(
                     logical, self.block_size, rounding_mode="floor"
@@ -905,9 +966,11 @@ class MtpRunner:
             state = self.states.get(rid)
             if state is None or not state.valid or state.last_hidden is None:
                 continue
-            logical_slot = state.ctx_len
             if not state.valid:
                 continue
+            self._touch_state(state)
+            self._trim_state_for(state, 1)
+            logical_slot = state.ctx_len
             if not self._ensure_pages(state, logical_slot + 1):
                 state.valid = False
                 continue
@@ -988,6 +1051,8 @@ class MtpRunner:
             state = self.states.get(seq.request_id)
             if state is None or not state.valid:
                 return None
+            self._touch_state(state)
+            self._trim_state_for(state, k + 1)
             base = state.ctx_len
             if not self._ensure_pages(state, base + k + 1):
                 state.valid = False
@@ -1012,7 +1077,7 @@ class MtpRunner:
                 logical = base + j
                 slot, _ = self._physical_slot(state, logical)
                 host["slots"][j, i] = slot
-                host["positions"][j, i] = logical
+                host["positions"][j, i] = state.pos_offset + logical
                 host["lens"][j, i] = logical + 1
             self._hidden_buf[i].copy_(state.last_hidden.to(self._hidden_buf.dtype))
         self._seed_counter = (
@@ -1097,7 +1162,7 @@ class MtpRunner:
                 slot, _ = self._physical_slot(state, logical)
                 idx = row0 + r
                 host["token"][idx] = int(draft_tokens[r])
-                host["pos"][idx] = logical
+                host["pos"][idx] = state.pos_offset + logical
                 host["slots"][idx] = slot
                 self._ref_hidden[idx].copy_(hidden_rows[r].to(self.dtype))
                 any_entries = True

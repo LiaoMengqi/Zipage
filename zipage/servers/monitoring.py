@@ -66,10 +66,12 @@ def collect_stats(
         handle_items = list(request_handles.items())
     except Exception:
         handle_items = []
+    live_timing = getattr(llm, "live_request_timing", None)
     for request_id, handle in handle_items:
         seq = getattr(handle, "seq", None)
         if seq is None:
             continue
+        timing = live_timing(seq) if live_timing is not None else {}
         requests_snapshot.append(
             {
                 "request_id": request_id,
@@ -88,6 +90,9 @@ def collect_stats(
                 "compressed": bool(getattr(seq, "compressed", False)),
                 "max_tokens": getattr(seq, "max_tokens", None),
                 "session_id": getattr(seq, "session_id", None),
+                "ttft_ms": timing.get("ttft_ms"),
+                "tpot_ms": timing.get("tpot_ms"),
+                "elapsed_ms": timing.get("elapsed_ms"),
             }
         )
 
@@ -162,6 +167,30 @@ def collect_stats(
     except Exception:
         recent_requests = []
 
+    monitor_metrics = {}
+    get_monitor_metrics = getattr(llm, "get_monitor_metrics", None)
+    if get_monitor_metrics is not None:
+        try:
+            monitor_metrics = get_monitor_metrics() or {}
+        except Exception:
+            monitor_metrics = {}
+    request_metrics = monitor_metrics.pop("recent", [])
+    latency = monitor_metrics
+    metrics_by_request = {}
+    try:
+        for item in request_metrics or []:
+            rid = item.get("request_id")
+            if rid is not None:
+                metrics_by_request[rid] = item
+    except Exception:
+        metrics_by_request = {}
+    for item in recent_requests:
+        match = metrics_by_request.get(item.get("request_id"))
+        if match is not None:
+            item.setdefault("ttft_ms", match.get("ttft_ms"))
+            item.setdefault("tpot_ms", match.get("tpot_ms"))
+            item.setdefault("total_ms", match.get("total_ms"))
+
     return {
         "status": "error" if serve_error else "ok",
         "model": model_name,
@@ -189,9 +218,11 @@ def collect_stats(
             "active_session_turns": active_session_turns,
         },
         "timings": timings,
+        "latency": latency,
         "requests": requests_snapshot,
         "sessions": sessions_snapshot,
         "recent_requests": recent_requests,
+        "request_metrics": request_metrics,
     }
 
 
@@ -242,6 +273,63 @@ def _prometheus_text(stats: dict) -> str:
                 f"zipage_max_concurrency {engine['max_concurrency']}",
             ]
         )
+    latency = stats.get("latency") or {}
+    lines.extend(
+        [
+            "# HELP zipage_requests_completed_total Completed requests.",
+            "# TYPE zipage_requests_completed_total counter",
+            f"zipage_requests_completed_total {int(latency.get('completed_requests', 0) or 0)}",
+            "# HELP zipage_prompt_tokens_total Total prompt tokens of completed requests.",
+            "# TYPE zipage_prompt_tokens_total counter",
+            f"zipage_prompt_tokens_total {int(latency.get('prompt_tokens_total', 0) or 0)}",
+            "# HELP zipage_generation_tokens_total Total generated tokens of completed requests.",
+            "# TYPE zipage_generation_tokens_total counter",
+            f"zipage_generation_tokens_total {int(latency.get('generation_tokens_total', 0) or 0)}",
+        ]
+    )
+
+    def add_histogram(metric_name: str, help_text: str, block: dict):
+        lines.extend(
+            [
+                f"# HELP {metric_name} {help_text}",
+                f"# TYPE {metric_name} histogram",
+            ]
+        )
+        count = int(block.get("count", 0) or 0)
+        if not block:
+            total = 0
+            sum_seconds = 0.0
+            buckets = []
+        else:
+            total = count
+            sum_seconds = float(block.get("sum_ms", 0.0) or 0.0) / 1000.0
+            buckets = block.get("buckets", []) or []
+        for item in buckets:
+            le = item.get("le")
+            if le is None:
+                continue
+            lines.append(
+                f'{metric_name}_bucket{{le="{le}"}} {int(item.get("count", 0))}'
+            )
+        lines.append(f'{metric_name}_bucket{{le="+Inf"}} {total}')
+        lines.append(f"{metric_name}_sum {sum_seconds:.6f}")
+        lines.append(f"{metric_name}_count {total}")
+
+    add_histogram(
+        "zipage_ttft_seconds",
+        "Time from request arrival to first generated token in seconds.",
+        latency.get("ttft", {}),
+    )
+    add_histogram(
+        "zipage_tpot_seconds",
+        "Time per output token after the first token (seconds).",
+        latency.get("tpot", {}),
+    )
+    add_histogram(
+        "zipage_request_duration_seconds",
+        "End-to-end request latency from arrival to completion (seconds).",
+        latency.get("request_duration", {}),
+    )
     return "\n".join(lines) + "\n"
 
 

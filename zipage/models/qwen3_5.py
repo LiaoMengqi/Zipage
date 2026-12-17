@@ -404,9 +404,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mgr = self._replay_manager
         wp = mgr.write_pos[slot]
         base = mgr.cache_base[slot]
-        ckpt = self._replay_checkpoint[slot]  # [HV, V, K]
+        ckpt = self._replay_checkpoint[slot].transpose(-1, -2)  # [HV, K, V]
         if wp <= 0:
-            return ckpt.transpose(-1, -2).clone()
+            return ckpt.float().clone()
         idx = (
             (base + torch.arange(wp, device=ckpt.device, dtype=torch.int64))
             & mgr.ring_mask

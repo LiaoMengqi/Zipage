@@ -12,7 +12,7 @@ class SequenceStatus(Enum):
 
 
 class Sequence:
-    block_size = 512
+    block_size = 256
     counter = count()
 
     def __init__(self, token_ids: list[int], sampling_params=SamplingParams()):
@@ -38,8 +38,10 @@ class Sequence:
         self.compressed = False
         self.compress_pages = 0
         self.prefilled = False
+        self.time_arrived = time.time()
         self.time_prefilled=0
         self.time_finished=0
+        self._metrics_recorded = False
         self.finish_reason: str | None = None
         self.session_id: str | None = None
         self.persistent = False
@@ -109,6 +111,7 @@ class Sequence:
         self.finish_reason = None
         self.time_prefilled = 0
         self.time_finished = 0
+        self._metrics_recorded = False
 
     def __getstate__(self):
         return (

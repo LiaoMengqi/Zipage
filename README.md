@@ -170,11 +170,16 @@ zipage-serve Qwen3-0.6B --port 8000 --kv-budget 2048
 The server exposes monitoring endpoints on the same port:
 
 - `GET /stats` (alias `GET /monitor`): JSON snapshot with engine config, KV page
-  usage/occupancy, scheduler waiting/running counts, active requests, persistent
-  sessions, timings (including speculative decoding counters), and serve-thread
-  status.
+  usage/occupancy, scheduler waiting/running counts, active requests (including
+  live `ttft_ms`, `tpot_ms`, `elapsed_ms`), persistent sessions, timings
+  (including speculative decoding counters), latency aggregates (`ttft`,
+  `tpot`, `request_duration` with count/sum/avg/recent p50/p95/histogram
+  buckets), recent completed-request metrics, and serve-thread status.
 - `GET /metrics`: Prometheus text format metrics (`zipage_up`,
-  `zipage_kv_cache_used_pages`, `zipage_requests_active`, etc.).
+  `zipage_kv_cache_used_pages`, `zipage_requests_active`, counters
+  `zipage_requests_completed_total` / `zipage_prompt_tokens_total` /
+  `zipage_generation_tokens_total`, and histograms `zipage_ttft_seconds`,
+  `zipage_tpot_seconds`, `zipage_request_duration_seconds`, etc.).
 
 ```shell
 curl http://127.0.0.1:8000/stats
@@ -327,8 +332,8 @@ claude
   `ANTHROPIC_AUTH_TOKEN` is only a placeholder.
 - For long sessions, increase `--kv-budget` / `--min-pages` if the model
   forgets earlier context or compression makes turns slow (defaults: dynamic
-  KV budget with `--kv-budget 4608` minimum (10 pages x 512 tokens), `--kv-ratio 0.2`, and
-  `--max-model-len 32768`).
+  KV budget with `--kv-budget 4864` minimum (20 pages x 256 tokens), `--kv-ratio 0.2`, and
+  `--max-model-len` defaulting to the model's `max_position_embeddings`).
   `--log-requests` prints session reuse and token usage for debugging.
   For debugging, pass `--request-log [PATH]` to write detailed per-request
   session diagnostics as JSONL (default path
@@ -371,9 +376,9 @@ zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
 - `model` can be a path or a short name looked up in `./models`, `/mnt/e/models`,
   `~/models`, or colon-separated `ZIPAGE_MODEL_DIR`.
 - Default KV budget is dynamic: `total_pages = max(min_pages, floor(L * ratio / block_size))`,
-  with `ratio=0.2` (`--kv-ratio`), default block/page size 512 tokens (`--block-size`),
-  and minimum 10 total pages (`--min-pages`, derived from `--kv-budget 4608` =
-  9 compressed blocks + 1 active page). Set `--kv-ratio 0` to use a fixed budget.
+  with `ratio=0.2` (`--kv-ratio`), default block/page size 256 tokens (`--block-size`),
+  and minimum 20 total pages (`--min-pages`, derived from `--kv-budget 4864` =
+  19 compressed blocks + 1 active page). Set `--kv-ratio 0` to use a fixed budget.
 - Common options: `--temperature`, `--max-tokens`, `--max-model-len`,
   `--max-num-batched-tokens`, `--system-prompt`, `--no-chat-template`,
   `--enable-async-compress`, `--use-global-score`, `--use-redundancy`,

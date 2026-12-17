@@ -215,8 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Chat with a Zipage model in the terminal (multi-turn session).",
     )
     parser.add_argument("model", help="Model name (searched in ./models, /mnt/e/models, ZIPAGE_MODEL_DIR) or path")
-    parser.add_argument("--kv-budget", type=int, default=4608, help="Minimum compressed KV budget in tokens (default: 4608)")
-    parser.add_argument("--block-size", type=int, default=512, help="KV page size in tokens (default: 512)")
+    parser.add_argument("--kv-budget", type=int, default=4864, help="Minimum compressed KV budget in tokens (default: 4864)")
+    parser.add_argument("--block-size", type=int, default=256, help="KV page size in tokens (default: 256)")
     parser.add_argument("--max-cache-blocks-per-seq", type=int, default=None, help="Override compressed KV block budget directly (default: kv-budget / block-size)")
     parser.add_argument(
         "--kv-ratio",
@@ -228,9 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-pages",
         type=int,
         default=None,
-        help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1 = 10)",
+        help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1 = 20)",
     )
-    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        help="Maximum sequence length (default: model max_position_embeddings)",
+    )
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
@@ -476,6 +481,7 @@ def main(argv=None):
         layer_stride=args.layer_stride,
         max_compress_blocks=args.max_compress_blocks,
     )
+    resolved_max_model_len = llm.model_runner.config.max_model_len
     stop_ids, chat_end_id = get_chat_stop_token_ids(llm.tokenizer)
     stop_set = set(stop_ids)
     use_chat_template = not args.no_chat_template
@@ -492,7 +498,7 @@ def main(argv=None):
             f"{style(f'max({min_pages}, floor(L * {args.kv_ratio} / {args.block_size}))', 'bright_cyan')}, "
             f"min compressed budget={style(f'{(min_pages - 1) * args.block_size} tokens', 'bright_cyan')} "
             f"({min_pages} total pages x {args.block_size}), "
-            f"max_model_len={style(str(args.max_model_len), 'cyan')}, "
+            f"max_model_len={style(str(resolved_max_model_len), 'cyan')}, "
             f"temperature={style(str(args.temperature), 'cyan')}, "
             f"max_tokens={style(str(args.max_tokens), 'cyan')}"
         )
@@ -500,7 +506,7 @@ def main(argv=None):
         print(
             f"{label} {style('static KV budget', 'cyan')}={style(f'{effective_budget} tokens', 'bright_cyan')} "
             f"({max_cache_blocks} blocks x {args.block_size}), "
-            f"max_model_len={style(str(args.max_model_len), 'cyan')}, "
+            f"max_model_len={style(str(resolved_max_model_len), 'cyan')}, "
             f"temperature={style(str(args.temperature), 'cyan')}, "
             f"max_tokens={style(str(args.max_tokens), 'cyan')}"
         )
