@@ -166,7 +166,6 @@ def test_chunked_prefill_dynamic_compression(ratio, min_pages, budget, prompt_le
     assert seq.is_finished
     assert sch.is_finished()
     assert len(sch.block_manager.used_block_ids) == 0
-    assert len(sch.free_query_ids) == cfg.max_concurrency
     if ratio > 0 and prompt_len > min_pages * cfg.kvcache_block_size:
         assert compression_events > 0
 
@@ -179,11 +178,10 @@ def test_persistent_session_reuses_kv_and_releases_state():
     seq.persistent = True
     sch.add(seq)
     simulate_prefill_decode(sch, [seq])
-    # Turn finished but persistent sequence keeps KV blocks and query id.
+    # Turn finished but persistent sequence keeps its KV blocks.
     assert seq.is_finished
     assert seq.status == SequenceStatus.FINISHED
     assert len(seq.block_table) > 0
-    assert seq.query_id != -1
     assert len(sch.block_manager.used_block_ids) == len(seq.block_table)
     first_turn_tokens = list(seq.completion_token_ids)
     assert len(first_turn_tokens) == 2
@@ -201,8 +199,6 @@ def test_persistent_session_reuses_kv_and_releases_state():
 
     sch.release(seq)
     assert len(sch.block_manager.used_block_ids) == 0
-    assert seq.query_id == -1
-    assert len(sch.free_query_ids) == cfg.max_concurrency
     check_bm_invariants(sch, 200)
 
 
@@ -213,13 +209,10 @@ def test_scheduler_abort_frees_waiting_and_running_state():
     sch.add(seq)
     batch, is_prefill = sch.schedule()
     assert is_prefill and batch == [seq]
-    assert seq.query_id != -1
     # Abort while partial prefill is still waiting.
     assert sch.abort(seq)
     assert seq.is_finished
     assert len(sch.block_manager.used_block_ids) == 0
-    assert seq.query_id == -1
-    assert len(sch.free_query_ids) == cfg.max_concurrency
     check_bm_invariants(sch, 200)
 
 

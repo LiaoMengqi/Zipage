@@ -23,10 +23,7 @@ class Scheduler:
         self.enable_prefix_cache = config.enable_prefix_cache
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
-        self.free_query_ids: deque[int] = deque(range(config.max_concurrency))
-        self.used_query_ids: set[int] = set()
         self.enable_hybrid_engine = config.enable_hybrid_engine
-        self.query_cache_len = config.query_cache_len
         self.block_size = self.block_manager.block_size
         self.speculative_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
         self._last_was_prefill = False
@@ -37,32 +34,7 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def _allocate_query_id(self, seq: Sequence):
-        query_id = self.free_query_ids.popleft()
-        self.used_query_ids.add(query_id)
-        seq.query_id = query_id
-
-    def _deallocate_query_id(self, seq: Sequence):
-        if seq.query_id != -1:
-            self.used_query_ids.remove(seq.query_id)
-            self.free_query_ids.append(seq.query_id)
-            seq.query_id = -1
-
     def schedule(self) -> tuple[list[Sequence], bool]:
-        # query slots allocation
-        if (
-            self.enable_hybrid_engine
-            and self.running
-            and any(seq.query_id == -1 for seq in self.running)
-        ):
-            running_seqs = []
-            while self.running and len(self.free_query_ids) > 0:
-                seq = self.running.popleft()
-                running_seqs.append(seq)
-                if seq.query_id == -1:
-                    self._allocate_query_id(seq)
-            self.running.extendleft(reversed(running_seqs))
-        
         # prefill (chunked)
         prefilling_seqs = []
         num_batched_tokens = 0
@@ -95,22 +67,12 @@ class Scheduler:
             max_pages = self.block_manager.max_pages_for(seq)
             page_capacity = max_pages * self.block_size
 
-            if seq.query_id == -1 and len(self.free_query_ids) == 0:
-                if not self.enable_hybrid_engine:
-                    break
-                if not self.can_decode_without_query_id(seq):
-                    break
-
             budget = self.max_num_batched_tokens - num_batched_tokens
             if budget <= 0:
                 break
 
             need_compress = False
             if seq.kv_len >= page_capacity:
-                # Compression scoring needs the per-request query cache slot.
-                # A hybrid no-query-id sequence cannot compress; wait for one.
-                if seq.query_id == -1:
-                    break
                 # All max pages are full: compress before prefilling next chunk.
                 if not self.block_manager.may_compress(seq):
                     break
@@ -134,9 +96,6 @@ class Scheduler:
                     seq, seq.kv_len + chunk_len
                 ):
                     break
-
-            if seq.query_id == -1 and len(self.free_query_ids) > 0:
-                self._allocate_query_id(seq)
 
             seq.prefill_chunk_len = chunk_len
             is_final = seq.prefill_pos + chunk_len >= total_len
@@ -162,64 +121,36 @@ class Scheduler:
         while self.running and len(decoding_and_compressing_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
             rejoining_seqs = []
-            if seq.query_id != -1:
-                while not self.block_manager.can_append_or_compress(seq):
-                    if self.running:
-                        last_seq = self.running.pop()
-                        if not last_seq.require_compress:
-                            self.preempt(last_seq)
-                        else:
-                            rejoining_seqs.append(last_seq)
+            while not self.block_manager.can_append_or_compress(seq):
+                if self.running:
+                    last_seq = self.running.pop()
+                    if not last_seq.require_compress:
+                        self.preempt(last_seq)
                     else:
-                        # No other sequence available to preempt; suspend for
-                        # this step (a pending compression may free memory).
-                        running_seqs.append(seq)
-                        break
+                        rejoining_seqs.append(last_seq)
                 else:
-                    self.block_manager.may_append(seq)
-                    if self.speculative_tokens > 0:
-                        # Pre-allocate the active page(s) needed to verify the
-                        # next speculative batch so page boundaries do not
-                        # truncate speculation early.
-                        target = (
-                            seq.kv_len + self.speculative_tokens + 1
-                        )
-                        limit_slots = (
-                            self.block_manager.max_pages_for(seq)
-                            * self.block_size
-                        )
-                        if target <= limit_slots:
-                            self.block_manager.ensure_prefill_blocks(seq, target)
+                    # No other sequence available to preempt; suspend for
+                    # this step (a pending compression may free memory).
                     running_seqs.append(seq)
-                    decoding_and_compressing_seqs.append(seq)
+                    break
             else:
-                not_blocking = self.can_decode_without_query_id(seq)
-                while not_blocking and not self.block_manager.can_append(seq):
-                    if self.running:
-                        self.preempt(self.running.pop())
-                    else:
-                        running_seqs.append(seq)
-                        break
-                else:
-                    running_seqs.append(seq)
-                    if not_blocking:
-                        self.block_manager.may_append(seq)
-                        decoding_and_compressing_seqs.append(seq)
+                self.block_manager.may_append(seq)
+                if self.speculative_tokens > 0:
+                    # Pre-allocate the active page(s) needed to verify the
+                    # next speculative batch so page boundaries do not
+                    # truncate speculation early.
+                    target = seq.kv_len + self.speculative_tokens + 1
+                    limit_slots = (
+                        self.block_manager.max_pages_for(seq)
+                        * self.block_size
+                    )
+                    if target <= limit_slots:
+                        self.block_manager.ensure_prefill_blocks(seq, target)
+                running_seqs.append(seq)
+                decoding_and_compressing_seqs.append(seq)
             self.running.extend(reversed(rejoining_seqs))
         self.running.extendleft(reversed(running_seqs))
         return decoding_and_compressing_seqs, False
-
-    def can_decode_without_query_id(self, seq: Sequence) -> bool:
-        if seq.num_blocks < self.block_manager.max_pages_for(seq):
-            return True
-        else:
-            return seq.last_block_num_tokens <= self.block_size - self.query_cache_len
-
-    def can_allocate_query_id(self, seq: Sequence, is_prefill: bool) -> bool:
-        return len(self.free_query_ids) > 0 and (
-            len(seq.block_table) < self.block_manager.max_pages_for(seq)
-            or seq.last_block_num_tokens <= self.block_size - self.query_cache_len + 1
-        )
 
     def preempt(self, seq: Sequence):
         assert seq.require_compress == False
@@ -230,7 +161,6 @@ class Scheduler:
         seq.compress_pages = 0
         seq.new_block_table = []
         seq.block_to_release = []
-        self._deallocate_query_id(seq)
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
@@ -247,7 +177,6 @@ class Scheduler:
             except ValueError:
                 pass
         self.block_manager.deallocate(seq)
-        self._deallocate_query_id(seq)
 
     def abort(self, seq: Sequence) -> bool:
         if seq.is_finished:
@@ -291,7 +220,6 @@ class Scheduler:
                         self.running.remove(seq)
                         if seq.session_id is None:
                             self.block_manager.deallocate(seq)
-                            self._deallocate_query_id(seq)
                     events.append((seq, token_id))
         return events
 
@@ -314,7 +242,6 @@ class Scheduler:
                 self.running.remove(seq)
                 if seq.session_id is None:
                     self.block_manager.deallocate(seq)
-                    self._deallocate_query_id(seq)
             events.append((seq, token_id))
             if seq.is_finished:
                 break

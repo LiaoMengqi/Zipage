@@ -28,7 +28,8 @@ class Config:
     # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.
     dynamic_cache_ratio: float = 0.0
     min_cache_pages: int = 0
-    # query cache config
+    # Recent-query window for compression attention scoring (scores are
+    # accumulated during forward passes; no per-sequence query cache slots).
     query_cache_len: int = 16
     # global score config
     use_global_score: bool = False

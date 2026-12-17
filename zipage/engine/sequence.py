@@ -16,7 +16,6 @@ class Sequence:
     counter = count()
 
     def __init__(self, token_ids: list[int], sampling_params=SamplingParams()):
-        self.query_id = -1
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
         self.request_id = next(Sequence.counter)
@@ -125,7 +124,6 @@ class Sequence:
             self.new_block_table,
             self.compressed,
             self.compress_pages,
-            self.query_id,
             self.last_token if self.prefilled else self.token_ids,
         )
 
@@ -143,7 +141,6 @@ class Sequence:
             self.new_block_table,
             self.compressed,
             self.compress_pages,
-            self.query_id,
         ) = state[:-1]
         if self.prefilled:
             self.last_token = state[-1]

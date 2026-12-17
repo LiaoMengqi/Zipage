@@ -18,7 +18,10 @@ from zipage.utils.loader import load_model
 
 from zipage.kernel.compress_kv import compress_kv
 from zipage.kernel.compress_score import compress_score
-from zipage.kernel.attention_score import attention_score
+from zipage.kernel.attn_score_cache import (
+    attn_score_rows_apply,
+    read_attn_scores,
+)
 from zipage.kernel.raw_redudancy_score import raw_redudancy_score
 from zipage.kernel.lightning_redudancy_score import lightning_redudancy_score
 from zipage.kernel.global_score import global_score
@@ -371,20 +374,15 @@ class ModelRunner:
         num_q_heads = hf_config.num_attention_heads // self.world_size
         num_kv_layers = self.num_kv_layers
 
-        block_bytes = (
-            num_kv_layers
-            * self.block_size
-            * num_kv_heads
-            * (2 * hf_config.head_dim + self.use_global_score)
+        # Per KV token bytes: K + V (+ optional global score cache) plus the
+        # fp32 forward-time attention score accumulator.
+        slot_bytes = (
+            (2 * hf_config.head_dim + self.use_global_score)
             * hf_config.dtype.itemsize
+            + 4
         )
-
-        query_cache_bytes = (
-            num_kv_layers
-            * query_cache_len
-            * num_q_heads
-            * hf_config.head_dim
-            * hf_config.dtype.itemsize
+        block_bytes = (
+            num_kv_layers * self.block_size * num_kv_heads * slot_bytes
         )
         linear_state_bytes = 0
         if self.is_hybrid:
@@ -410,7 +408,7 @@ class ModelRunner:
         if self.dynamic_cache_ratio > 0:
             kv_pages_per_seq = max(kv_pages_per_seq, self.min_cache_pages)
         max_concurrency = available_bytes // (
-            block_bytes * kv_pages_per_seq + query_cache_bytes + linear_state_bytes
+            block_bytes * kv_pages_per_seq + linear_state_bytes
         )
         config.max_concurrency = min(config.max_num_seqs, max_concurrency)
 
@@ -423,8 +421,7 @@ class ModelRunner:
             config.max_concurrency = int(local_max_conc.item())
 
         config.num_kvcache_blocks = (
-            available_bytes
-            - config.max_concurrency * (query_cache_bytes + linear_state_bytes)
+            available_bytes - config.max_concurrency * linear_state_bytes
         ) // block_bytes
 
         if self.world_size > 1:
@@ -441,10 +438,9 @@ class ModelRunner:
                 "warmup peak: "
                 f"available={available_bytes / 2**30:.2f} GiB, "
                 f"per_request="
-                f"{(block_bytes * kv_pages_per_seq + query_cache_bytes + linear_state_bytes) / 2**20:.1f} MiB "
-                f"(kv={block_bytes * kv_pages_per_seq / 2**20:.1f} MiB x "
+                f"{(block_bytes * kv_pages_per_seq + linear_state_bytes) / 2**20:.1f} MiB "
+                f"(kv+score={block_bytes * kv_pages_per_seq / 2**20:.1f} MiB x "
                 f"{kv_pages_per_seq} pages, "
-                f"query_cache={query_cache_bytes / 2**20:.2f} MiB, "
                 f"linear_state={linear_state_bytes / 2**20:.1f} MiB). "
                 "Try reducing --max-num-batched-tokens (e.g. 4096/8192), "
                 "--max-model-len, or --kv-budget."
@@ -453,17 +449,9 @@ class ModelRunner:
             raise RuntimeError(
                 f"Not enough GPU memory for any KV cache page: "
                 f"available={available_bytes / 2**30:.2f} GiB, "
-                f"reserved={config.max_concurrency * (query_cache_bytes + linear_state_bytes) / 2**30:.2f} GiB, "
+                f"reserved={config.max_concurrency * linear_state_bytes / 2**30:.2f} GiB, "
                 f"block_bytes={block_bytes / 2**20:.1f} MiB."
             )
-
-        self.query_cache = torch.empty(
-            num_kv_layers,
-            config.max_concurrency,
-            query_cache_len,
-            num_q_heads,
-            hf_config.head_dim,
-        )
 
         self.kv_cache = torch.empty(
             2,
@@ -472,6 +460,16 @@ class ModelRunner:
             self.block_size,
             num_kv_heads,
             hf_config.head_dim,
+        )
+        self.attn_score_cache = torch.zeros(
+            (
+                num_kv_layers,
+                config.num_kvcache_blocks,
+                self.block_size,
+                num_kv_heads,
+            ),
+            dtype=torch.float32,
+            device="cuda",
         )
         if self.use_global_score:
             self.score_cache = torch.empty(
@@ -486,7 +484,13 @@ class ModelRunner:
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
-                module.q_cache = self.query_cache[layer_id]
+                if hasattr(module, "score_cache"):
+                    module.score_cache = self.attn_score_cache[layer_id]
+                    module._kv_layer_idx = layer_id
+                    module.score_block_size = self.block_size
+                    module.score_tail_start = (
+                        self.block_size - self.query_cache_len
+                    )
                 layer_id += 1
 
     def free_request_states(self, request_ids):
@@ -517,22 +521,6 @@ class ModelRunner:
         ).cuda(non_blocking=True)
         return block_tables
 
-    def get_query_slot_mapping(
-        self,
-        seq: Sequence,
-        query_index: int,
-        logical_pos: int,
-    ):
-        """Map a query token written at logical KV slot logical_pos to the
-        per-request query cache used by compression scoring."""
-        if seq.query_id == -1:
-            return None
-        slot_in_block = logical_pos % self.block_size
-        start = self.block_size - self.query_cache_len
-        if slot_in_block >= start:
-            return (query_index, seq.query_id, slot_in_block - start)
-        return None
-
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
@@ -541,14 +529,16 @@ class ModelRunner:
         max_seqlen_q = 0
         max_seqlen_k = 0
         slot_mapping = []
-        query_slot_mapping = []
+        score_row_q = []
+        score_row_batch = []
+        score_row_slots = []
         block_tables = None
         prefill_meta = [] if (self.mtp_runner is not None and not self._in_warmup) else None
         if self.is_hybrid:
             self.free_request_states(
                 [seq.request_id for seq in seqs if seq.prefill_pos == 0]
             )
-        for seq in seqs:
+        for batch_idx, seq in enumerate(seqs):
             chunk_len = seq.prefill_chunk_len
             if chunk_len <= 0:
                 chunk_len = len(seq) - seq.prefill_pos
@@ -571,28 +561,23 @@ class ModelRunner:
                         "row_len": seqlen_q,
                     }
                 )
-            # Only the last block touched by this chunk can contribute to the
-            # per-request query cache (avoid duplicate slot writes when a
-            # chunk spans multiple pages). Only the final query_cache_len
-            # slots of that block are eligible, so iterate at most that many
-            # tokens instead of the whole chunk.
-            if chunk_len > 0 and seq.query_id != -1:
+            # Forward-time attention-score accumulation only needs the last
+            # query_cache_len slots of the last block touched by this chunk
+            # (earlier blocks' tail queries are superseded by later blocks).
+            if chunk_len > 0 and seq.block_table:
                 last_logical = kv_start + chunk_len - 1
                 last_block_idx = last_logical // self.block_size
-                block_start = last_block_idx * self.block_size
                 qcache_start = (
-                    block_start + self.block_size - self.query_cache_len
+                    last_block_idx * self.block_size
+                    + self.block_size
+                    - self.query_cache_len
                 )
                 start_logical = max(kv_start, qcache_start)
                 end_logical = kv_start + chunk_len
                 for logical in range(start_logical, end_logical):
-                    query_slot_mapping.append(
-                        (
-                            q_base + logical - kv_start,
-                            seq.query_id,
-                            logical - qcache_start,
-                        )
-                    )
+                    score_row_q.append(q_base + logical - kv_start)
+                    score_row_batch.append(batch_idx)
+                    score_row_slots.append(logical)
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
@@ -615,6 +600,24 @@ class ModelRunner:
             seq.num_cached_tokens = seq.kv_len
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # cached prefix / earlier chunk
             block_tables = self.prepare_block_tables(seqs)
+        score_block_tables = None
+        if score_row_q:
+            score_block_tables = (
+                block_tables
+                if block_tables is not None
+                else self.prepare_block_tables(seqs)
+            )
+            score_row_q = torch.tensor(
+                score_row_q, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True)
+            score_row_batch = torch.tensor(
+                score_row_batch, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True)
+            score_row_slots = torch.tensor(
+                score_row_slots, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True)
+        else:
+            score_row_q = score_row_batch = score_row_slots = None
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -630,12 +633,6 @@ class ModelRunner:
         slot_mapping = torch.tensor(
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
-        if query_slot_mapping:
-            query_slot_mapping = torch.tensor(
-                query_slot_mapping, dtype=torch.int32, pin_memory=True
-            ).cuda(non_blocking=True)
-        else:
-            query_slot_mapping = None
         self._last_prefill_meta = prefill_meta
         set_context(
             True,
@@ -644,10 +641,13 @@ class ModelRunner:
             max_seqlen_q,
             max_seqlen_k,
             slot_mapping,
-            query_slot_mapping=query_slot_mapping,
             context_lens=None,
             block_tables=block_tables,
             seq_ids=[seq.request_id for seq in seqs],
+            score_block_tables=score_block_tables,
+            score_row_q=score_row_q,
+            score_row_batch=score_row_batch,
+            score_row_slots=score_row_slots,
         )
         return input_ids, positions
 
@@ -659,11 +659,9 @@ class ModelRunner:
         # prepare
         max_len_block_table = 0
         block_tables = []
-        query_ids = []
         compressed = []
         target_block_tables = []
         for seq in seqs:
-            query_ids.append(seq.query_id)
             max_len_block_table = max(max_len_block_table, len(seq.block_table))
             # < 0 and !=-1 means the last block
             block_tables.append(seq.block_table[:-1] + [-seq.block_table[-1] - 2])
@@ -673,9 +671,6 @@ class ModelRunner:
         assert max_len_target_table >= max_pages
 
         times = []
-        query_ids = torch.tensor(query_ids, dtype=torch.int32, pin_memory=True).cuda(
-            non_blocking=True
-        )
         compressed = torch.tensor(
             compressed, dtype=torch.bool, pin_memory=True
         ).cuda(non_blocking=True)
@@ -698,11 +693,18 @@ class ModelRunner:
         for layer_id in range(0, self.num_kv_layers, self.layer_stride):
             k_cache = self.kv_cache[0, layer_id : layer_id + self.layer_stride]
             v_cache = self.kv_cache[1, layer_id : layer_id + self.layer_stride]
-            query_cache = self.query_cache[layer_id : layer_id + self.layer_stride]
+            score_cache = self.attn_score_cache[
+                layer_id : layer_id + self.layer_stride
+            ]
 
-            # attention score
+            # attention score (accumulated during forward passes)
             st, ed, name = record("attention_score")
-            scores = attention_score(k_cache, query_cache, query_ids, block_tables)
+            scores = read_attn_scores(
+                score_cache,
+                block_tables,
+                self.query_cache_len,
+                k_cache.dtype,
+            )
             ed.record(self.compress_stream)
             times.append((name, st, ed))
 
@@ -865,10 +867,6 @@ class ModelRunner:
 
         groups: dict[int, list[Sequence]] = {}
         for seq in seqs:
-            if seq.query_id == -1:
-                raise RuntimeError(
-                    "KV compression requires an allocated query id for the query cache"
-                )
             pages = seq.compress_pages or self.max_pages_for(seq)
             groups.setdefault(pages, []).append(seq)
 
@@ -891,8 +889,6 @@ class ModelRunner:
         input_ids = []
         positions = []
         slot_mapping = []
-        query_slot_mapping = []
-        query_rows = [[-1, -1, -1] for _ in seqs] if fixed_query_mapping else None
         context_lens = []
         for i, seq in enumerate(seqs):
             input_ids.append(seq.last_token)
@@ -903,12 +899,6 @@ class ModelRunner:
             slot = logical % self.block_size
             assert block_idx < len(seq.block_table)
             slot_mapping.append(seq.block_table[block_idx] * self.block_size + slot)
-            mapping = self.get_query_slot_mapping(seq, i, logical)
-            if mapping is not None:
-                if fixed_query_mapping:
-                    query_rows[i] = list(mapping)
-                else:
-                    query_slot_mapping.append(mapping)
             seq.kv_len = logical + 1
             # prefill_pos tracks the original-token frontier whose KV/query
             # has been processed. Advance it for decode too so a persistent
@@ -929,16 +919,6 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        if fixed_query_mapping:
-            query_slot_mapping = torch.tensor(
-                query_rows, dtype=torch.int32, pin_memory=True
-            ).cuda(non_blocking=True)
-        elif query_slot_mapping:
-            query_slot_mapping = torch.tensor(
-                query_slot_mapping, dtype=torch.int32, pin_memory=True
-            ).cuda(non_blocking=True)
-        else:
-            query_slot_mapping = None
         self._last_decode_meta = (
             [(seq.request_id, seq.last_token) for seq in seqs]
             if (self.mtp_runner is not None and not self._in_warmup)
@@ -949,7 +929,6 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
-            query_slot_mapping=query_slot_mapping,
             seq_ids=[seq.request_id for seq in seqs],
         )
         return input_ids, positions
@@ -1062,9 +1041,6 @@ class ModelRunner:
             block_tables=torch.zeros(
                 (max_bs, width), dtype=torch.int32, pin_memory=True
             ),
-            query_slot_mapping=torch.full(
-                (max_bs, 3), -1, dtype=torch.int32, pin_memory=True
-            ),
             temperatures=torch.zeros(max_bs, dtype=torch.float32, pin_memory=True),
         )
 
@@ -1083,11 +1059,8 @@ class ModelRunner:
             host["slot_mapping"][bs:bucket].fill_(-1)
             host["context_lens"][bs:bucket].fill_(1)
             host["block_tables"][bs:bucket].zero_()
-            host["query_slot_mapping"][bs:bucket].fill_(-1)
             host["temperatures"][bs:bucket].zero_()
         host["block_tables"][:bs].zero_()
-        query_rows = host["query_slot_mapping"]
-        query_rows[:bs].fill_(-1)
         consumed_tokens = []
         for i, seq in enumerate(seqs):
             consumed_tokens.append(seq.last_token)
@@ -1102,11 +1075,6 @@ class ModelRunner:
             for j, page in enumerate(seq.block_table):
                 row[j] = page
             host["temperatures"][i] = seq.temperature
-            mapping = self.get_query_slot_mapping(seq, i, logical)
-            if mapping is not None:
-                query_rows[i, 0] = mapping[0]
-                query_rows[i, 1] = mapping[1]
-                query_rows[i, 2] = mapping[2]
             seq.kv_len = logical + 1
             seq.prefill_pos = len(seq)
             seq.num_cached_tokens = seq.kv_len
@@ -1115,9 +1083,6 @@ class ModelRunner:
         gv["slot_mapping"][:bucket].copy_(host["slot_mapping"][:bucket], non_blocking=True)
         gv["context_lens"][:bucket].copy_(host["context_lens"][:bucket], non_blocking=True)
         gv["block_tables"][:bucket].copy_(host["block_tables"][:bucket], non_blocking=True)
-        gv["query_slot_mapping"][:bucket].copy_(
-            host["query_slot_mapping"][:bucket], non_blocking=True
-        )
         gv["temperatures"][:bucket].copy_(host["temperatures"][:bucket], non_blocking=True)
         real_ids = [seq.request_id for seq in seqs]
         slot_ids = self.graph_slot_ids[:bs]
@@ -1167,7 +1132,6 @@ class ModelRunner:
             block_tables is None
             or block_tables.size(0) != bs
             or block_tables.size(1) > self.graph_vars["block_tables"].size(1)
-            or context.query_slot_mapping is None
             or context.slot_mapping is None
             or context.context_lens is None
         ):
@@ -1186,8 +1150,6 @@ class ModelRunner:
         gv["block_tables"].zero_()
         width = block_tables.size(1)
         gv["block_tables"][:bs, :width].copy_(block_tables)
-        gv["query_slot_mapping"].fill_(-1)
-        gv["query_slot_mapping"][:bs].copy_(context.query_slot_mapping)
         real_ids = (
             context.seq_ids[:bs]
             if context.seq_ids is not None
@@ -1279,9 +1241,6 @@ class ModelRunner:
         block_tables = torch.zeros(
             max_bs, max_num_blocks, dtype=torch.int32, device=device
         )
-        query_slot_mapping = torch.full(
-            (max_bs, 3), -1, dtype=torch.int32, device=device
-        )
         outputs = torch.zeros(
             max_bs, hf_config.hidden_size, dtype=hf_config.dtype, device=device
         )
@@ -1327,7 +1286,6 @@ class ModelRunner:
                 slot_mapping=slot_mapping[:bs],
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
-                query_slot_mapping=query_slot_mapping[:bs],
                 seq_ids=self.graph_slot_ids[:bs],
             )
             capture_stream.wait_stream(torch.cuda.current_stream())
@@ -1354,7 +1312,6 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
-            query_slot_mapping=query_slot_mapping,
             outputs=outputs,
             temperatures=temperatures,
         )
@@ -1421,8 +1378,14 @@ class ModelRunner:
         input_ids = torch.zeros(max_T, dtype=torch.int64, device=device)
         positions = torch.zeros(max_T, dtype=torch.int64, device=device)
         slot_mapping = torch.full((max_T,), -1, dtype=torch.int32, device=device)
-        query_slot_mapping = torch.full(
-            (max_T, 3), -1, dtype=torch.int32, device=device
+        num_q_heads = hf_config.num_attention_heads // self.world_size
+        head_dim = getattr(hf_config, "head_dim", None) or (
+            hf_config.hidden_size // hf_config.num_attention_heads
+        )
+        verify_q = torch.zeros(
+            (self.num_kv_layers, max_T, num_q_heads, head_dim),
+            dtype=dtype,
+            device=device,
         )
         context_lens = torch.full((1,), 1, dtype=torch.int32, device=device)
         block_tables = torch.zeros((1, max_num_blocks), dtype=torch.int32, device=device)
@@ -1447,12 +1410,12 @@ class ModelRunner:
             set_context(
                 False,
                 slot_mapping=slot_mapping[:T],
-                query_slot_mapping=query_slot_mapping[:T],
                 context_lens=context_lens,
                 block_tables=block_tables,
                 seq_ids=[verify_slot_id],
                 is_spec_verify=True,
                 verify_buffers=verify_buffers,
+                q_capture=verify_q,
             )
             capture_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(capture_stream):
@@ -1473,12 +1436,12 @@ class ModelRunner:
             input_ids=input_ids,
             positions=positions,
             slot_mapping=slot_mapping,
-            query_slot_mapping=query_slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
             logits=logits,
             hidden=hidden_out,
             temperatures=temperatures,
+            q_capture=verify_q,
         )
         self._verify_host = None
         print(
@@ -1497,9 +1460,6 @@ class ModelRunner:
             input_ids=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
             positions=torch.zeros(max_T, dtype=torch.int64, pin_memory=True),
             slot_mapping=torch.full((max_T,), -1, dtype=torch.int32, pin_memory=True),
-            query_slot_mapping=torch.full(
-                (max_T, 3), -1, dtype=torch.int32, pin_memory=True
-            ),
             context_lens=torch.ones(1, dtype=torch.int32, pin_memory=True),
             block_tables=torch.zeros((1, width), dtype=torch.int32, pin_memory=True),
             temperatures=torch.zeros(max_T, dtype=torch.float32, pin_memory=True),
@@ -1523,6 +1483,47 @@ class ModelRunner:
                     # try extending? no more known tokens after match
                     break
         return None
+
+    @torch.inference_mode()
+    def _apply_verify_attn_scores(self, seq: Sequence, kv0: int, p: int):
+        """Accumulate attention scores for accepted tail queries captured by
+        the speculative verify graph."""
+        if not hasattr(self, "attn_score_cache") or self.attn_score_cache.numel() == 0:
+            return
+        tail_start = self.block_size - self.query_cache_len
+        rows = []
+        slots = []
+        for j in range(p):
+            logical = kv0 + j
+            if logical % self.block_size >= tail_start:
+                rows.append(j)
+                slots.append(logical)
+        if not rows:
+            return
+        vv = self._verify_vars
+        q_capture = vv.get("q_capture")
+        if q_capture is None:
+            return
+        device = q_capture.device
+        row_q = torch.tensor(rows, dtype=torch.int32, device=device)
+        row_slots = torch.tensor(slots, dtype=torch.int32, device=device)
+        row_batch = torch.zeros(len(rows), dtype=torch.int32, device=device)
+        scale = float(q_capture.shape[-1]) ** -0.5
+        block_tables = vv["block_tables"][0:1]
+        for layer in range(self.num_kv_layers):
+            attn_score_rows_apply(
+                q_capture[layer],
+                self.kv_cache[0, layer],
+                self.attn_score_cache[layer],
+                block_tables,
+                row_q,
+                row_batch,
+                row_slots,
+                scale,
+                self.block_size,
+                tail_start,
+            )
+        torch.cuda.current_stream().synchronize()
 
     @torch.inference_mode()
     def spec_decode(self, seq: Sequence, max_k: int):
@@ -1609,15 +1610,6 @@ class ModelRunner:
                 seq.block_table[block_idx] * self.block_size + slot
             )
             host["temperatures"][j] = float(seq.temperature)
-        qrows = host["query_slot_mapping"]
-        qrows[:T].fill_(-1)
-        for j in range(T):
-            logical = kv0 + j
-            mapping = self.get_query_slot_mapping(seq, j, logical)
-            if mapping is not None:
-                qrows[j, 0] = mapping[0]
-                qrows[j, 1] = mapping[1]
-                qrows[j, 2] = mapping[2]
         host["context_lens"][0] = kv0 + T
         bt = host["block_tables"]
         bt[0].zero_()
@@ -1630,9 +1622,6 @@ class ModelRunner:
             vv["input_ids"][:T].copy_(host["input_ids"][:T], non_blocking=True)
         vv["positions"][:T].copy_(host["positions"][:T], non_blocking=True)
         vv["slot_mapping"][:T].copy_(host["slot_mapping"][:T], non_blocking=True)
-        vv["query_slot_mapping"][:T].copy_(
-            host["query_slot_mapping"][:T], non_blocking=True
-        )
         vv["context_lens"].copy_(host["context_lens"], non_blocking=True)
         vv["block_tables"].copy_(host["block_tables"], non_blocking=True)
         vv["temperatures"][:T].copy_(host["temperatures"][:T], non_blocking=True)
@@ -1705,4 +1694,5 @@ class ModelRunner:
         seq.kv_len = kv0 + p
         seq.prefill_pos = old_len + p - 1
         seq.num_cached_tokens = seq.kv_len
+        self._apply_verify_attn_scores(seq, kv0, p)
         return kept

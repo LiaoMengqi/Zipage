@@ -9,7 +9,7 @@ Zipage is a high-concurrency LLM inference engine built on PagedAttention and on
 
 ## News
 
-- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
+- **2026-12-17**: Added lossless speculative decoding for Qwen3.5 hybrid models (built-in checkpoint MTP head, draft model, or n-gram drafting; CUDA-graph multi-token verification with recurrent/conv state snapshots and rollback; bonus token), forward-time KV attention-score accumulation (removing per-request query slots and their concurrency limit), parallelized KV-compression compaction, async speculative draft/verify staging, fast fused Gumbel-max sampling, operator fusions, and monitoring/serving improvements.
 - **2026-12-16**: Added `zipage-serve` unified Anthropic Messages (Claude Code) and OpenAI-compatible server, `zipage-chat` CLI, online engine with persistent sessions, dynamic KV budget, chunked prefilling, FLA GatedDeltaNet, kernel optimizations, and tests.
 - **2026-12-15**: Added Qwen3.5 / MiniCPM-V-4.7 text-backbone support; updated requirements for transformers 5.x and Triton >= 3.9.
 
@@ -147,7 +147,7 @@ handle1 = llm.add_request("hello, zipage. tell me about Paris.", sp_turn, sessio
 for _ in handle1: pass
 handle2 = llm.add_request("and what about its history?", sp_turn, session_id="chat-1")
 for _ in handle2: pass
-llm.close_session("chat-1")  # release KV blocks, query cache, and hybrid state
+llm.close_session("chat-1")  # release KV blocks, attention-score state, and hybrid state
 
 llm.stop()
 ```

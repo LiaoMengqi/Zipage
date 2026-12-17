@@ -409,7 +409,7 @@ def test_global_score_max_update_and_cache():
             )
 
 
-def test_prepare_prefill_slot_and_query_mapping():
+def test_prepare_prefill_slot_and_score_row_mapping():
     from zipage.engine.model_runner import ModelRunner
     from zipage.engine.sequence import Sequence
     from zipage.utils.context import get_context, reset_context
@@ -419,30 +419,30 @@ def test_prepare_prefill_slot_and_query_mapping():
     runner.is_hybrid = False
     runner.query_cache_len = 8
 
-    # Single-block chunk ending at block boundary populates last qcache slots.
+    # Single-block chunk ending at block boundary marks the tail query rows.
     seq = Sequence(list(range(64)))
     seq.block_table = [2]
     seq.prefill_pos = 0
     seq.kv_len = 0
     seq.prefill_chunk_len = 64
-    seq.query_id = 3
     runner.prepare_prefill([seq])
     ctx = get_context()
     assert ctx.slot_mapping.tolist() == list(range(2 * 64, 2 * 64 + 64))
-    assert ctx.query_slot_mapping.tolist() == [
-        [i, 3, i - (64 - 8)] for i in range(56, 64)
-    ]
+    assert ctx.score_row_q.tolist() == list(range(56, 64))
+    assert ctx.score_row_batch.tolist() == [0] * 8
+    assert ctx.score_row_slots.tolist() == list(range(56, 64))
+    assert ctx.score_block_tables.tolist() == [[2]]
     assert ctx.block_tables is None
     assert seq.prefill_pos == 64 and seq.kv_len == 64
     reset_context()
 
-    # Multi-block chunk with non-contiguous physical blocks and kv_start > 0.
+    # Multi-block chunk with non-contiguous physical blocks and kv_start > 0;
+    # the chunk ends before the last block's tail window.
     seq2 = Sequence(list(range(150)))
     seq2.block_table = [4, 6, 8]
     seq2.prefill_pos = 100
     seq2.kv_len = 40
     seq2.prefill_chunk_len = 30
-    seq2.query_id = 5
     runner.prepare_prefill([seq2])
     ctx = get_context()
     expected_slots = list(range(4 * 64 + 40, 4 * 64 + 64)) + list(
@@ -451,6 +451,7 @@ def test_prepare_prefill_slot_and_query_mapping():
     assert ctx.slot_mapping.tolist() == expected_slots
     assert ctx.max_seqlen_q == 30 and ctx.max_seqlen_k == 70
     assert ctx.block_tables.tolist() == [[4, 6, 8]]
+    assert ctx.score_row_q is None
     assert seq2.prefill_pos == 130 and seq2.kv_len == 70
     reset_context()
 

@@ -10,12 +10,18 @@ class Context:
     max_seqlen_q: int = 0
     max_seqlen_k: int = 0
     slot_mapping: torch.Tensor | None = None
-    query_slot_mapping: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
     seq_ids: list[int] | None = None
     is_spec_verify: bool = False
     verify_buffers: object | None = None
+    # Forward-time attention score accumulation metadata (prefill path).
+    score_block_tables: torch.Tensor | None = None
+    score_row_q: torch.Tensor | None = None
+    score_row_batch: torch.Tensor | None = None
+    score_row_slots: torch.Tensor | None = None
+    # Spec-verify query capture buffer.
+    q_capture: torch.Tensor | None = None
 
 
 _CONTEXT = Context()
@@ -32,12 +38,16 @@ def set_context(
     max_seqlen_q=0,
     max_seqlen_k=0,
     slot_mapping=None,
-    query_slot_mapping=None,
     context_lens=None,
     block_tables=None,
     seq_ids=None,
     is_spec_verify=False,
     verify_buffers=None,
+    score_block_tables=None,
+    score_row_q=None,
+    score_row_batch=None,
+    score_row_slots=None,
+    q_capture=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -47,12 +57,16 @@ def set_context(
         max_seqlen_q,
         max_seqlen_k,
         slot_mapping,
-        query_slot_mapping,
         context_lens,
         block_tables,
         seq_ids,
         is_spec_verify,
         verify_buffers,
+        score_block_tables,
+        score_row_q,
+        score_row_batch,
+        score_row_slots,
+        q_capture,
     )
 
 

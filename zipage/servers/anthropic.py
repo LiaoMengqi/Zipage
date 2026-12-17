@@ -1318,13 +1318,6 @@ def build_app(
 
     register_monitoring_routes(app, llm, model_name)
     stop_token_ids, _ = get_chat_stop_token_ids(llm.tokenizer)
-    # Persistent sessions hold a query-cache slot until closed; never allow
-    # more cached conversations than the engine's query slots.
-    model_runner = getattr(llm, "model_runner", None)
-    engine_config = getattr(model_runner, "config", None)
-    max_query_slots = getattr(engine_config, "max_concurrency", 0) or 0
-    if max_query_slots > 0:
-        max_conversations = min(max_conversations, max_query_slots)
     conversations: dict[str, Conversation] = {}
     recent_requests: deque = deque(maxlen=50)
     if request_log_path:

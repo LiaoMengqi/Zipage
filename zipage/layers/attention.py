@@ -5,7 +5,10 @@ import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from zipage.utils.context import get_context
-from zipage.kernel.store_query_cache import store_query_cache
+from zipage.kernel.attn_score_cache import (
+    attn_score_decode_step,
+    attn_score_rows_apply,
+)
 
 
 @triton.jit
@@ -65,16 +68,18 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
-        self.q_cache = torch.tensor([])
+        # Forward-time attention score accumulator and layer metadata. These
+        # are populated by ModelRunner for target-model attention layers.
+        self.score_cache = torch.tensor([])
+        self._kv_layer_idx: int | None = None
+        self.score_block_size = 0
+        self.score_tail_start = 0
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
-
-        if context.query_slot_mapping is not None:
-            store_query_cache(q, self.q_cache, context.query_slot_mapping)
 
         if context.is_prefill:
             if context.block_tables is not None:  # prefix cache
@@ -91,7 +96,26 @@ class Attention(nn.Module):
                 causal=True,
                 block_table=context.block_tables,
             )
+            if (
+                self.score_cache.numel()
+                and context.score_row_q is not None
+                and context.score_row_q.numel() > 0
+            ):
+                attn_score_rows_apply(
+                    q,
+                    k_cache,
+                    self.score_cache,
+                    context.score_block_tables,
+                    context.score_row_q,
+                    context.score_row_batch,
+                    context.score_row_slots,
+                    self.scale,
+                    self.score_block_size,
+                    self.score_tail_start,
+                )
         elif context.is_spec_verify:
+            if context.q_capture is not None and self._kv_layer_idx is not None:
+                context.q_capture[self._kv_layer_idx, : q.shape[0]].copy_(q)
             o = flash_attn_with_kvcache(
                 q.unsqueeze(0),
                 k_cache,
@@ -102,6 +126,18 @@ class Attention(nn.Module):
                 causal=True,
             ).squeeze(0)
         else:  # decode
+            if self.score_cache.numel() and self.score_block_size:
+                attn_score_decode_step(
+                    q,
+                    k_cache,
+                    self.score_cache,
+                    context.context_lens,
+                    context.block_tables,
+                    context.slot_mapping,
+                    self.scale,
+                    self.score_block_size,
+                    self.score_tail_start,
+                )
             o = flash_attn_with_kvcache(
                 q.unsqueeze(1),
                 k_cache,

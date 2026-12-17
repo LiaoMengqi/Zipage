@@ -291,7 +291,6 @@ class MtpRunner:
                 slot_mapping=self._app_slot,
                 context_lens=self._app_len,
                 block_tables=self._app_bt,
-                query_slot_mapping=None,
                 seq_ids=[0],
             )
             emb = self.embed(self._app_token)
@@ -341,7 +340,6 @@ class MtpRunner:
                     slot_mapping=self._slots[j : j + 1],
                     context_lens=self._lens[j : j + 1],
                     block_tables=self._block_tables,
-                    query_slot_mapping=None,
                     seq_ids=[0],
                 )
                 emb = self.embed(self._token_buf)
@@ -521,7 +519,6 @@ class MtpRunner:
                     max_seqlen_q=count,
                     max_seqlen_k=state.ctx_len + count,
                     slot_mapping=slots,
-                    query_slot_mapping=None,
                     context_lens=None,
                     block_tables=bt,
                     seq_ids=[0],

@@ -238,21 +238,17 @@ def test_scheduler_preempts_compressed_peer_to_make_progress():
     sch.block_manager._allocate_block(1)
     a = Sequence([1, 2, 3, 4, 5], SamplingParams(max_tokens=10))
     b = Sequence([6, 7, 8, 9, 10], SamplingParams(max_tokens=10))
-    for seq, page, qid in ((a, 0, 0), (b, 1, 1)):
+    for seq, page in ((a, 0), (b, 1)):
         seq.status = SequenceStatus.RUNNING
         seq.block_table = [page]
         seq.kv_len = 4  # at a page boundary with no free blocks
-        seq.query_id = qid
     b.compressed = True
-    sch.used_query_ids.update({0, 1})
-    sch.free_query_ids.clear()
     sch.running.extend([a, b])
     ready, is_prefill = sch.schedule()
     assert not is_prefill
     assert ready == [a]
     assert b in sch.waiting
     assert b.compressed is False
-    assert b.query_id == -1
 
 
 def test_engine_prefers_serialized_spec_for_two_streams():

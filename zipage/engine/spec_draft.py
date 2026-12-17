@@ -183,7 +183,6 @@ class DraftRunner:
             slot_mapping=self._slot_mapping,
             context_lens=self._context_lens,
             block_tables=self._block_tables,
-            query_slot_mapping=None,
             seq_ids=[self.slot_id],
         )
 
@@ -305,7 +304,6 @@ class DraftRunner:
                 max_seqlen_q=L,
                 max_seqlen_k=kv0 + L,
                 slot_mapping=slots,
-                query_slot_mapping=None,
                 context_lens=None,
                 block_tables=block_tables,
                 seq_ids=[self.slot_id],
