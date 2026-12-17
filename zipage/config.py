@@ -61,6 +61,8 @@ class Config:
     # it defaults to 4.
     speculative_tokens: int = 0
     speculative_max_batch: int = 4
+    speculative_adaptive: bool = True
+    speculative_stochastic: bool = True
     draft_model: str | None = None
     use_mtp: bool = True
 

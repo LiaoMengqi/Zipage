@@ -197,7 +197,7 @@ speculative decoding, so no separate draft checkpoint is required:
 ```shell
 zipage-serve Qwen3.5-9B --port 8000
 # equivalent explicit form:
-zipage-serve Qwen3.5-9B --port 8000 --cuda-graph --mtp --speculative-tokens 4
+zipage-serve Qwen3.5-9B --port 8000 --cuda-graph --mtp --speculative-tokens 6
 ```
 
 The MTP head keeps its own per-sequence KV context built from target prefill /
@@ -245,7 +245,13 @@ Glossary of relevant server flags:
 - `--draft-model PATH`: explicit external draft model path/name (e.g.
   `Qwen3.5-0.8B`); overrides MTP and defaults `--speculative-tokens` to 4.
 - `--speculative-tokens N`: maximum draft tokens verified per step (0 disables;
-  defaults to 4 when a draft head or draft model is available).
+  defaults to 6 for the built-in MTP head and 4 for external draft models).
+- `--speculative-adaptive / --no-speculative-adaptive`: dynamically choose the
+  per-step draft length up to `--speculative-tokens` from observed acceptance
+  (default enabled; MTP draft head only).
+- `--speculative-stochastic / --no-speculative-stochastic`: for temperature > 0
+  decoding, sample draft tokens at the target temperature and use lossless
+  speculative accept/residual sampling (default enabled; MTP draft head only).
 - `--speculative-max-batch N`: maximum concurrent sequences verified together
   in one batched MTP speculative step (default 4).
 - `--auto-draft-model / --no-auto-draft-model`: when not using MTP, auto-use a

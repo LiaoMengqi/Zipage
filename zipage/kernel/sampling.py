@@ -58,6 +58,39 @@ def _sample_partial_kernel(
 
 
 @triton.jit
+def _sample_partial_kernel_seedptr(
+    logits_ptr,
+    temps_ptr,
+    seed_ptr,
+    part_val_ptr,
+    part_idx_ptr,
+    V,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blk = tl.program_id(1)
+    seed = tl.load(seed_ptr)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < V
+    logits = tl.load(
+        logits_ptr + row * V + offs, mask=mask, other=-float("inf")
+    ).to(tl.float32)
+    temp = tl.load(temps_ptr + row).to(tl.float32)
+    use_greedy = temp <= 1e-8
+    safe_temp = tl.where(use_greedy, 1.0, temp)
+    u = tl.rand(seed, row * V + offs)
+    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
+    gumbel = -tl.log(-tl.log(u))
+    score = tl.where(use_greedy, logits, logits / safe_temp + gumbel)
+    score = tl.where(mask, score, -float("inf"))
+    max_val = tl.max(score, axis=0)
+    is_max = score == max_val
+    local = tl.min(tl.where(is_max, offs, V), axis=0)
+    tl.store(part_val_ptr + row * tl.num_programs(1) + blk, max_val)
+    tl.store(part_idx_ptr + row * tl.num_programs(1) + blk, local.to(tl.int64))
+
+
+@triton.jit
 def _sample_reduce_kernel(
     part_val_ptr,
     part_idx_ptr,

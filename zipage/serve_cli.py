@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Path to a smaller same-family draft model (e.g. Qwen3.5-0.8B) "
             "for speculative decoding. Enables speculative decoding "
-            "automatically with --speculative-tokens default 4."
+            "automatically with --speculative-tokens default 4 for draft models."
         ),
     )
     parser.add_argument(
@@ -114,6 +114,26 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Maximum concurrent sequences verified together in one batched "
             "speculative step (default: 4; MTP draft source only)."
+        ),
+    )
+    parser.add_argument(
+        "--speculative-adaptive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Dynamically choose the per-step draft length up to "
+            "--speculative-tokens from observed acceptance (default: enabled; "
+            "MTP draft source only)."
+        ),
+    )
+    parser.add_argument(
+        "--speculative-stochastic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "For temperature>0 decoding, sample draft tokens at the target "
+            "temperature and verify with lossless speculative accept/residual "
+            "sampling (default: enabled; MTP draft source only)."
         ),
     )
     parser.add_argument(
@@ -237,7 +257,7 @@ def main(argv=None):
     use_mtp = bool(args.mtp) and model_has_mtp(model_path)
     if draft_model is None and speculative_tokens == 0:
         if use_mtp:
-            speculative_tokens = 4
+            speculative_tokens = 6
         elif getattr(args, "auto_draft_model", True):
             model_norm = os.path.normpath(model_path)
             base_name = os.path.basename(model_norm)
@@ -295,6 +315,8 @@ def main(argv=None):
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,
         speculative_max_batch=args.speculative_max_batch,
+        speculative_adaptive=args.speculative_adaptive,
+        speculative_stochastic=args.speculative_stochastic,
         use_mtp=use_mtp,
     )
     print(

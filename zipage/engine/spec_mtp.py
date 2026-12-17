@@ -16,9 +16,14 @@ import glob
 import time
 
 import torch
+import triton
 from safetensors import safe_open
 
 from zipage.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm
+from zipage.kernel.sampling import (
+    _sample_partial_kernel_seedptr,
+    _sample_reduce_kernel,
+)
 from zipage.utils.context import reset_context, set_context
 
 
@@ -46,6 +51,10 @@ class MtpRunner:
         self.embed = target_model.model.embed_tokens
         self.lm_head = target_model.lm_head
         self.rotary = target_model.model.rotary_emb
+        self.vocab_size = int(
+            getattr(self.hf_config, "vocab_size", 0)
+            or self.lm_head.weight.shape[0]
+        )
 
         t0 = time.perf_counter()
         print(f"[zipage] loading built-in MTP head from {model_path} ...", flush=True)
@@ -131,6 +140,40 @@ class MtpRunner:
             device="cpu",
             pin_memory=True,
         )
+        self._draft_logits = torch.zeros(
+            (self.max_T, self.max_batch, self.vocab_size),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self._draft_temps = torch.zeros(
+            self.max_batch, dtype=torch.float32, device=self.device
+        )
+        self._draft_temps_full = torch.ones(
+            self.max_T * self.max_batch,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self._draft_seed = torch.zeros(
+            (1,), dtype=torch.int32, device=self.device
+        )
+        self._sample_num_blocks = (self.vocab_size + 4095) // 4096
+        self._sample_block_n = triton.next_power_of_2(
+            max(self._sample_num_blocks, 1)
+        )
+        self._sample_part_val = torch.empty(
+            (self.max_batch, self._sample_num_blocks),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self._sample_part_idx = torch.empty(
+            (self.max_batch, self._sample_num_blocks),
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._sample_out = torch.empty(
+            self.max_batch, dtype=torch.int64, device=self.device
+        )
+        self._seed_counter = 12345
         self._host = dict(
             token=torch.zeros(
                 self.max_batch, dtype=torch.int64, device="cpu", pin_memory=True
@@ -163,6 +206,16 @@ class MtpRunner:
                 device="cpu",
                 pin_memory=True,
             ),
+            temps=torch.zeros(
+                self.max_batch, dtype=torch.float32, device="cpu", pin_memory=True
+            ),
+            temps_full=torch.ones(
+                self.max_T * self.max_batch,
+                dtype=torch.float32,
+                device="cpu",
+                pin_memory=True,
+            ),
+            seed=torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
         )
 
         # Batched single-entry append graph buffers (no lm_head).
@@ -428,9 +481,29 @@ class MtpRunner:
                 final, _ = self.norm(hid, res)
                 self._hidden_buf[:bs].copy_(final)
                 logits = self.target_model.compute_logits(final)
-                tok = torch.argmax(logits, dim=-1).to(torch.int64)
-                self._draft_tokens_gpu[:bs, j].copy_(tok)
-                self._token_buf[:bs].copy_(tok)
+                self._draft_logits[j, :bs].copy_(logits)
+                _sample_partial_kernel_seedptr[
+                    (bs, self._sample_num_blocks)
+                ](
+                    logits,
+                    self._draft_temps[:bs],
+                    self._draft_seed,
+                    self._sample_part_val[:bs],
+                    self._sample_part_idx[:bs],
+                    self.vocab_size,
+                    BLOCK=4096,
+                    num_warps=8,
+                )
+                _sample_reduce_kernel[(bs,)](
+                    self._sample_part_val[:bs],
+                    self._sample_part_idx[:bs],
+                    self._sample_out[:bs],
+                    NUM_BLOCKS=self._sample_num_blocks,
+                    BLOCK_N=self._sample_block_n,
+                    num_warps=4,
+                )
+                self._draft_tokens_gpu[:bs, j].copy_(self._sample_out[:bs])
+                self._token_buf[:bs].copy_(self._sample_out[:bs])
 
         torch.cuda.synchronize()
         stream.wait_stream(torch.cuda.current_stream())
@@ -670,7 +743,7 @@ class MtpRunner:
                 state.last_hidden.copy_(hidden_row.to(self.dtype))
 
     @torch.inference_mode()
-    def draft_async_batch(self, seqs, k: int):
+    def draft_async_batch(self, seqs, k: int, greedy_draft: bool = True):
         """Launch the batched draft graph without synchronizing.
 
         Returns ``(gpu_tokens, host_tokens)`` with shape [B, max_T]; the first
@@ -696,6 +769,13 @@ class MtpRunner:
         host = self._host
         for i, seq in enumerate(seqs):
             host["token"][i] = int(seq.last_token)
+            host["temps"][i] = (
+                0.0 if greedy_draft else float(seq.temperature)
+            )
+        for i in range(self.max_batch):
+            t = float(host["temps"][i]) if i < B else 1.0
+            for j in range(self.max_T):
+                host["temps_full"][j * self.max_batch + i] = t
         for i, (state, base) in enumerate(states):
             row = host["block_tables"][i]
             row.fill_(-1)
@@ -708,7 +788,16 @@ class MtpRunner:
                 host["positions"][j, i] = logical
                 host["lens"][j, i] = logical + 1
             self._hidden_buf[i].copy_(state.last_hidden.to(self._hidden_buf.dtype))
+        self._seed_counter = (
+            self._seed_counter * 1103515245 + 12345
+        ) & 0x7FFFFFFF
+        host["seed"][0] = self._seed_counter
         self._token_buf[:B].copy_(host["token"][:B], non_blocking=True)
+        self._draft_temps[:B].copy_(host["temps"][:B], non_blocking=True)
+        self._draft_temps_full.copy_(
+            host["temps_full"], non_blocking=True
+        )
+        self._draft_seed.copy_(host["seed"], non_blocking=True)
         self._slots.copy_(host["slots"], non_blocking=True)
         self._positions.copy_(host["positions"], non_blocking=True)
         self._lens.copy_(host["lens"], non_blocking=True)

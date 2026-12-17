@@ -1,4 +1,6 @@
+import math
 import pickle
+import random
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -23,6 +25,7 @@ from zipage.kernel.attn_score_cache import (
     attn_score_rows_apply,
     read_attn_scores,
 )
+from zipage.kernel.spec_sample import spec_verify_sample
 from zipage.kernel.raw_redudancy_score import raw_redudancy_score
 from zipage.kernel.lightning_redudancy_score import lightning_redudancy_score
 from zipage.kernel.global_score import global_score
@@ -50,6 +53,11 @@ class ModelRunner:
     _slot_commit_dst_cache = None
     _slot_commit_src_cache = None
     _slot_synced_rids = None
+    _spec_surv = None
+    _spec_last_k = 0
+    _spec_steps = 0
+    _spec_ws = None
+    _spec_rng = None
     _in_warmup = False
     _last_prefill_meta = None
     _last_decode_meta = None
@@ -102,6 +110,11 @@ class ModelRunner:
         self._slot_commit_dst_cache = {}
         self._slot_commit_src_cache = {}
         self._slot_synced_rids = None
+        self._spec_surv = None
+        self._spec_last_k = 0
+        self._spec_steps = 0
+        self._spec_ws = None
+        self._spec_rng = random.Random(20261217)
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -1665,6 +1678,49 @@ class ModelRunner:
             q_capture=verify_q,
         )
         self._verify_host = None
+        if self.mtp_runner is not None:
+            vocab = int(logits.shape[1])
+            rows_max = int(logits.shape[0])
+            nblk = (vocab + 4095) // 4096
+            mtp = self.mtp_runner
+            draft_rows = max(mtp.max_T * mtp.max_batch, 1)
+            self._spec_ws = {
+                "p_lse": torch.empty(rows_max, dtype=torch.float32, device=device),
+                "q_lse": torch.empty(draft_rows, dtype=torch.float32, device=device),
+                "p_part_max": torch.empty(
+                    (rows_max, nblk), dtype=torch.float32, device=device
+                ),
+                "p_part_sum": torch.empty(
+                    (rows_max, nblk), dtype=torch.float32, device=device
+                ),
+                "q_part_max": torch.empty(
+                    (draft_rows, nblk), dtype=torch.float32, device=device
+                ),
+                "q_part_sum": torch.empty(
+                    (draft_rows, nblk), dtype=torch.float32, device=device
+                ),
+                "draft_temps_full": mtp._draft_temps_full,
+                "ratio": torch.empty(rows_max, dtype=torch.float32, device=device),
+                "ratio_host": torch.empty(
+                    rows_max,
+                    dtype=torch.float32,
+                    device="cpu",
+                    pin_memory=True,
+                ),
+                "resid": torch.empty(rows_max, dtype=torch.int64, device=device),
+                "resid_host": torch.empty(
+                    rows_max,
+                    dtype=torch.int64,
+                    device="cpu",
+                    pin_memory=True,
+                ),
+                "r_part_val": torch.empty(
+                    (rows_max, nblk), dtype=torch.float32, device=device
+                ),
+                "r_part_idx": torch.empty(
+                    (rows_max, nblk), dtype=torch.int64, device=device
+                ),
+            }
         batch_note = (
             f", batch up to {max_spec_bs}" if max_spec_bs > 1 else ""
         )
@@ -1761,6 +1817,75 @@ class ModelRunner:
         # No host sync here: compress_stream waits on run_stream before reading
         # the accumulated scores.
 
+    def _next_stochastic_seed(self) -> int:
+        state = getattr(self, "_stoch_seed_state", 2463534242)
+        state = (state * 1664525 + 1013904223) & 0x7FFFFFFF
+        self._stoch_seed_state = state
+        return state
+
+    def _choose_spec_k(self, max_allowed: int) -> int:
+        """Choose draft length maximizing expected tokens / step cost.
+
+        Uses an EWMA of per-position acceptance survival probabilities and a
+        simple cost model (verify cost + per-draft-token cost).
+        """
+        if max_allowed <= 1:
+            return max_allowed
+        if self.mtp_runner is None or not getattr(
+            self.config, "speculative_adaptive", True
+        ):
+            return max_allowed
+        cfg_max = max(int(self.config.speculative_tokens), max_allowed)
+        if self._spec_surv is None or len(self._spec_surv) <= cfg_max:
+            self._spec_surv = [0.85] * (cfg_max + 1)
+            self._spec_surv[0] = 1.0
+        surv = self._spec_surv
+
+        def est(j: int) -> float:
+            if j <= self._spec_last_k:
+                return max(0.0, min(1.0, surv[j]))
+            last = self._spec_last_k
+            if last <= 0:
+                return 0.8
+            p_last = surv[last]
+            p_prev = surv[last - 1] if last >= 1 else 1.0
+            ratio = p_last / max(p_prev, 1e-4)
+            ratio = min(max(ratio, 0.0), 1.0)
+            return max(0.0, min(1.0, p_last * (ratio ** (j - last))))
+
+        best_k = 1
+        best_score = -1.0
+        tok = 1.0
+        for cand in range(1, max_allowed + 1):
+            tok += est(cand)
+            score = tok / (1.0 + 0.16 * cand)
+            if score > best_score:
+                best_score = score
+                best_k = cand
+        if best_k < max_allowed and self._spec_steps % 16 == 15:
+            best_k += 1
+        return best_k
+
+    def _update_spec_acceptance(self, k: int, accepted_list: list[int]) -> None:
+        if self.mtp_runner is None or not accepted_list:
+            return
+        if self._spec_surv is None:
+            self._spec_surv = [0.85] * (int(self.config.speculative_tokens) + 1)
+            self._spec_surv[0] = 1.0
+        surv = self._spec_surv
+        if len(surv) <= k:
+            surv.extend([0.85] * (k + 1 - len(surv)))
+        B = len(accepted_list)
+        prev_last = self._spec_last_k
+        for j in range(1, k + 1):
+            obs = sum(1 for a in accepted_list if a >= j) / B
+            if j > prev_last:
+                surv[j] = obs
+            else:
+                surv[j] = 0.5 * surv[j] + 0.5 * obs
+        self._spec_last_k = k
+        self._spec_steps += 1
+
     @torch.inference_mode()
     def spec_decode_batch(self, seqs: list[Sequence], max_k: int):
         with torch.cuda.stream(self.run_stream):
@@ -1799,9 +1924,10 @@ class ModelRunner:
                 - seq.kv_len
             )
             caps.append(cap)
-        k = min(int(max_k), max_draft, min(caps) - 1)
-        if k < 1:
+        max_allowed = min(int(max_k), max_draft, min(caps) - 1)
+        if max_allowed < 1:
             return None
+        k = self._choose_spec_k(max_allowed)
         T = k + 1
         if T > max_T or (B, T) not in graphs:
             return None
@@ -1809,8 +1935,15 @@ class ModelRunner:
         draft_gpu = None
         draft_host = None
         draft_tokens_batch = None
+        use_stochastic = (
+            self.mtp_runner is not None
+            and getattr(self.config, "speculative_stochastic", True)
+            and all(float(getattr(seq, "temperature", 0.0)) > 1e-8 for seq in seqs)
+        )
         if self.mtp_runner is not None:
-            res = self.mtp_runner.draft_async_batch(seqs, k)
+            res = self.mtp_runner.draft_async_batch(
+                seqs, k, greedy_draft=not use_stochastic
+            )
             if res is None:
                 return None
             draft_gpu, draft_host = res
@@ -1906,6 +2039,24 @@ class ModelRunner:
                     True,
                 )
         graphs[(B, T)].replay()
+        if use_stochastic:
+            mtp = self.mtp_runner
+            ws = self._spec_ws
+            ratio_g, resid_g = spec_verify_sample(
+                vv["logits"][:rows],
+                vv["temperatures"][:rows],
+                mtp._draft_logits.view(-1, mtp.vocab_size),
+                mtp._draft_temps,
+                mtp._draft_tokens_gpu,
+                B,
+                k,
+                T,
+                mtp.max_batch,
+                ws,
+                seed=self._next_stochastic_seed(),
+            )
+            ws["ratio_host"][: B * k].copy_(ratio_g, non_blocking=True)
+            ws["resid_host"][: B * k].copy_(resid_g, non_blocking=True)
         y_flat = self.sampler(
             vv["logits"][:rows], vv["temperatures"][:rows], None
         ).tolist()
@@ -1913,6 +2064,12 @@ class ModelRunner:
             draft_tokens_batch = [
                 draft_host[i, :k].tolist() for i in range(B)
             ]
+        ratio_list = None
+        resid_list = None
+        if use_stochastic:
+            ws = self._spec_ws
+            ratio_list = ws["ratio_host"][: B * k].tolist()
+            resid_list = ws["resid_host"][: B * k].tolist()
 
         kept_batch = []
         accepted_list = []
@@ -1921,12 +2078,30 @@ class ModelRunner:
             yi = y_flat[i * T : i * T + T]
             drafts = draft_tokens_batch[i]
             accepted = 0
-            while accepted < k and yi[accepted] == drafts[accepted]:
-                accepted += 1
-            if accepted == k:
-                cand = list(drafts) + [int(yi[k])]
+            if use_stochastic:
+                rng = self._spec_rng
+                vocab = int(vv["logits"].shape[1])
+                for j in range(k):
+                    lr = ratio_list[i * k + j]
+                    u = rng.random()
+                    if math.log(u) < min(0.0, lr):
+                        accepted += 1
+                    else:
+                        break
+                if accepted == k:
+                    cand = list(drafts) + [int(yi[k])]
+                else:
+                    res_tok = int(resid_list[i * k + accepted])
+                    if res_tok >= vocab or res_tok < 0:
+                        res_tok = int(yi[accepted])
+                    cand = list(drafts[:accepted]) + [res_tok]
             else:
-                cand = list(drafts[:accepted]) + [int(yi[accepted])]
+                while accepted < k and yi[accepted] == drafts[accepted]:
+                    accepted += 1
+                if accepted == k:
+                    cand = list(drafts) + [int(yi[k])]
+                else:
+                    cand = list(drafts[:accepted]) + [int(yi[accepted])]
             remaining = seq.max_tokens - seq.num_completion_tokens
             if remaining <= 0:
                 return None
@@ -1944,6 +2119,8 @@ class ModelRunner:
                 return None
             kept_batch.append(kept)
             accepted_list.append(accepted)
+        if self.mtp_runner is not None:
+            self._update_spec_acceptance(k, accepted_list)
         ps = [len(k) for k in kept_batch]
 
         if self._linear_state_modules:

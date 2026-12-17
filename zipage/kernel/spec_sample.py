@@ -1,0 +1,266 @@
+"""GPU helpers for lossless stochastic speculative sampling.
+
+When the target decodes with temperature > 0, draft tokens are sampled from
+the MTP distribution at the same temperature and verified with standard
+speculative-sampling accept/residual rules:
+
+  accept x ~ q with probability min(1, p(x)/q(x));
+  on rejection sample from normalized max(0, p - q).
+
+All large-vocab operations stay on GPU; only tiny per-position scalars/tokens
+are copied to host.
+"""
+
+import triton
+import triton.language as tl
+import torch
+
+from zipage.kernel.sampling import _sample_reduce_kernel
+
+
+@triton.jit
+def _lse_partial_kernel(
+    logits_ptr,
+    temps_ptr,
+    part_max_ptr,
+    part_sum_ptr,
+    V,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < V
+    temp = tl.load(temps_ptr + row).to(tl.float32)
+    inv_t = 1.0 / tl.maximum(temp, 1e-8)
+    x = tl.load(
+        logits_ptr + row * V + offs, mask=mask, other=-float("inf")
+    ).to(tl.float32)
+    x = x * inv_t
+    m = tl.max(x, axis=0)
+    s = tl.sum(tl.exp(x - m), axis=0)
+    nblk = tl.num_programs(1)
+    tl.store(part_max_ptr + row * nblk + blk, m)
+    tl.store(part_sum_ptr + row * nblk + blk, s)
+
+
+@triton.jit
+def _lse_reduce_kernel(
+    part_max_ptr,
+    part_sum_ptr,
+    out_lse_ptr,
+    NUM_BLOCKS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_N)
+    mask = offs < NUM_BLOCKS
+    maxs = tl.load(part_max_ptr + row * NUM_BLOCKS + offs, mask=mask, other=-float("inf"))
+    sums = tl.load(part_sum_ptr + row * NUM_BLOCKS + offs, mask=mask, other=0.0)
+    m = tl.max(maxs, axis=0)
+    total = tl.sum(sums * tl.exp(maxs - m), axis=0)
+    tl.store(out_lse_ptr + row, m + tl.log(tl.maximum(total, 1e-30)))
+
+
+@triton.jit
+def _spec_ratio_kernel(
+    t_logits_ptr,
+    d_logits_ptr,
+    p_lse_ptr,
+    q_lse_ptr,
+    p_temps_ptr,
+    q_temps_ptr,
+    draft_tokens_ptr,
+    ratio_ptr,
+    T,
+    k,
+    max_batch,
+    max_T,
+    V,
+):
+    i = tl.program_id(0)
+    j = tl.program_id(1)
+    tok = tl.load(draft_tokens_ptr + i * max_T + j)
+    p_row = i * T + j
+    q_row = j * max_batch + i
+    pt = tl.load(p_temps_ptr + p_row).to(tl.float32)
+    qt = tl.load(q_temps_ptr + i).to(tl.float32)
+    lp = tl.load(t_logits_ptr + p_row * V + tok).to(tl.float32) / tl.maximum(pt, 1e-8)
+    lp = lp - tl.load(p_lse_ptr + p_row)
+    lq = tl.load(d_logits_ptr + q_row * V + tok).to(tl.float32) / tl.maximum(qt, 1e-8)
+    lq = lq - tl.load(q_lse_ptr + q_row)
+    tl.store(ratio_ptr + i * k + j, lp - lq)
+
+
+@triton.jit
+def _resid_partial_kernel(
+    t_logits_ptr,
+    d_logits_ptr,
+    p_lse_ptr,
+    q_lse_ptr,
+    p_temps_ptr,
+    q_temps_ptr,
+    part_val_ptr,
+    part_idx_ptr,
+    T,
+    k,
+    max_batch,
+    V,
+    seed,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blk = tl.program_id(1)
+    i = row // k
+    j = row % k
+    p_row = i * T + j
+    q_row = j * max_batch + i
+    pt = tl.load(p_temps_ptr + p_row).to(tl.float32)
+    qt = tl.load(q_temps_ptr + i).to(tl.float32)
+    inv_tp = 1.0 / tl.maximum(pt, 1e-8)
+    inv_tq = 1.0 / tl.maximum(qt, 1e-8)
+    lse_p = tl.load(p_lse_ptr + p_row)
+    lse_q = tl.load(q_lse_ptr + q_row)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < V
+    pv = tl.load(
+        t_logits_ptr + p_row * V + offs, mask=mask, other=-float("inf")
+    ).to(tl.float32)
+    qv = tl.load(
+        d_logits_ptr + q_row * V + offs, mask=mask, other=-float("inf")
+    ).to(tl.float32)
+    p = tl.exp(pv * inv_tp - lse_p)
+    q = tl.exp(qv * inv_tq - lse_q)
+    diff = p - q
+    u = tl.rand(seed, row * V + offs)
+    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
+    gumbel = -tl.log(-tl.log(u))
+    score = tl.where(diff > 0.0, tl.log(tl.maximum(diff, 1e-38)) + gumbel, -float("inf"))
+    score = tl.where(mask, score, -float("inf"))
+    max_val = tl.max(score, axis=0)
+    is_max = score == max_val
+    local = tl.min(tl.where(is_max, offs, V), axis=0)
+    nblk = tl.num_programs(1)
+    tl.store(part_val_ptr + row * nblk + blk, max_val)
+    tl.store(part_idx_ptr + row * nblk + blk, local.to(tl.int64))
+
+
+def _lse_rows(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    out_lse: torch.Tensor,
+    part_max: torch.Tensor,
+    part_sum: torch.Tensor,
+    rows: int,
+):
+    num_blocks = part_max.shape[1]
+    logits_2d = logits.view(-1, logits.shape[-1])
+    _lse_partial_kernel[(rows, num_blocks)](
+        logits_2d,
+        temps,
+        part_max,
+        part_sum,
+        logits_2d.shape[1],
+        BLOCK=4096,
+        num_warps=8,
+    )
+    block_n = triton.next_power_of_2(max(num_blocks, 1))
+    _lse_reduce_kernel[(rows,)](
+        part_max,
+        part_sum,
+        out_lse,
+        NUM_BLOCKS=num_blocks,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+
+
+def spec_verify_sample(
+    target_logits: torch.Tensor,
+    target_temps: torch.Tensor,
+    draft_logits: torch.Tensor,
+    draft_temps: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    B: int,
+    k: int,
+    T: int,
+    max_batch: int,
+    ws: dict,
+    seed: int,
+):
+    """Compute per-position log(p(draft)/q(draft)) and residual tokens.
+
+    target_logits: [B*T, V]; target_temps: [B*T] (row temperature);
+    draft_logits: [max_T*max_batch, V] (step-major); draft_temps: [max_batch];
+    draft_tokens: [max_batch, max_T].  Returns sliced GPU tensors
+    ``(ratio_gpu[:B*k], resid_gpu[:B*k])``.
+    """
+    V = target_logits.shape[1]
+    rows_t = B * T
+    rows_d = k * max_batch
+    max_T = draft_logits.shape[0] // max_batch
+    _lse_rows(
+        target_logits[:rows_t],
+        target_temps[:rows_t],
+        ws["p_lse"],
+        ws["p_part_max"],
+        ws["p_part_sum"],
+        rows_t,
+    )
+    _lse_rows(
+        draft_logits,
+        ws["draft_temps_full"][:rows_d],
+        ws["q_lse"],
+        ws["q_part_max"],
+        ws["q_part_sum"],
+        rows_d,
+    )
+    ratio = ws["ratio"]
+    _spec_ratio_kernel[(B, k)](
+        target_logits,
+        draft_logits,
+        ws["p_lse"],
+        ws["q_lse"],
+        target_temps,
+        draft_temps,
+        draft_tokens,
+        ratio,
+        T,
+        k,
+        max_batch,
+        max_T,
+        V,
+        num_warps=1,
+    )
+    rows_r = B * k
+    r_val = ws["r_part_val"]
+    r_idx = ws["r_part_idx"]
+    num_blocks = r_val.shape[1]
+    _resid_partial_kernel[(rows_r, num_blocks)](
+        target_logits,
+        draft_logits,
+        ws["p_lse"],
+        ws["q_lse"],
+        target_temps,
+        draft_temps,
+        r_val,
+        r_idx,
+        T,
+        k,
+        max_batch,
+        V,
+        seed,
+        BLOCK=4096,
+        num_warps=8,
+    )
+    resid = ws["resid"]
+    block_n = triton.next_power_of_2(max(num_blocks, 1))
+    _sample_reduce_kernel[(rows_r,)](
+        r_val,
+        r_idx,
+        resid,
+        NUM_BLOCKS=num_blocks,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return ratio[:rows_r], resid[:rows_r]
