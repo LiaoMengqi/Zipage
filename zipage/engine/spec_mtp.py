@@ -111,6 +111,9 @@ class MtpRunner:
         self._draft_tokens_gpu = torch.zeros(
             self.max_T, dtype=torch.int64, device=self.device
         )
+        self._draft_host = torch.zeros(
+            self.max_T, dtype=torch.int64, device="cpu", pin_memory=True
+        )
         self._host = dict(
             token=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
             slots=torch.zeros(self.max_T, dtype=torch.int32, device="cpu", pin_memory=True),
@@ -131,6 +134,15 @@ class MtpRunner:
             (1, self.max_pages_width), -1, dtype=torch.int32, device=self.device
         )
         self._app_host = dict(
+            token=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
+            slot=torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
+            pos=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
+            length=torch.ones(1, dtype=torch.int32, device="cpu", pin_memory=True),
+            block_tables=torch.full(
+                (1, self.max_pages_width), -1, dtype=torch.int32, device="cpu", pin_memory=True
+            ),
+        )
+        self._app_host_async = dict(
             token=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
             slot=torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
             pos=torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True),
@@ -371,19 +383,20 @@ class MtpRunner:
         token_id: int,
         logical_slot: int,
         context_len_after: int,
+        non_blocking: bool = False,
     ) -> bool:
         slot, _ = self._physical_slot(state, logical_slot)
-        host = self._app_host
+        host = self._app_host_async if non_blocking else self._app_host
         host["token"][0] = int(token_id)
         host["slot"][0] = slot
         host["pos"][0] = logical_slot
         host["length"][0] = context_len_after
         self._fill_block_table(state, host["block_tables"])
-        self._app_token.copy_(host["token"])
-        self._app_slot.copy_(host["slot"])
-        self._app_pos.copy_(host["pos"])
-        self._app_len.copy_(host["length"])
-        self._app_bt.copy_(host["block_tables"])
+        self._app_token.copy_(host["token"], non_blocking=non_blocking)
+        self._app_slot.copy_(host["slot"], non_blocking=non_blocking)
+        self._app_pos.copy_(host["pos"], non_blocking=non_blocking)
+        self._app_len.copy_(host["length"], non_blocking=non_blocking)
+        self._app_bt.copy_(host["block_tables"], non_blocking=non_blocking)
         self._app_hidden[0].copy_(hidden_prev.to(self._app_hidden.dtype))
         self._append_graph.replay()
         return True
@@ -394,6 +407,7 @@ class MtpRunner:
         hidden_prev: torch.Tensor,
         token_id: int,
         logical_slot: int,
+        non_blocking: bool = False,
     ) -> bool:
         if not state.valid:
             return False
@@ -401,7 +415,12 @@ class MtpRunner:
             state.valid = False
             return False
         return self._run_append(
-            state, hidden_prev, token_id, logical_slot, logical_slot + 1
+            state,
+            hidden_prev,
+            token_id,
+            logical_slot,
+            logical_slot + 1,
+            non_blocking=non_blocking,
         )
 
     @torch.inference_mode()
@@ -535,7 +554,15 @@ class MtpRunner:
             state.last_hidden.copy_(hidden_rows[i].to(self.dtype))
 
     @torch.inference_mode()
-    def draft(self, seq, k: int):
+    def draft_async(self, seq, k: int):
+        """Launch the draft graph without synchronizing.
+
+        Returns ``(gpu_tokens, host_tokens)``: the first ``k`` draft tokens on
+        GPU (ready to feed the verify graph directly) and a pinned host copy
+        filled asynchronously on the same stream.  The caller must synchronize
+        the stream (e.g. via the verify sampler readback) before reading
+        ``host_tokens``.
+        """
         state = self.states.get(seq.request_id)
         if state is None or not state.valid:
             return None
@@ -562,7 +589,19 @@ class MtpRunner:
         self._lens.copy_(host["lens"], non_blocking=True)
         self._block_tables.copy_(host["block_tables"], non_blocking=True)
         self._draft_graphs[k].replay()
-        return self._draft_tokens_gpu[:k].to("cpu").tolist()
+        draft_gpu = self._draft_tokens_gpu[:k]
+        draft_host = self._draft_host[:k]
+        draft_host.copy_(draft_gpu, non_blocking=True)
+        return draft_gpu, draft_host
+
+    @torch.inference_mode()
+    def draft(self, seq, k: int):
+        res = self.draft_async(seq, k)
+        if res is None:
+            return None
+        _, draft_host = res
+        torch.cuda.current_stream().synchronize()
+        return draft_host.tolist()
 
     @torch.inference_mode()
     def commit(
@@ -589,6 +628,7 @@ class MtpRunner:
                 target_hidden_rows[k - 1].to(self.dtype),
                 int(draft_tokens[k - 1]),
                 logical,
+                non_blocking=True,
             ):
                 return
             state.ctx_len = base + k + 1

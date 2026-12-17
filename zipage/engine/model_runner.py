@@ -1558,20 +1558,38 @@ class ModelRunner:
         if k < 1:
             return None
         draft_tokens = None
+        draft_gpu = None
+        draft_host = None
+        T = k + 1
+        if T > max_T or T > cap or T not in graphs:
+            return None
         if self.mtp_runner is not None:
-            draft_tokens = self.mtp_runner.draft(seq, k)
+            # Launch the MTP draft graph asynchronously, then stage the
+            # verify inputs while the GPU drafts to hide host overhead.
+            res = self.mtp_runner.draft_async(seq, k)
+            if res is None:
+                return None
+            draft_gpu, draft_host = res
         elif self.draft_runner is not None:
             draft_tokens = self.draft_runner.draft(seq, k)
+            if not draft_tokens:
+                return None
+            if len(draft_tokens) > k:
+                draft_tokens = draft_tokens[:k]
+            k = len(draft_tokens)
+            T = k + 1
+            if k < 1 or T > max_T or T > cap or T not in graphs:
+                return None
         else:
             draft_tokens = self._ngram_draft(seq, k)
-        if not draft_tokens:
-            return None
-        if len(draft_tokens) > k:
-            draft_tokens = draft_tokens[:k]
-        k = len(draft_tokens)
-        T = k + 1
-        if k < 1 or T > max_T or T > cap or T not in graphs:
-            return None
+            if not draft_tokens:
+                return None
+            if len(draft_tokens) > k:
+                draft_tokens = draft_tokens[:k]
+            k = len(draft_tokens)
+            T = k + 1
+            if k < 1 or T > max_T or T > cap or T not in graphs:
+                return None
         vv = self._verify_vars
         self._ensure_verify_host()
         host = self._verify_host
@@ -1579,8 +1597,9 @@ class ModelRunner:
         kv0 = seq.kv_len
         position0 = old_len - 1
         host["input_ids"][0] = seq.last_token
-        for j in range(1, T):
-            host["input_ids"][j] = draft_tokens[j - 1]
+        if draft_gpu is None:
+            for j in range(1, T):
+                host["input_ids"][j] = draft_tokens[j - 1]
         for j in range(T):
             logical = kv0 + j
             block_idx = logical // self.block_size
@@ -1604,7 +1623,11 @@ class ModelRunner:
         bt[0].zero_()
         for j, page in enumerate(seq.block_table):
             bt[0, j] = page
-        vv["input_ids"][:T].copy_(host["input_ids"][:T], non_blocking=True)
+        if draft_gpu is not None:
+            vv["input_ids"][:1].copy_(host["input_ids"][:1], non_blocking=True)
+            vv["input_ids"][1:T].copy_(draft_gpu, non_blocking=True)
+        else:
+            vv["input_ids"][:T].copy_(host["input_ids"][:T], non_blocking=True)
         vv["positions"][:T].copy_(host["positions"][:T], non_blocking=True)
         vv["slot_mapping"][:T].copy_(host["slot_mapping"][:T], non_blocking=True)
         vv["query_slot_mapping"][:T].copy_(
@@ -1618,6 +1641,10 @@ class ModelRunner:
         self._graph_copy_states([real_id], [slot_id], True)
         graphs[T].replay()
         y = self.sampler(vv["logits"][:T], vv["temperatures"][:T], None).tolist()
+        if draft_host is not None:
+            # The sampler readback synchronized the stream, so the pinned
+            # draft-token copy enqueued before the verify graph is ready.
+            draft_tokens = draft_host.tolist()
         accepted = 0
         while accepted < k and y[accepted] == draft_tokens[accepted]:
             accepted += 1
