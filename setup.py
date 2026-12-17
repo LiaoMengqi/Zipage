@@ -13,6 +13,8 @@ setup(
     name="zipage",
     version="0.1.0",
     description="Zipage: Maintain High Request Concurrency for LLM Reasoning through Compressed PagedAttention",
+    author="LiaoMengqi",
+    url="https://github.com/LiaoMengqi/Zipage",
     packages=all_packages,
     package_dir=package_dir,
     package_data={

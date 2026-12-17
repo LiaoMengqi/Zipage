@@ -204,8 +204,6 @@ publish/
 *.pubxml
 *.publishproj
 
-# Microsoft Azure Web App publish settings. Comment the next line if you want to
-# checkin your Azure Web App publish settings, but sensitive information contained
 # in these scripts will be unencrypted
 PublishScripts/
 
@@ -223,11 +221,9 @@ PublishScripts/
 *.nuget.props
 *.nuget.targets
 
-# Microsoft Azure Build Output
 csx/
 *.build.csdef
 
-# Microsoft Azure Emulator
 ecf/
 rcf/
 
@@ -292,7 +288,6 @@ ServiceFabricBackup/
 *- [Bb]ackup ([0-9]).rdl
 *- [Bb]ackup ([0-9][0-9]).rdl
 
-# Microsoft Fakes
 FakesAssemblies/
 
 # GhostDoc plugin setting file
@@ -363,7 +358,6 @@ paket-files/
 # OpenCover UI analysis results
 OpenCover/
 
-# Azure Stream Analytics local run output
 ASALocalRun/
 
 # MSBuild Binary and Structured Log
