@@ -35,6 +35,9 @@ class Sequence:
         # prefix cache while each request keeps private attention-score slots.
         self.score_block_table = []
         self.block_hashes = []
+        # Incremental cursor: blocks below this index already attempted their
+        # prefix-hash publication (or were supplied by a prefix-cache hit).
+        self.committed_blocks = 0
         self.new_block_table = []
         self.block_to_release = []
         self.require_compress = False
@@ -127,6 +130,7 @@ class Sequence:
         self.prefix_cache_len = 0
         self._prefix_cache_pending = False
         self._turn_prefill_tokens = 0
+        self.committed_blocks = 0
 
     def __getstate__(self):
         # Keep the full sequence contract (request_id, score slots, mixed

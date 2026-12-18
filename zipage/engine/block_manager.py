@@ -227,6 +227,12 @@ class BlockManager:
             seq.kv_len += self.block_size
             seq.prefill_pos += self.block_size
             seq.num_cached_tokens = seq.kv_len
+        # Shared prefix blocks already have valid chain hashes.  Do not make
+        # the next postprocess walk them again.
+        seq.committed_blocks = max(
+            int(getattr(seq, "committed_blocks", 0) or 0),
+            len(seq.block_table),
+        )
 
     def ensure_prefill_blocks(self, seq: Sequence, target_kv_len: int) -> bool:
         """Incrementally allocate blocks needed for target_kv_len cached tokens."""
@@ -255,6 +261,7 @@ class BlockManager:
         seq.prefill_pos = 0
         seq.prefill_chunk_len = 0
         seq.prefilled = False
+        seq.committed_blocks = 0
         seq.block_table.clear()
         seq.block_hashes.clear()
 
@@ -350,17 +357,32 @@ class BlockManager:
         """
         if not self.enable_prefix_cache or seq.compressed:
             return
+        if seq.session_id is not None:
+            return
+        cursor = int(getattr(seq, "committed_blocks", 0) or 0)
         end = min(
             int(seq.kv_len) // self.block_size,
             len(seq.token_ids) // self.block_size,
             len(seq.block_table),
         )
-        for block_idx in range(end):
+        while cursor < end:
             if (
-                block_idx >= len(seq.block_hashes)
-                or seq.block_hashes[block_idx] == -1
+                cursor < len(seq.block_hashes)
+                and seq.block_hashes[cursor] != -1
             ):
-                self._register_block_hash(seq, block_idx)
+                cursor += 1
+                continue
+            self._register_block_hash(seq, cursor)
+            if (
+                cursor < len(seq.block_hashes)
+                and seq.block_hashes[cursor] != -1
+            ):
+                cursor += 1
+            else:
+                # Leave the cursor on the first block that could not be
+                # published yet instead of skipping it forever.
+                break
+        seq.committed_blocks = cursor
 
 
 class BlockPrefixIndex:

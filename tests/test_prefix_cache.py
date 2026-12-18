@@ -423,6 +423,60 @@ def test_prefix_hash_is_published_only_after_kv_block_is_computed():
         Sequence.block_size = old_block_size
 
 
+def test_prefix_hash_commit_uses_incremental_cursor():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        bm = BlockManager(
+            num_blocks=8,
+            block_size=4,
+            max_blocks_per_seq=8,
+            enable_prefix_cache=True,
+            num_score_blocks=8,
+        )
+        seq = Sequence(list(range(20)), sp)
+        assert bm.ensure_prefill_blocks(seq, 20)
+        seq.kv_len = 20
+        calls = []
+        original = bm._register_block_hash
+
+        def tracked(s, idx):
+            calls.append(idx)
+            return original(s, idx)
+
+        bm._register_block_hash = tracked
+        bm.commit_prefix_hashes(seq)
+        assert seq.committed_blocks == 5
+        assert calls == [0, 1, 2, 3, 4]
+        calls.clear()
+
+        # One newly completed block should inspect only that block.
+        for token in (100, 101, 102, 103):
+            seq.append_token(token)
+        assert bm.ensure_prefill_blocks(seq, 24)
+        seq.kv_len = 24
+        bm.commit_prefix_hashes(seq)
+        assert seq.committed_blocks == 6
+        assert calls == [5]
+
+        # Session sequences are excluded before the cursor scan.
+        calls.clear()
+        seq.session_id = "persistent-session"
+        seq.committed_blocks = 0
+        bm.commit_prefix_hashes(seq)
+        assert calls == []
+
+        bm.deallocate(seq)
+        assert seq.committed_blocks == 0
+    finally:
+        Sequence.block_size = old_block_size
+
+
 def test_reused_page_cannot_match_stale_parent_hash():
     from zipage.engine.block_manager import BlockManager
     from zipage.engine.sequence import Sequence

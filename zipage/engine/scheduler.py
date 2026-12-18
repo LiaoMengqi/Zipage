@@ -344,6 +344,7 @@ class Scheduler:
                 seq.kv_len = (len(seq.block_table) - 1) * self.block_size
                 seq.num_cached_tokens = seq.kv_len
                 seq.block_hashes = [-1] * len(seq.block_table)
+                seq.committed_blocks = 0
                 seq.compressed = True
                 seq.require_compress = False
             self.block_manager.commit_prefix_hashes(seq)
