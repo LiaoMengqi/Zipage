@@ -255,6 +255,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Draft model path for speculative decoding",
     )
     parser.add_argument(
+        "--draft-max-context",
+        type=int,
+        default=4096,
+        help="Maximum context length cached by the external draft model",
+    )
+    parser.add_argument(
         "--speculative-tokens",
         type=int,
         default=0,
@@ -456,6 +462,7 @@ def main(argv=None):
         repetition_penalty=args.repetition_penalty,
         fp8_weights=args.fp8_weights,
         draft_model=draft_model,
+        draft_max_context=args.draft_max_context,
         speculative_tokens=speculative_tokens,
         speculative_max_batch=args.speculative_max_batch,
         speculative_adaptive=args.speculative_adaptive,

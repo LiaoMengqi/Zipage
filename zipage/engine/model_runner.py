@@ -681,6 +681,8 @@ class ModelRunner:
             self.block_size,
             num_kv_heads,
             head_dim,
+            dtype=hf_config.dtype,
+            device="cuda",
         )
         self.attn_score_cache = torch.zeros(
             (

@@ -1450,3 +1450,79 @@ def test_disable_speculation_releases_verify_and_draft_resources():
     assert runner._slot_synced_rids is None
     assert runner._spec_ws is None
     assert runner._spec_surv is None
+
+
+def test_draft_init_restores_torch_defaults_after_failure():
+    from zipage.engine.spec_draft import _restore_torch_defaults
+
+    old_dtype = torch.get_default_dtype()
+    old_device = torch.get_default_device()
+
+    class Broken:
+        @_restore_torch_defaults
+        def __init__(self):
+            torch.set_default_dtype(torch.float64)
+            torch.set_default_device("cpu")
+            raise RuntimeError("init failed")
+
+    with pytest.raises(RuntimeError, match="init failed"):
+        Broken()
+    assert torch.get_default_dtype() == old_dtype
+    assert torch.get_default_device() == old_device
+
+
+def test_draft_layer_count_falls_back_for_plain_transformer():
+    from types import SimpleNamespace
+    from zipage.engine.spec_draft import DraftRunner
+
+    assert DraftRunner._kv_layer_count(
+        SimpleNamespace(num_hidden_layers=12)
+    ) == 12
+    assert DraftRunner._kv_layer_count(
+        SimpleNamespace(
+            layer_types=["full_attention", "linear_attention"] * 3
+        )
+    ) == 3
+
+
+def test_draft_context_capacity_is_capped_by_draft_max_context():
+    from types import SimpleNamespace
+    from zipage.engine.spec_draft import DraftRunner
+
+    target = SimpleNamespace(
+        max_model_len=1_000_000,
+        draft_max_context=4096,
+    )
+    assert DraftRunner._draft_max_pages(target, 4, 256) == 19
+    target.draft_max_context = 0
+    assert DraftRunner._draft_max_pages(target, 4, 256) > 1000
+
+
+def test_draft_vocab_mismatch_is_rejected():
+    from types import SimpleNamespace
+    from zipage.engine.spec_draft import DraftRunner
+
+    runner = DraftRunner.__new__(DraftRunner)
+    runner.target_config = SimpleNamespace(
+        hf_config=SimpleNamespace(vocab_size=152064),
+        model=None,
+    )
+    with pytest.raises(ValueError, match="vocab_size mismatch"):
+        runner._validate_vocab_compatibility(
+            "draft", SimpleNamespace(vocab_size=128256)
+        )
+    runner.target_config.hf_config.vocab_size = 128256
+    runner._validate_vocab_compatibility(
+        "draft", SimpleNamespace(vocab_size=128256)
+    )
+
+
+def test_draft_snapshot_handles_empty_linear_state_lists():
+    from zipage.engine.spec_draft import DraftRunner
+
+    runner = DraftRunner.__new__(DraftRunner)
+    runner.snap_rec = []
+    runner.snap_conv = []
+    runner.slot_states = []
+    runner._snapshot(0)
+    runner._restore_snapshot(0)

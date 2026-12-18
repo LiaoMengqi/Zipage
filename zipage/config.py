@@ -187,6 +187,7 @@ class Config:
     # covered by a plain token-id prefix).
     speculative_draft_cjk: int = 8192
     draft_model: str | None = None
+    draft_max_context: int = 4096
     use_mtp: bool = True
     # ReplaySSM: GDN state as checkpoint + bounded ring of recent SSM inputs.
     use_replayssm: bool = True
@@ -263,6 +264,7 @@ class Config:
             raise ValueError(
                 "speculative_tokens must be 0 or between 2 and 16"
             )
+        assert self.draft_max_context >= 1
         assert 1 <= self.speculative_max_batch <= 8
         assert 0 <= self.speculative_draft_vocab
         assert 1 <= self.replayssm_buffer_len <= 64

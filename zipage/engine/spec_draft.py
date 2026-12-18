@@ -12,24 +12,61 @@ from __future__ import annotations
 
 import math
 import time
+import functools
 
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoTokenizer
 
 from zipage.models import AutoModelForCausalLM
 from zipage.utils.context import set_context, reset_context
 from zipage.utils.loader import load_model
 
 
+def _restore_torch_defaults(init):
+    @functools.wraps(init)
+    def wrapped(self, *args, **kwargs):
+        prev_dtype = torch.get_default_dtype()
+        prev_device = torch.get_default_device()
+        try:
+            return init(self, *args, **kwargs)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+            torch.set_default_device(prev_device)
+
+    return wrapped
+
+
 class DraftRunner:
+    @staticmethod
+    def _kv_layer_count(hf_config) -> int:
+        layer_types = getattr(hf_config, "layer_types", None) or []
+        return (
+            sum(1 for t in layer_types if t != "linear_attention")
+            if layer_types
+            else int(hf_config.num_hidden_layers)
+        )
+
+    @staticmethod
+    def _draft_max_pages(target_config, max_T: int, block_size: int) -> int:
+        draft_max_context = int(
+            getattr(target_config, "draft_max_context", 4096) or 0
+        )
+        if draft_max_context <= 0:
+            draft_max_context = int(target_config.max_model_len)
+        draft_capacity = min(
+            int(target_config.max_model_len), draft_max_context
+        )
+        return (
+            draft_capacity + max_T + block_size - 1
+        ) // block_size + 2
+
+    @_restore_torch_defaults
     def __init__(self, model_path: str, target_config):
         self.model_path = model_path
         self.target_config = target_config
         self.block_size = target_config.kvcache_block_size
         self.max_T = max(int(target_config.speculative_tokens), 2)
 
-        prev_dtype = torch.get_default_dtype()
-        prev_device = torch.get_default_device()
         hf_config = AutoConfig.from_pretrained(model_path)
         text_config = getattr(hf_config, "text_config", None)
         if text_config is not None:
@@ -51,6 +88,7 @@ class DraftRunner:
             hf_config.dtype = dtype
         self.hf_config = hf_config
         self.dtype = hf_config.dtype
+        self._validate_vocab_compatibility(model_path, hf_config)
 
         torch.set_default_dtype(self.dtype)
         torch.set_default_device("cuda")
@@ -65,17 +103,14 @@ class DraftRunner:
             flush=True,
         )
 
-        layer_types = getattr(hf_config, "layer_types", None) or []
-        self.num_kv_layers = sum(
-            1 for t in layer_types if t != "linear_attention"
-        )
+        self.num_kv_layers = self._kv_layer_count(hf_config)
         num_kv_heads = hf_config.num_key_value_heads
         head_dim = getattr(hf_config, "head_dim", None) or (
             hf_config.hidden_size // hf_config.num_attention_heads
         )
-        max_pages = (
-            target_config.max_model_len + self.max_T + self.block_size - 1
-        ) // self.block_size + 2
+        max_pages = self._draft_max_pages(
+            target_config, self.max_T, self.block_size
+        )
         self.max_pages = max_pages
         self.kv_cache = torch.empty(
             2,
@@ -169,8 +204,51 @@ class DraftRunner:
         self._last_prefix_len = 0
         self._last_prefix_kv_len = 0
         self._last_k = 0
-        torch.set_default_dtype(prev_dtype)
-        torch.set_default_device(prev_device)
+
+    def _validate_vocab_compatibility(self, model_path, draft_hf_config):
+        target_hf = getattr(self.target_config, "hf_config", None)
+        target_vocab = int(
+            getattr(target_hf, "vocab_size", 0) or 0
+        )
+        draft_vocab = int(
+            getattr(draft_hf_config, "vocab_size", 0) or 0
+        )
+        if target_vocab and draft_vocab and target_vocab != draft_vocab:
+            raise ValueError(
+                "Draft/target vocab_size mismatch: "
+                f"draft={draft_vocab}, target={target_vocab}; "
+                "cross-vocabulary drafting is unsupported"
+            )
+        target_model = getattr(self.target_config, "model", None)
+        if not target_model:
+            return
+        try:
+            target_tokenizer = AutoTokenizer.from_pretrained(target_model)
+            draft_tokenizer = AutoTokenizer.from_pretrained(model_path)
+        except Exception as exc:
+            raise ValueError(
+                "Unable to verify draft/target tokenizer compatibility"
+            ) from exc
+        target_map = target_tokenizer.get_vocab()
+        draft_map = draft_tokenizer.get_vocab()
+        if (
+            target_map != draft_map
+            or target_tokenizer.get_added_vocab()
+            != draft_tokenizer.get_added_vocab()
+        ):
+            raise ValueError(
+                "Draft tokenizer vocabulary does not match target tokenizer; "
+                "cross-vocabulary drafting is unsupported"
+            )
+        for name, mapping, size in (
+            ("target", target_map, target_vocab),
+            ("draft", draft_map, draft_vocab),
+        ):
+            if size and mapping and max(mapping.values()) >= size:
+                raise ValueError(
+                    f"{name} tokenizer contains token ids beyond its "
+                    f"embedding vocab_size={size}"
+                )
 
     def _reset_slot_states(self):
         for state in self.slot_states:
@@ -320,16 +398,20 @@ class DraftRunner:
         rec_src = [state["recurrent"] for state in self.slot_states]
         conv_dst = [buf[step] for buf in self.snap_conv]
         conv_src = [state["conv"] for state in self.slot_states]
-        torch._foreach_copy_(rec_dst, rec_src)
-        torch._foreach_copy_(conv_dst, conv_src)
+        if rec_dst:
+            torch._foreach_copy_(rec_dst, rec_src)
+        if conv_dst:
+            torch._foreach_copy_(conv_dst, conv_src)
 
     def _restore_snapshot(self, step: int):
         rec_dst = [state["recurrent"] for state in self.slot_states]
         rec_src = [buf[step] for buf in self.snap_rec]
         conv_dst = [state["conv"] for state in self.slot_states]
         conv_src = [buf[step] for buf in self.snap_conv]
-        torch._foreach_copy_(rec_dst, rec_src)
-        torch._foreach_copy_(conv_dst, conv_src)
+        if rec_dst:
+            torch._foreach_copy_(rec_dst, rec_src)
+        if conv_dst:
+            torch._foreach_copy_(conv_dst, conv_src)
 
     def _sync_context(self, seq, target_prefix_len: int, extra_tokens: int):
         max_ctx = self.max_pages * self.block_size - extra_tokens
