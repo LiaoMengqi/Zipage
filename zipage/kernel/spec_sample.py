@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 import torch
 
-from zipage.kernel.sampling import _sample_reduce_kernel
+from zipage.kernel.sampling import _sample_gumbel, _sample_reduce_kernel
 
 
 @triton.jit
@@ -177,9 +177,7 @@ def _resid_partial_kernel(
         qmask, tl.exp((qv - max_q) * inv_tq - logsum_q), 0.0
     )
     diff = p - q
-    u = tl.rand(seed, row * V + offs)
-    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
-    gumbel = -tl.log(-tl.log(u))
+    gumbel = _sample_gumbel(seed, row * V + offs)
     score = tl.where(diff > 0.0, tl.log(tl.maximum(diff, 1e-38)) + gumbel, -float("inf"))
     score = tl.where(mask, score, -float("inf"))
     max_val = tl.max(score, axis=0)

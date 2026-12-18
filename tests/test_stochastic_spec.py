@@ -284,6 +284,19 @@ def test_seedptr_sampler_uses_distinct_noise_per_draft_step():
     assert bool((tokens != tokens[0]).any())
 
 
+def test_sample_logits_reaches_tail_beyond_old_gumbel_upper_clip():
+    from zipage.kernel.sampling import sample_logits
+
+    rows, vocab = 8192, 8192
+    logits = torch.zeros(
+        (rows, vocab), dtype=torch.float32, device="cuda"
+    )
+    logits[:, 1:] = -16.05
+    temperatures = torch.ones(rows, dtype=torch.float32, device="cuda")
+    out = sample_logits(logits, temperatures, seed=777)
+    assert int((out != 0).sum().item()) > 0
+
+
 def test_choose_spec_k_adapts_and_updates_survival():
     from zipage.engine.model_runner import ModelRunner
 

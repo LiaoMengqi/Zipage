@@ -23,6 +23,19 @@ def _use_triton(x: torch.Tensor) -> bool:
 
 
 @triton.jit
+def _sample_gumbel(seed, offset):
+    """High-resolution Gumbel noise without an artificial upper truncation."""
+    # tl.rand is float32 and has ~24 mantissa bits near 1.  Combining two
+    # independent uniforms in float64 gives ~48 bits of resolution, allowing
+    # low-probability logits (>19 below the max) to remain reachable.
+    u1 = tl.rand(seed, offset).to(tl.float64)
+    u2 = tl.rand(seed ^ 12345, offset).to(tl.float64)
+    u = u1 + u2 * 5.960464477539063e-08  # 2^-24
+    u = tl.maximum(u, 1.0e-30)
+    return (-tl.log(-tl.log(u))).to(tl.float32)
+
+
+@triton.jit
 def _sample_partial_kernel(
     logits_ptr,
     temps_ptr,
@@ -44,9 +57,7 @@ def _sample_partial_kernel(
     # categorical sample for temp > 0.  For greedy (temp <= eps) use logits.
     use_greedy = temp <= 1e-8
     safe_temp = tl.where(use_greedy, 1.0, temp)
-    u = tl.rand(seed, row * V + offs)
-    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
-    gumbel = -tl.log(-tl.log(u))
+    gumbel = _sample_gumbel(seed, row * V + offs)
     score = tl.where(use_greedy, logits, logits / safe_temp + gumbel)
     score = tl.where(mask, score, -float("inf"))
     max_val = tl.max(score, axis=0)
@@ -83,9 +94,7 @@ def _sample_partial_kernel_seedptr(
     # Distinct draft steps must consume independent Gumbel noise; including
     # the step in the counter gives every (step, row, vocab) a unique offset.
     offset = (STEP * MAX_BATCH + row) * V + offs
-    u = tl.rand(seed, offset)
-    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
-    gumbel = -tl.log(-tl.log(u))
+    gumbel = _sample_gumbel(seed, offset)
     score = tl.where(use_greedy, logits, logits / safe_temp + gumbel)
     score = tl.where(mask, score, -float("inf"))
     max_val = tl.max(score, axis=0)
