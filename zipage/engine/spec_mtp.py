@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
-import glob
 from itertools import zip_longest
+import os
 import time
 
 import torch
@@ -33,6 +33,7 @@ from zipage.kernel.indexed_head import (
 from zipage.kernel.rotary import partial_rotary
 from zipage.layers.attention import store_kvcache
 from zipage.utils.context import reset_context, set_context
+from zipage.utils.loader import resolve_checkpoint_files
 
 
 @dataclass
@@ -468,10 +469,25 @@ class MtpRunner:
 
     def _load_weights(self):
         weights = {}
-        for path in sorted(glob.glob(self.model_path + "/*.safetensors")):
+        files, weight_map = resolve_checkpoint_files(self.model_path)
+        if weight_map is not None:
+            files = sorted(
+                {
+                    os.path.join(self.model_path, name)
+                    for key, name in weight_map.items()
+                    if key.startswith("mtp.")
+                }
+            )
+        if not files:
+            raise RuntimeError("no mtp.* weights found in checkpoint")
+        for path in files:
             with safe_open(path, "pt", "cpu") as sf:
                 for key in sf.keys():
                     if key.startswith("mtp."):
+                        if key in weights:
+                            raise RuntimeError(
+                                f"Duplicate MTP weight {key!r} in checkpoint"
+                            )
                         weights[key] = sf.get_tensor(key)
         if not weights:
             raise RuntimeError("no mtp.* weights found in checkpoint")
