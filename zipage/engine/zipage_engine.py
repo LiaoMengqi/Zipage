@@ -8,6 +8,7 @@ import torch.multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import uuid
+from typing import TypedDict
 
 from zipage.config import Config, normalize_engine_kwargs
 from zipage.sampling_params import SamplingParams
@@ -26,6 +27,12 @@ class AdmissionError(RuntimeError):
     """The request cannot be admitted because engine capacity is exhausted."""
 
     status_code = 429
+
+
+class GenerationOutput(TypedDict):
+    text: str
+    token_ids: list[int]
+    gen_time: float
 
 
 class LLMEngine:
@@ -878,6 +885,21 @@ class LLMEngine:
         if free is not None:
             free(pending)
 
+    def _resolve_no_progress(self) -> bool:
+        """Recover from an empty schedule caused by idle sessions holding KV."""
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None or scheduler.is_finished():
+            return False
+        if getattr(self, "compress_future", None) is not None:
+            return False
+        block_manager = getattr(scheduler, "block_manager", None)
+        if block_manager is None or block_manager.free_block_ids:
+            return False
+        if not self._evict_idle_session():
+            return False
+        self._apply_pending_commands()
+        return True
+
     def _maybe_limit_spec_batch(
         self, seqs: list[Sequence], is_prefill: bool
     ) -> list[Sequence]:
@@ -967,6 +989,10 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         self._release_preempted_model_states()
         if not seqs:
+            if self._resolve_no_progress():
+                seqs, is_prefill = self.scheduler.schedule()
+                self._release_preempted_model_states()
+        if not seqs:
             return [], 0
         mixed_count = int(
             getattr(self.scheduler, "last_mixed_decode_count", 0) or 0
@@ -1044,6 +1070,13 @@ class LLMEngine:
         if not seqs:
             # A background compression may still be finishing.
             self._drain_compress_future(wait=True)
+            compress_task_completed = not self.compress_task_event.is_set()
+            seqs, is_prefill = self.scheduler.schedule()
+            self._release_preempted_model_states()
+            if not seqs and self._resolve_no_progress():
+                seqs, is_prefill = self.scheduler.schedule()
+                self._release_preempted_model_states()
+        if not seqs:
             return [], 0
         mixed_count = int(
             getattr(self.scheduler, "last_mixed_decode_count", 0) or 0
@@ -1455,22 +1488,50 @@ class LLMEngine:
         prompts: list[str] | list[list[int]],
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
-    ) -> list[str]:
+    ) -> list[GenerationOutput]:
+        if not isinstance(sampling_params, list):
+            sampling_params = [sampling_params] * len(prompts)
+        if len(sampling_params) != len(prompts):
+            raise ValueError(
+                f"Expected {len(prompts)} sampling parameters, "
+                f"got {len(sampling_params)}"
+            )
+        serve_thread = getattr(self, "_serve_thread", None)
+        if serve_thread is not None and serve_thread.is_alive():
+            raise RuntimeError(
+                "generate() cannot run while the serving loop is active; "
+                "use add_request()/handles for online serving"
+            )
         pbar = (
             tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True)
             if use_tqdm else None
         )
-        if not isinstance(sampling_params, list):
-            sampling_params = [sampling_params] * len(prompts)
-        for prompt, sp in zip(prompts, sampling_params):
-            self.add_request(prompt, sp, stream=False)
+        counter = getattr(self, "_request_counter", None)
+        if counter is None:
+            counter = count()
+            self._request_counter = counter
+        condition = getattr(self, "_condition", None)
+        if condition is not None:
+            with condition:
+                batch_ids = [
+                    str(next(counter)) for _ in range(len(prompts))
+                ]
+        else:
+            batch_ids = [str(next(counter)) for _ in range(len(prompts))]
+        for request_id, prompt, sp in zip(
+            batch_ids, prompts, sampling_params
+        ):
+            self.add_request(
+                prompt, sp, request_id=request_id, stream=False
+            )
         self._apply_pending_commands()
         outputs = {}
+        pending = set(batch_ids)
         prefill_throughput = decode_throughput = 0.0
         start_time = perf_counter()
         self.reset_logger()
         dt = start_time
-        while not self.is_finished():
+        while pending:
             t = perf_counter()
             if self.enable_async_compress:
                 output, num_tokens = self.async_step()
@@ -1496,18 +1557,21 @@ class LLMEngine:
                 decode_throughput,
             )
             for request_id, token_ids, gen_time in output:
+                if request_id not in pending:
+                    continue
                 outputs[request_id] = (token_ids, gen_time)
+                pending.remove(request_id)
                 if use_tqdm:
                     pbar.update(1)
-        outputs = [outputs[request_id] for request_id in sorted(outputs.keys())]
-        outputs = [
+        ordered = [outputs[request_id] for request_id in batch_ids]
+        results = [
             {
                 "text": self.tokenizer.decode(token_ids),
                 "token_ids": token_ids,
                 "gen_time": gen_time,
             }
-            for token_ids, gen_time in outputs
+            for token_ids, gen_time in ordered
         ]
         if use_tqdm:
             pbar.close()
-        return outputs
+        return results

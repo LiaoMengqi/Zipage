@@ -1832,3 +1832,85 @@ def test_model_runner_uses_same_dynamic_page_budget():
     assert runner.max_pages_for(seq) == 8
     runner.config.max_cache_pages = 5
     assert runner.max_pages_for(seq) == 5
+
+
+def test_generate_rejects_mismatched_sampling_param_count_before_submit():
+    from itertools import count
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._request_counter = count()
+    engine._condition = threading.Condition(threading.RLock())
+    engine._serve_thread = None
+    submitted = []
+    engine.add_request = lambda *args, **kwargs: submitted.append(
+        (args, kwargs)
+    )
+    with pytest.raises(ValueError, match="Expected 2 sampling"):
+        engine.generate(
+            ["a", "b"],
+            [SamplingParams(temperature=1.0, max_tokens=4)],
+            use_tqdm=False,
+        )
+    assert submitted == []
+
+
+def test_generate_collects_only_its_batch_in_prompt_order():
+    from itertools import count
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._request_counter = count()
+    engine._condition = threading.Condition(threading.RLock())
+    engine._serve_thread = None
+    engine.enable_async_compress = False
+    engine.tokenizer = SimpleNamespace(
+        decode=lambda tokens: ",".join(map(str, tokens))
+    )
+    engine.scheduler = SimpleNamespace(running=[], waiting=[])
+    submitted = []
+
+    def add_request(prompt, sp, request_id=None, stream=True):
+        submitted.append((request_id, prompt, stream))
+
+    engine.add_request = add_request
+    engine._apply_pending_commands = lambda: None
+    engine.reset_logger = lambda: None
+    engine.log_step = lambda *args, **kwargs: None
+    steps = iter(
+        [
+            [
+                ("existing-0", [99], 0.1),
+                ("0", [1, 2], 0.2),
+            ],
+            [
+                ("1", [3], 0.3),
+                ("existing-1", [98], 0.4),
+            ],
+        ]
+    )
+    engine.step = lambda: (next(steps), 1)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    result = engine.generate(
+        ["p1", "p2"], [sp, sp], use_tqdm=False
+    )
+    assert submitted == [("0", "p1", False), ("1", "p2", False)]
+    assert [item["token_ids"] for item in result] == [[1, 2], [3]]
+    assert [item["text"] for item in result] == ["1,2", "3"]
+
+
+def test_resolve_no_progress_evicts_idle_session_only_when_pages_exhausted():
+    engine = LLMEngine.__new__(LLMEngine)
+    calls = []
+    engine.compress_future = None
+    engine.scheduler = SimpleNamespace(
+        is_finished=lambda: False,
+        block_manager=SimpleNamespace(free_block_ids=[]),
+    )
+    engine._evict_idle_session = lambda: calls.append("evict") or True
+    engine._apply_pending_commands = lambda: calls.append("apply")
+    assert engine._resolve_no_progress() is True
+    assert calls == ["evict", "apply"]
+
+    calls.clear()
+    engine.scheduler.block_manager.free_block_ids = [0]
+    assert engine._resolve_no_progress() is False
+    assert calls == []
