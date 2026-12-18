@@ -67,6 +67,7 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         config.pad = self.tokenizer.pad_token_id
         self.scheduler = Scheduler(config)
+        self.scheduler.prefix_restore_hook = self._try_restore_state_prefix
         self.memory_manager = getattr(self.model_runner, "memory_manager", None)
         self._block_prefix_index = BlockPrefixIndex(
             block_size=self.scheduler.block_manager.block_size,
@@ -481,16 +482,22 @@ class LLMEngine:
         with self._condition:
             commands = list(self._pending_commands)
             self._pending_commands.clear()
-        for command in commands:
-            if command[0] == "reset":
-                done = command[1]
+            reset_events = [
+                command[1] for command in commands if command[0] == "reset"
+            ]
+            if reset_events:
+                # Keep the condition held across drain+reset so commands
+                # queued concurrently cannot be cleared without their handles
+                # being reset.  Multiple simultaneous reset callers share one
+                # reset and are all notified afterwards.
                 self._drain_compress_future(wait=True)
                 self._reset_internal()
-                done.set()
+                for done in reset_events:
+                    done.set()
                 return
+        for command in commands:
             if command[0] == "add":
                 seq = command[1]
-                self._try_restore_state_prefix(seq)
                 self.scheduler.add(seq)
                 continue
             if command[0] == "add_turn":

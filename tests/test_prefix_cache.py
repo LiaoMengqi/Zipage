@@ -477,6 +477,74 @@ def test_prefix_hash_commit_uses_incremental_cursor():
         Sequence.block_size = old_block_size
 
 
+def test_ensure_prefill_blocks_is_atomic_when_memory_is_short():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        bm = BlockManager(
+            num_blocks=3,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=False,
+        )
+        a = Sequence(list(range(8)), sp)
+        assert bm.ensure_prefill_blocks(a, 8)
+        assert len(bm.free_block_ids) == 1
+        b = Sequence(list(range(8)), sp)
+        assert not bm.ensure_prefill_blocks(b, 8)
+        assert b.block_table == [] and b.score_block_table == []
+        assert b.block_hashes == []
+        assert len(bm.free_block_ids) == 1
+
+        c = Sequence(list(range(8)), sp)
+        assert bm.ensure_prefill_blocks(c, 4)
+        assert len(c.block_table) == 1
+        assert not bm.ensure_prefill_blocks(c, 8)
+        assert len(c.block_table) == 1 and len(c.score_block_table) == 1
+        assert bm.blocks[c.block_table[0]].ref_count == 1
+    finally:
+        Sequence.block_size = old_block_size
+
+
+def test_prefix_restore_hook_runs_only_for_admitted_request():
+    from zipage.engine.scheduler import Scheduler
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=8,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+    )
+    sch = Scheduler(cfg)
+    admitted = []
+    sch.prefix_restore_hook = lambda seq: admitted.append(seq)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    first = Sequence([1, 2, 3, 4], sp)
+    second = Sequence([5, 6, 7, 8], sp)
+    sch.add(first)
+    sch.add(second)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [first]
+    # The second request is still waiting for admission; its prefix state has
+    # not been restored and no GPU pages were reserved for it.
+    assert admitted == [first]
+    assert second in sch.waiting and not second.block_table
+
+
 def test_reused_page_cannot_match_stale_parent_hash():
     from zipage.engine.block_manager import BlockManager
     from zipage.engine.sequence import Sequence

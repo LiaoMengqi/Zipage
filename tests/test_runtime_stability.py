@@ -886,3 +886,19 @@ def test_sequence_pickle_roundtrip_preserves_worker_fields():
     assert fresh_clone.request_id == fresh.request_id
     assert fresh_clone.token_ids == fresh.token_ids
     assert fresh_clone.score_block_table == []
+
+
+def test_concurrent_reset_commands_notify_all_and_reset_once():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._condition = threading.Condition(threading.RLock())
+    eng._pending_commands = deque()
+    first = threading.Event()
+    second = threading.Event()
+    eng._pending_commands.extend([("reset", first), ("reset", second)])
+    resets = []
+    eng._drain_compress_future = lambda wait: None
+    eng._reset_internal = lambda: resets.append(1)
+    eng._apply_pending_commands()
+    assert first.is_set() and second.is_set()
+    assert resets == [1]
+    assert not eng._pending_commands

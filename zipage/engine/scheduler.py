@@ -58,6 +58,9 @@ class Scheduler:
         )
         self.last_mixed_decode_count = 0
         self.policy = SchedulingPolicy(self)
+        # Set by LLMEngine: restores a cached prefix state only after this
+        # request has passed scheduler admission and is selected for prefill.
+        self.prefix_restore_hook = None
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -129,6 +132,19 @@ class Scheduler:
                 break
             seq_index, is_new = picked
             seq = self.waiting[seq_index]
+            # Restore cached prefix state only after scheduler admission chose
+            # this request.  Restoring while merely enqueuing bypassed the
+            # max_num_seqs/active-count limit and could pin many KV pages for
+            # waiting requests.
+            if (
+                not seq.block_table
+                and seq.kv_len == 0
+                and seq.prefill_pos == 0
+                and not getattr(seq, "_prefix_restore_attempted", False)
+                and getattr(self, "prefix_restore_hook", None) is not None
+            ):
+                seq._prefix_restore_attempted = True
+                self.prefix_restore_hook(seq)
             # Match prefix-cache blocks once when the request starts.
             if not seq.block_table and seq.kv_len == 0 and seq.prefill_pos == 0:
                 self.block_manager.try_allocate_prefix(seq)
@@ -332,6 +348,7 @@ class Scheduler:
         seq.new_block_table = []
         seq.block_to_release = []
         self.block_manager.deallocate(seq)
+        seq._prefix_restore_attempted = False
         self.waiting.appendleft(seq)
 
     def release(self, seq: Sequence):

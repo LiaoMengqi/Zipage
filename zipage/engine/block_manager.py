@@ -57,7 +57,9 @@ class BlockManager:
         self.dynamic_ratio = float(dynamic_ratio)
         self.min_cache_pages = int(min_cache_pages)
         self.enable_prefix_cache = enable_prefix_cache
-        self.block_lock = threading.Lock()
+        # Re-entrant because atomic multi-page helpers call _allocate_block()
+        # while holding the allocation lock.
+        self.block_lock = threading.RLock()
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
@@ -235,19 +237,27 @@ class BlockManager:
         )
 
     def ensure_prefill_blocks(self, seq: Sequence, target_kv_len: int) -> bool:
-        """Incrementally allocate blocks needed for target_kv_len cached tokens."""
-        needed_blocks = (target_kv_len + self.block_size - 1) // self.block_size
-        if needed_blocks > self.max_pages_for(seq):
-            return False
-        while len(seq.block_table) < needed_blocks:
-            if not self.free_block_ids:
+        """Atomically allocate blocks needed for target_kv_len cached tokens."""
+        with self.block_lock:
+            needed_blocks = (
+                target_kv_len + self.block_size - 1
+            ) // self.block_size
+            if needed_blocks > self.max_pages_for(seq):
                 return False
-            block_id = self.free_block_ids[0]
-            self._allocate_block(block_id)
-            seq.block_table.append(block_id)
-            seq.score_block_table.append(block_id)
-            seq.block_hashes.append(-1)
-        return True
+            additional = needed_blocks - len(seq.block_table)
+            if additional <= 0:
+                return True
+            # Check capacity before touching any block; a failed allocation
+            # must not leave a partially filled block_table/score table.
+            if additional > len(self.free_block_ids):
+                return False
+            for _ in range(additional):
+                block_id = self.free_block_ids[0]
+                self._allocate_block(block_id)
+                seq.block_table.append(block_id)
+                seq.score_block_table.append(block_id)
+                seq.block_hashes.append(-1)
+            return True
 
     def deallocate_blocks(self, block_ids: list[int]):
         for block_id in block_ids:

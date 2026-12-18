@@ -55,6 +55,7 @@ class Sequence:
         # conversation. 0 disables prefix-state caching for this sequence.
         self.prefix_cache_len = 0
         self._prefix_cache_pending = False
+        self._prefix_restore_attempted = False
         # Actual prefill query tokens processed in the current turn.  Kept
         # separate from num_prompt_tokens because session reuse/cached
         # prefixes mean the full prompt is not recomputed every turn.
