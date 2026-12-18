@@ -10,6 +10,7 @@ from zipage.layers.linear import (
     QKVParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    local_kv_head_count,
 )
 from zipage.layers.rotary_embedding import get_rope
 from zipage.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
@@ -35,8 +36,9 @@ class Qwen2Attention(nn.Module):
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
         self.total_num_kv_heads = num_kv_heads
-        assert self.total_num_kv_heads % tp_size == 0
-        self.num_kv_heads = self.total_num_kv_heads // tp_size
+        self.num_kv_heads = local_kv_head_count(
+            self.total_num_kv_heads, tp_size
+        )
         self.head_dim = head_dim or hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim

@@ -12,6 +12,7 @@ from collections import defaultdict, OrderedDict
 
 
 from zipage.layers.sampler import Sampler
+from zipage.layers.linear import local_kv_head_count
 from zipage.config import (
     Config,
     dynamic_kv_page_limit,
@@ -544,7 +545,9 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        num_kv_heads = local_kv_head_count(
+            hf_config.num_key_value_heads, self.world_size
+        )
 
         assert hf_config.num_attention_heads % self.world_size == 0
         num_q_heads = hf_config.num_attention_heads // self.world_size
@@ -737,7 +740,9 @@ class ModelRunner:
         QCL = self.score_window_tokens
         tail = BS - QCL
         num_q_heads = hf.num_attention_heads // self.world_size
-        num_kv_heads = hf.num_key_value_heads // self.world_size
+        num_kv_heads = local_kv_head_count(
+            hf.num_key_value_heads, self.world_size
+        )
         head_dim = getattr(hf, "head_dim", None) or (
             hf.hidden_size // hf.num_attention_heads
         )

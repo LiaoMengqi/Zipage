@@ -9,6 +9,16 @@ def divide(numerator, denominator):
     return numerator // denominator
 
 
+def local_kv_head_count(total_num_kv_heads: int, tp_size: int) -> int:
+    total_num_kv_heads = int(total_num_kv_heads)
+    tp_size = int(tp_size)
+    if total_num_kv_heads >= tp_size:
+        assert total_num_kv_heads % tp_size == 0
+        return total_num_kv_heads // tp_size
+    assert tp_size % total_num_kv_heads == 0
+    return 1
+
+
 class LinearBase(nn.Module):
 
     def __init__(
@@ -105,11 +115,17 @@ class QKVParallelLinear(ColumnParallelLinear):
     ):
         tp_size = dist.get_world_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
+        self.total_num_kv_heads = int(total_num_kv_heads)
         self.head_size = head_size
         self.num_heads = divide(total_num_heads, tp_size)
-        self.num_kv_heads = divide(total_num_kv_heads, tp_size)
+        self.num_kv_heads = local_kv_head_count(
+            self.total_num_kv_heads, tp_size
+        )
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
-        super().__init__(hidden_size, output_size, bias)
+        local_output_size = (
+            self.num_heads + 2 * self.num_kv_heads
+        ) * self.head_size
+        super().__init__(hidden_size, local_output_size * tp_size, bias)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str):
         param_data = param.data
@@ -117,14 +133,32 @@ class QKVParallelLinear(ColumnParallelLinear):
         if loaded_shard_id == "q":
             shard_size = self.num_heads * self.head_size
             shard_offset = 0
-        elif loaded_shard_id == "k":
-            shard_size = self.num_kv_heads * self.head_size
-            shard_offset = self.num_heads * self.head_size
         else:
-            shard_size = self.num_kv_heads * self.head_size
-            shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
+            if loaded_shard_id == "k":
+                shard_offset = self.num_heads * self.head_size
+            else:
+                shard_offset = (
+                    self.num_heads + self.num_kv_heads
+                ) * self.head_size
+            if self.total_num_kv_heads >= self.tp_size:
+                shard_size = self.num_kv_heads * self.head_size
+                loaded_weight = loaded_weight.chunk(
+                    self.tp_size, self.tp_dim
+                )[self.tp_rank]
+            else:
+                replicas = self.tp_size // self.total_num_kv_heads
+                head_idx = self.tp_rank // replicas
+                shard_size = self.head_size
+                loaded_weight = loaded_weight.narrow(
+                    self.tp_dim,
+                    head_idx * self.head_size,
+                    shard_size,
+                )
         param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
-        loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
+        if loaded_shard_id == "q":
+            loaded_weight = loaded_weight.chunk(
+                self.tp_size, self.tp_dim
+            )[self.tp_rank]
         param_data.copy_(loaded_weight)
 
 

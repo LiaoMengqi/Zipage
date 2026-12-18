@@ -152,9 +152,12 @@ class Qwen3_5RotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, positions: torch.Tensor, dtype: torch.dtype):
-        freqs = positions.to(torch.float32)[:, None] * self.inv_freq.to(positions.device)
-        cos = freqs.cos()
-        sin = freqs.sin()
+        inv_freq = self.inv_freq.to(
+            device=positions.device, dtype=torch.float64
+        )
+        freqs = positions.to(torch.float64)[:, None] * inv_freq[None, :]
+        cos = freqs.cos().to(torch.float32)
+        sin = freqs.sin().to(torch.float32)
         # Text-only mRoPE recomposition is equivalent to duplicating each frequency.
         cos = torch.cat([cos, cos], dim=-1).to(dtype)
         sin = torch.cat([sin, sin], dim=-1).to(dtype)

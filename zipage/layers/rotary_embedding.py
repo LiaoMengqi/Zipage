@@ -2,8 +2,6 @@ import torch
 from torch import nn
 import math
 
-_rope_cache = {}
-
 
 def apply_rotary_emb(
     x: torch.Tensor,
@@ -81,13 +79,14 @@ class RotaryEmbedding(nn.Module):
         inv_freq, self.attention_scaling = ROPE_INIT_FUNCTIONS[self.rope_type](
             base=base, dim=rotary_dim, **rope_scaling if rope_scaling else {}
         )
-
-        t = torch.arange(max_position_embeddings, dtype=torch.float)
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos() * self.attention_scaling
-        sin = freqs.sin() * self.attention_scaling
-        cache = torch.cat((cos, sin), dim=-1).unsqueeze_(1)
-        self.register_buffer("cos_sin_cache", cache, persistent=False)
+        # Keep only the small frequency table.  Computing cos/sin from the
+        # logical positions avoids a fixed max_position_embeddings cache and
+        # lets compressed long-context requests keep advancing positions.
+        self.register_buffer(
+            "inv_freq",
+            inv_freq.to(torch.float64),
+            persistent=False,
+        )
 
     @torch.compile
     def forward(
@@ -96,8 +95,22 @@ class RotaryEmbedding(nn.Module):
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos_sin = self.cos_sin_cache[positions]
-        cos, sin = cos_sin.chunk(2, dim=-1)
+        inv_freq = self.inv_freq.to(
+            device=positions.device, dtype=torch.float64
+        )
+        freqs = (
+            positions.to(torch.float64)[:, None] * inv_freq[None, :]
+        )
+        cos = (
+            (freqs.cos() * self.attention_scaling)
+            .to(torch.float32)
+            .unsqueeze(1)
+        )
+        sin = (
+            (freqs.sin() * self.attention_scaling)
+            .to(torch.float32)
+            .unsqueeze(1)
+        )
         query = apply_rotary_emb(query, cos, sin)
         key = apply_rotary_emb(key, cos, sin)
         return query, key
@@ -110,11 +123,8 @@ def get_rope(
     base: float,
     rope_scaling: dict | None = None,
 ):
-    global _rope_cache
-    key = (head_size, rotary_dim, max_position, base,
-           repr(rope_scaling))
-    if key not in _rope_cache:
-        _rope_cache[key] = RotaryEmbedding(
-            head_size, rotary_dim, max_position, base, rope_scaling=rope_scaling
-        )
-    return _rope_cache[key]
+    # No process-global strong cache: the model instance owns its (small)
+    # frequency buffer and releases it with the model/engine.
+    return RotaryEmbedding(
+        head_size, rotary_dim, max_position, base, rope_scaling=rope_scaling
+    )
