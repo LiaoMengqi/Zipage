@@ -1351,3 +1351,12 @@ def test_replay_snapshot_materializes_nonzero_cursor():
     assert snap["is_flush"] == 0
     expected = layer._replay_materialize(slot).transpose(-1, -2)
     assert torch.allclose(snap["checkpoint"], expected)
+
+
+def test_graph_buckets_include_max_batch_size():
+    from zipage.engine.model_runner import ModelRunner
+
+    assert ModelRunner._graph_buckets(3) == [1, 2, 3]
+    assert ModelRunner._graph_buckets(5) == [1, 2, 4, 5]
+    assert ModelRunner._graph_buckets(7) == [1, 2, 4, 7]
+    assert ModelRunner._graph_buckets(8) == [1, 2, 4, 8]

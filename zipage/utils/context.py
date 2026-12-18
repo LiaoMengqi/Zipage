@@ -28,6 +28,9 @@ class Context:
     replay_write_pos: torch.Tensor | None = None
     replay_cache_base: torch.Tensor | None = None
     replay_is_flush: torch.Tensor | None = None
+    # Host copy of prefill cumulative lengths cached once per forward batch;
+    # avoids a GPU->CPU sync in every GDN layer.
+    cu_seqlens_q_list: list[int] | None = None
 
 
 _CONTEXT = Context()
@@ -59,6 +62,7 @@ def set_context(
     replay_write_pos=None,
     replay_cache_base=None,
     replay_is_flush=None,
+    cu_seqlens_q_list=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -83,6 +87,7 @@ def set_context(
         replay_write_pos,
         replay_cache_base,
         replay_is_flush,
+        cu_seqlens_q_list,
     )
 
 

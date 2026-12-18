@@ -1256,6 +1256,7 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
+        cu_seqlens_q_host = list(cu_seqlens_q)
         cu_seqlens_q = torch.tensor(
             cu_seqlens_q, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
@@ -1283,6 +1284,7 @@ class ModelRunner:
             score_row_q=score_row_q,
             score_row_batch=score_row_batch,
             score_row_slots=score_row_slots,
+            cu_seqlens_q_list=cu_seqlens_q_host,
         )
         return input_ids, positions
 
@@ -1970,11 +1972,21 @@ class ModelRunner:
         gv["block_tables"][:bs, :width].copy_(block_tables)
         gv["score_block_tables"].zero_()
         gv["score_block_tables"][:bs, :width].copy_(score_block_tables)
-        if self._replay_manager is not None and context.replay_indices is not None:
-            gv["replay_indices"][:bs].copy_(context.replay_indices)
-            gv["replay_write_pos"][:bs].copy_(context.replay_write_pos)
-            gv["replay_cache_base"][:bs].copy_(context.replay_cache_base)
-            gv["replay_is_flush"][:bs].copy_(context.replay_is_flush)
+        if self._replay_manager is not None:
+            if bucket > bs:
+                # Padding rows from the previous graph replay may carry a
+                # real ReplaySSM slot id.  Zero them so the kernel's
+                # NULL_BLOCK_ID check skips padding instead of mutating
+                # another request's checkpoint / ring buffers.
+                gv["replay_indices"][bs:bucket].zero_()
+                gv["replay_write_pos"][bs:bucket].zero_()
+                gv["replay_cache_base"][bs:bucket].zero_()
+                gv["replay_is_flush"][bs:bucket].zero_()
+            if context.replay_indices is not None:
+                gv["replay_indices"][:bs].copy_(context.replay_indices)
+                gv["replay_write_pos"][:bs].copy_(context.replay_write_pos)
+                gv["replay_cache_base"][:bs].copy_(context.replay_cache_base)
+                gv["replay_is_flush"][:bs].copy_(context.replay_is_flush)
         real_ids = (
             context.seq_ids[:bs]
             if context.seq_ids is not None
@@ -2072,6 +2084,12 @@ class ModelRunner:
             reset_context()
         return token_ids
 
+    @staticmethod
+    def _graph_buckets(max_bs: int) -> list[int]:
+        return sorted(
+            {b for b in (1, 2, 4, 8) if b <= max_bs} | {max_bs}
+        )
+
     @torch.inference_mode()
     def capture_cudagraph(self):
         config = self.config
@@ -2112,13 +2130,7 @@ class ModelRunner:
         replay_write_pos = torch.zeros(max_bs, dtype=torch.int32, device=device)
         replay_cache_base = torch.zeros(max_bs, dtype=torch.int32, device=device)
         replay_is_flush = torch.zeros(max_bs, dtype=torch.int8, device=device)
-        buckets = sorted(
-            set(
-                [b for b in (1, 2, 4, 8) if b <= max_bs]
-                + list(range(16, max_bs + 1, 16))
-                + ([max_bs] if max_bs > 8 else [])
-            )
-        )
+        buckets = self._graph_buckets(max_bs)
         self.graph_bs = buckets
         self.graphs = {}
         self.graph_pool = None

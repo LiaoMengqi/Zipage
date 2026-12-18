@@ -724,9 +724,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         key = key.reshape(total, self.num_k_heads, self.head_k_dim)
         value = value.reshape(total, self.num_v_heads, self.head_v_dim)
         init_states = torch.stack(init_recs, dim=0)
-        cu_seqlens = torch.tensor(
-            cu_list, dtype=torch.long, device=hidden_states.device
-        )
+        ctx = get_context()
+        cu_tensor = getattr(ctx, "cu_seqlens_q", None)
+        if (
+            isinstance(cu_tensor, torch.Tensor)
+            and cu_tensor.numel() == len(cu_list) + 1
+        ):
+            cu_seqlens = cu_tensor.to(torch.long)
+        else:
+            cu_seqlens = torch.tensor(
+                cu_list, dtype=torch.long, device=hidden_states.device
+            )
         core_attn_out, new_states = chunk_gated_delta_rule(
             q=query.unsqueeze(0),
             k=key.unsqueeze(0),
@@ -1003,7 +1011,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             seq_ids = getattr(context, "seq_ids", None)
             if cu is None:
                 return self._linear_attn_prefill_seq(hidden_states, 0)
-            cu_list = cu.tolist()
+            cu_list = getattr(context, "cu_seqlens_q_list", None)
+            if cu_list is None:
+                cu_list = cu.tolist()
             if seq_ids is None:
                 seq_ids = list(range(len(cu_list) - 1))
             if len(seq_ids) == 1:
