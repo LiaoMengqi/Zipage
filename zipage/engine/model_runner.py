@@ -1952,6 +1952,29 @@ class ModelRunner:
             logits, gv["temperatures"][:bs], None, greedy=greedy
         ).tolist()
 
+    def _run_eager(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        is_prefill: bool,
+    ):
+        hidden = self.model(input_ids, positions)
+        logits = self.model.compute_logits(hidden)
+        if self.mtp_runner is not None and not self._in_warmup:
+            if is_prefill and self._last_prefill_meta:
+                self.mtp_runner.on_prefill_hidden(
+                    self._last_prefill_meta, hidden
+                )
+                self._last_prefill_meta = None
+            elif not is_prefill and self._last_decode_meta:
+                self.mtp_runner.on_normal_decode(
+                    [rid for rid, _ in self._last_decode_meta],
+                    [tok for _, tok in self._last_decode_meta],
+                    hidden,
+                )
+                self._last_decode_meta = None
+        return logits
+
     @torch.inference_mode()
     def run_model(
         self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool
@@ -1962,22 +1985,7 @@ class ModelRunner:
             or self.graph_vars is None
             or input_ids.size(0) > self.graph_max_bs
         ):
-            hidden = self.model(input_ids, positions)
-            logits = self.model.compute_logits(hidden)
-            if self.mtp_runner is not None and not self._in_warmup:
-                if is_prefill and self._last_prefill_meta:
-                    self.mtp_runner.on_prefill_hidden(
-                        self._last_prefill_meta, hidden
-                    )
-                    self._last_prefill_meta = None
-                elif not is_prefill and self._last_decode_meta:
-                    self.mtp_runner.on_normal_decode(
-                        [rid for rid, _ in self._last_decode_meta],
-                        [tok for _, tok in self._last_decode_meta],
-                        hidden,
-                    )
-                    self._last_decode_meta = None
-            return logits
+            return self._run_eager(input_ids, positions, is_prefill)
         context = get_context()
         bs = input_ids.size(0)
         block_tables = context.block_tables
@@ -1993,7 +2001,7 @@ class ModelRunner:
             or context.slot_mapping is None
             or context.context_lens is None
         ):
-            return self.model.compute_logits(self.model(input_ids, positions))
+            return self._run_eager(input_ids, positions, is_prefill)
         bucket = next(x for x in self.graph_bs if x >= bs)
         graph = self.graphs[bucket]
         gv = self.graph_vars

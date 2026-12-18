@@ -583,7 +583,10 @@ class MtpRunner:
         state = self.states.get(request_id)
         if state is None or not state.valid or state.last_hidden is None:
             return None
-        pages = list(state.block_table)
+        n_pages = (
+            state.ctx_len + self.block_size - 1
+        ) // self.block_size
+        pages = list(state.block_table[:n_pages])
         if pages:
             k = self.k_cache[pages].detach().to("cpu", copy=True)
             v = self.v_cache[pages].detach().to("cpu", copy=True)
@@ -1002,6 +1005,18 @@ class MtpRunner:
             non_blocking=non_blocking,
         )
 
+    def _fit_prefill_pairs(self, state, pair_tokens, pair_hidden):
+        capacity = self.max_pages_width * self.block_size
+        count = len(pair_tokens)
+        if count > capacity:
+            skipped = count - capacity
+            self._trim_state_for(state, capacity)
+            pair_tokens = pair_tokens[-capacity:]
+            pair_hidden = pair_hidden[-capacity:]
+            state.pos_offset += skipped
+            count = capacity
+        return pair_tokens, pair_hidden, count
+
     @torch.inference_mode()
     def on_prefill_hidden(
         self,
@@ -1049,8 +1064,10 @@ class MtpRunner:
                     dim=0,
                 )
             protected_ids.add(id(state))
-            count = len(pair_tokens)
             self._touch_state(state)
+            pair_tokens, pair_hidden, count = self._fit_prefill_pairs(
+                state, pair_tokens, pair_hidden
+            )
             if count > 0:
                 self._trim_state_for(state, count)
                 if not self._ensure_pages(

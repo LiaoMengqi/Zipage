@@ -1693,3 +1693,105 @@ def test_mtp_dynamic_candidate_scan_only_reads_new_tokens():
     assert runner._host_dyn.tolist()[:4] == [25, 19, 18, 17]
     runner._get_request_dynamic_window(seq, 4)
     assert tokens.slice_starts[-1] == 11
+
+
+def test_mtp_overlong_prefill_keeps_tail_and_updates_position_offset():
+    from collections import deque
+    from zipage.engine.spec_mtp import MtpRunner, _MtpState
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.block_size = 2
+    runner.max_pages_width = 4
+    runner.free_pages = deque([3, 4])
+    runner.used_pages = {1, 2}
+    runner.states = {}
+    state = _MtpState(
+        block_table=[1, 2],
+        ctx_len=4,
+        pos_offset=0,
+        last_hidden=torch.zeros(2),
+        valid=True,
+    )
+    tokens, hidden, count = runner._fit_prefill_pairs(
+        state,
+        list(range(10)),
+        torch.arange(10, dtype=torch.float32),
+    )
+    assert count == 8
+    assert tokens == list(range(2, 10))
+    assert hidden.tolist() == list(range(2, 10))
+    assert state.ctx_len == 0
+    assert state.pos_offset == 6
+    assert runner._ensure_pages(state, state.ctx_len + count)
+    assert len(state.block_table) == 4
+
+
+def test_model_runner_eager_fallback_updates_mtp_metadata():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._in_warmup = False
+    runner._last_prefill_meta = None
+    runner._last_decode_meta = [(11, 7)]
+    hidden = torch.ones(2, 3)
+    logits = torch.zeros(2, 5)
+
+    class Model:
+        def __call__(self, input_ids, positions):
+            return hidden
+
+        def compute_logits(self, h):
+            return logits
+
+    runner.model = Model()
+    calls = []
+    runner.mtp_runner = SimpleNamespace(
+        on_normal_decode=lambda ids, tokens, h: calls.append(
+            (ids, tokens, h)
+        )
+    )
+    out = runner._run_eager(
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int64),
+        False,
+    )
+    assert out is logits
+    assert calls == [([11], [7], hidden)]
+    assert runner._last_decode_meta is None
+
+
+def test_mtp_snapshot_trims_preallocated_pages_and_restores():
+    from collections import deque
+    from zipage.engine.spec_mtp import MtpRunner, _MtpState
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.block_size = 4
+    runner.max_pages_width = 4
+    runner.num_pages = 8
+    runner.hidden_size = 2
+    runner.dtype = torch.float32
+    runner.device = torch.device("cpu")
+    runner.used_pages = {3, 4}
+    runner.free_pages = deque([1, 2, 5, 6, 7])
+    runner._state_tick = 0
+    runner.k_cache = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+    runner.v_cache = runner.k_cache.clone()
+    state = _MtpState(
+        block_table=[3, 4],
+        ctx_len=4,
+        pos_offset=0,
+        last_hidden=torch.ones(2),
+        valid=True,
+    )
+    runner.states = {7: state}
+    runner._dyn_window_cache = {}
+    snap = runner.snapshot_prefix_state(7)
+    assert snap["k"].shape[0] == 1
+    assert torch.equal(snap["k"][0], runner.k_cache[3])
+    assert runner.restore_prefix_state(7, snap)
+    restored = runner.states[7]
+    assert restored.ctx_len == 4
+    assert len(restored.block_table) == 1
+    assert torch.equal(
+        runner.k_cache[restored.block_table[0]], snap["k"][0]
+    )
