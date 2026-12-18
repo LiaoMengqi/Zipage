@@ -166,3 +166,89 @@ def test_online_add_abort_and_session_commands(bare_engine):
     assert eng.close_session("s1")
     eng._apply_pending_commands()
     assert eng.scheduler.is_finished()
+
+
+def test_add_turn_command_does_not_cross_session_recreation(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    old_first = eng.add_request(
+        [11], sp, request_id="t1", session_id="s"
+    )
+    eng._apply_pending_commands()
+    # Simulate turn 1 finishing and making the session idle.
+    eng._session_active["s"] = None
+    old_first.finished = True
+    eng._pop_handle(old_first)
+
+    old_turn = eng.add_request(
+        [22], sp, request_id="turn", session_id="s"
+    )
+    assert eng.close_session("s")
+    new = eng.add_request(
+        [33], sp, request_id="new", session_id="s"
+    )
+    eng._apply_pending_commands()
+    assert new.seq.token_ids == [33]
+    assert list(eng.scheduler.waiting).count(new.seq) == 1
+    assert eng._sessions["s"] is new.seq
+    # The old turn handle got its terminal event from close_session, and its
+    # pending add_turn did not append to the replacement sequence.
+    ev = old_turn.get(timeout=0.1)
+    assert ev.finished and ev.finish_reason == "abort"
+
+
+def test_old_abort_does_not_remove_recreated_session(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    old = eng.add_request(
+        [1], sp, request_id="old", session_id="s"
+    )
+    eng._apply_pending_commands()
+    assert eng.abort("old")
+    assert eng.close_session("s")
+    new = eng.add_request(
+        [33], sp, request_id="new", session_id="s"
+    )
+    eng._apply_pending_commands()
+    assert eng._sessions.get("s") is new.seq
+    assert eng._session_active.get("s") == "new"
+    assert list(eng.scheduler.waiting).count(new.seq) == 1
+    assert not new.finished and not new.seq.is_finished
+
+
+def test_old_abort_command_does_not_cancel_reused_request_id(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    old = eng.add_request([1], sp, request_id="A")
+    eng._apply_pending_commands()
+    assert eng.abort("A")
+    # Old request completes normally before the queued abort is consumed.
+    eng.scheduler.waiting.remove(old.seq)
+    old.seq.status = SequenceStatus.FINISHED
+    old.finished = True
+    eng._pop_handle(old)
+
+    new = eng.add_request([44], sp, request_id="A")
+    eng._apply_pending_commands()
+    assert not new.finished and not new.seq.is_finished
+    assert list(eng.scheduler.waiting).count(new.seq) == 1
+    assert eng._request_handles.get("A") is new
+
+
+def test_abort_session_cleans_lru_and_notifies_eviction(bare_engine):
+    eng = bare_engine
+    evicted = []
+    eng._session_evict_callbacks = [evicted.append]
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    handle = eng.add_request(
+        [1, 2], sp, request_id="r", session_id="s"
+    )
+    eng._apply_pending_commands()
+    assert "s" in eng._session_last_used
+    assert eng.abort("r")
+    eng._apply_pending_commands()
+    assert "s" not in eng._sessions
+    assert "s" not in eng._session_active
+    assert "s" not in eng._session_last_used
+    assert evicted == ["s"]
+    assert handle.get(timeout=0.1).finished

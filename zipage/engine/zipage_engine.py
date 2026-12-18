@@ -198,7 +198,7 @@ class LLMEngine:
                     self._seq_handles[seq.request_id] = handle
                     self._session_active[session_id] = request_id
                     self._pending_commands.append(
-                        ("add_turn", session_id, token_ids, sampling_params)
+                        ("add_turn", seq, handle, token_ids, sampling_params)
                     )
                     self._condition.notify_all()
                     return handle
@@ -355,7 +355,7 @@ class LLMEngine:
             handle = self._request_handles.get(request_id)
             if handle is None or handle.finished:
                 return False
-            self._pending_commands.append(("abort", request_id, reason))
+            self._pending_commands.append(("abort", handle, reason))
             self._condition.notify_all()
         return True
 
@@ -365,9 +365,16 @@ class LLMEngine:
             if seq is None:
                 return False
             active_turn = self._session_active.pop(session_id, None)
-            self._session_last_used.pop(session_id, None)
+            last_used = getattr(self, "_session_last_used", None)
+            if last_used is not None:
+                last_used.pop(session_id, None)
+            active_handle = (
+                self._request_handles.get(active_turn)
+                if active_turn is not None
+                else None
+            )
             self._pending_commands.append(
-                ("close_session", seq, active_turn, reason)
+                ("close_session", seq, active_handle, reason)
             )
             self._condition.notify_all()
         for callback in list(getattr(self, "_session_evict_callbacks", [])):
@@ -478,6 +485,43 @@ class LLMEngine:
             if self._seq_handles.get(handle.seq.request_id) is handle:
                 del self._seq_handles[handle.seq.request_id]
 
+    def _is_current_session(self, seq) -> bool:
+        session_id = getattr(seq, "session_id", None)
+        return (
+            session_id is not None
+            and self._sessions.get(session_id) is seq
+        )
+
+    def _is_current_request(self, handle) -> bool:
+        return (
+            handle is not None
+            and self._request_handles.get(handle.request_id) is handle
+        )
+
+    def _detach_session_if_current(self, seq):
+        """Remove and return a session id only if ``seq`` still owns it."""
+        session_id = getattr(seq, "session_id", None)
+        if session_id is None:
+            return None
+        with self._condition:
+            if self._sessions.get(session_id) is not seq:
+                return None
+            self._sessions.pop(session_id, None)
+            self._session_active.pop(session_id, None)
+            last_used = getattr(self, "_session_last_used", None)
+            if last_used is not None:
+                last_used.pop(session_id, None)
+        return session_id
+
+    def _notify_session_evicted(self, session_id: str) -> None:
+        for callback in list(
+            getattr(self, "_session_evict_callbacks", [])
+        ):
+            try:
+                callback(session_id)
+            except Exception:
+                pass
+
     def _apply_pending_commands(self):
         with self._condition:
             commands = list(self._pending_commands)
@@ -501,9 +545,15 @@ class LLMEngine:
                 self.scheduler.add(seq)
                 continue
             if command[0] == "add_turn":
-                _, session_id, token_ids, sampling_params = command
-                seq = self._sessions.get(session_id)
-                if seq is None:
+                _, seq, handle, token_ids, sampling_params = command
+                if (
+                    handle is None
+                    or handle.finished
+                    or not self._is_current_request(handle)
+                    or not self._is_current_session(seq)
+                    or self._session_active.get(seq.session_id)
+                    != handle.request_id
+                ):
                     continue
                 seq.append_prompt_tokens(token_ids)
                 seq.temperature = sampling_params.temperature
@@ -515,44 +565,50 @@ class LLMEngine:
                 self.scheduler.add(seq)
                 continue
             if command[0] == "close_session":
-                _, seq, active_turn, reason = command
+                _, seq, active_handle, reason = command
                 self._wait_compress_future()
                 self.scheduler.release(seq)
                 seq.status = SequenceStatus.FINISHED
                 seq.finish_reason = reason
                 if hasattr(self.model_runner, "free_request_states"):
                     self.model_runner.free_request_states([seq.request_id])
-                if active_turn is not None:
+                if (
+                    active_handle is not None
+                    and not active_handle.finished
+                    and self._is_current_request(active_handle)
+                ):
                     if not getattr(seq, "_metrics_recorded", False):
                         if not getattr(seq, "time_finished", 0):
                             seq.time_finished = time.time()
-                        self._record_finished_metrics(seq, active_turn)
-                    with self._condition:
-                        handle = self._request_handles.get(active_turn)
-                    if handle is not None and not handle.finished:
-                        handle.put(
-                            StreamEvent(
-                                request_id=active_turn,
-                                token_ids=[],
-                                finished=True,
-                                finish_reason=reason,
-                            )
+                        self._record_finished_metrics(
+                            seq, active_handle.request_id
                         )
-                        self._pop_handle(handle)
+                    active_handle.put(
+                        StreamEvent(
+                            request_id=active_handle.request_id,
+                            token_ids=[],
+                            finished=True,
+                            finish_reason=reason,
+                        )
+                    )
+                    self._pop_handle(active_handle)
                 continue
 
-            _, request_id, reason = command
-            with self._condition:
-                handle = self._request_handles.get(request_id)
-            if handle is None or handle.finished:
+            if command[0] != "abort":
+                continue
+            _, handle, reason = command
+            if (
+                handle is None
+                or handle.finished
+                or not self._is_current_request(handle)
+            ):
                 continue
             seq = handle.seq
             # Do not free KV blocks while a background compression may use them.
             self._wait_compress_future()
+            evicted_session = None
             if seq.session_id is not None:
-                with self._condition:
-                    self._sessions.pop(seq.session_id, None)
-                    self._session_active.pop(seq.session_id, None)
+                evicted_session = self._detach_session_if_current(seq)
                 self.scheduler.release(seq)
                 seq.status = SequenceStatus.FINISHED
                 seq.finish_reason = reason
@@ -565,16 +621,18 @@ class LLMEngine:
             if not getattr(seq, "_metrics_recorded", False):
                 if not getattr(seq, "time_finished", 0):
                     seq.time_finished = time.time()
-                self._record_finished_metrics(seq, request_id)
+                self._record_finished_metrics(seq, handle.request_id)
             handle.put(
                 StreamEvent(
-                    request_id=request_id,
+                    request_id=handle.request_id,
                     token_ids=[],
                     finished=True,
                     finish_reason=reason,
                 )
             )
             self._pop_handle(handle)
+            if evicted_session is not None:
+                self._notify_session_evicted(evicted_session)
 
     def add_reset_callback(self, callback) -> None:
         """Register a hook called on the serving thread after an engine reset."""
