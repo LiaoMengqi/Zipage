@@ -289,6 +289,7 @@ class BlockManager:
         seq.prefill_chunk_len = 0
         seq.prefilled = False
         seq.committed_blocks = 0
+        seq.history_pages = 0
         seq.block_table.clear()
         seq.block_hashes.clear()
 
@@ -304,6 +305,7 @@ class BlockManager:
         """After compression, all target KV blocks are private; use their ids."""
         self._release_extra_score_slots(seq)
         seq.score_block_table = list(seq.block_table)
+        seq.history_pages = max(0, len(seq.block_table) - 1)
 
     def deallocate_block_to_release(self, seq: Sequence):
         self.deallocate_blocks(reversed(seq.block_to_release))

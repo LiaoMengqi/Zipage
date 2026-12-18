@@ -361,6 +361,7 @@ class Scheduler:
         seq.compress_pages = 0
         seq.new_block_table = []
         seq.block_to_release = []
+        seq.history_pages = 0
         self.block_manager.deallocate(seq)
         self.preempted_request_ids.append(seq.request_id)
         seq._prefix_restore_attempted = False

@@ -1923,3 +1923,68 @@ def test_compression_layer_stride_must_be_positive():
     for bad in (0, -1):
         with pytest.raises(ValueError, match="layer_stride must be positive"):
             CompressionConfig(layer_stride=bad)
+
+
+def test_global_score_history_pages_do_not_mark_newly_expanded_pages():
+    from zipage.engine.model_runner import ModelRunner
+
+    seq = SimpleNamespace(
+        block_table=[10, 11, 12],
+        score_block_table=[10, 11, 12],
+        history_pages=1,
+    )
+    assert ModelRunner._history_score_block_table(seq) == [
+        10,
+        -11 - 2,
+        -12 - 2,
+    ]
+    seq.history_pages = 2
+    assert ModelRunner._history_score_block_table(seq) == [
+        10,
+        11,
+        -12 - 2,
+    ]
+
+
+def test_compression_commit_updates_history_pages_and_expansion_does_not_reuse():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.model_runner import ModelRunner
+
+    bm = BlockManager(8, 256)
+    seq = SimpleNamespace(
+        block_table=[0, 1],
+        score_block_table=[0, 1],
+        history_pages=0,
+    )
+    bm.commit_compression_score_table(seq)
+    assert seq.history_pages == 1
+    seq.block_table.append(2)
+    seq.score_block_table.append(2)
+    # Page 1 was written after compression; it must not be blended with the
+    # pre-compression global score cache even though it is not the last page.
+    assert ModelRunner._history_score_block_table(seq) == [0, -3, -4]
+
+
+def test_deallocate_resets_global_score_history_pages():
+    from collections import deque
+    from zipage.engine.block_manager import BlockManager
+
+    bm = BlockManager(4, 256)
+    seq = SimpleNamespace(
+        block_table=[0, 1],
+        score_block_table=[0, 1],
+        history_pages=1,
+        num_cached_tokens=0,
+        kv_len=0,
+        prefill_pos=0,
+        prefill_chunk_len=0,
+        prefilled=True,
+        committed_blocks=0,
+        block_hashes=[],
+    )
+    bm.used_block_ids.update({0, 1})
+    bm.free_block_ids = deque([2, 3])
+    bm.blocks[0].ref_count = 1
+    bm.blocks[1].ref_count = 1
+    bm.deallocate(seq)
+    assert seq.history_pages == 0

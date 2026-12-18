@@ -34,6 +34,10 @@ class Sequence:
         # Logical block -> score-cache slot.  KV blocks may be shared by the
         # prefix cache while each request keeps private attention-score slots.
         self.score_block_table = []
+        # Number of leading score pages that carry global-score history from
+        # before the most recent compression. Pages at/after this index were
+        # newly written since then and must not be blended with old cache data.
+        self.history_pages = 0
         self.block_hashes = []
         # Incremental cursor: blocks below this index already attempted their
         # prefix-hash publication (or were supplied by a prefix-cache hit).

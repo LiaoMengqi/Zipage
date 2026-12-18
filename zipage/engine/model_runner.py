@@ -1355,6 +1355,22 @@ class ModelRunner:
         )
         return input_ids, positions
 
+    @staticmethod
+    def _history_score_block_table(seq):
+        score_table = getattr(seq, "score_block_table", None)
+        if not score_table:
+            score_table = seq.block_table
+        history_pages = max(
+            0, int(getattr(seq, "history_pages", 0) or 0)
+        )
+        history_pages = min(
+            history_pages, max(0, len(score_table) - 1)
+        )
+        return [
+            bid if i < history_pages else -bid - 2
+            for i, bid in enumerate(score_table)
+        ]
+
     def _compress_group(
         self, seqs: list[Sequence], max_pages: int, record
     ):
@@ -1370,11 +1386,8 @@ class ModelRunner:
             max_len_block_table = max(max_len_block_table, len(seq.block_table))
             # < 0 and !=-1 means the last block
             block_tables.append(seq.block_table[:-1] + [-seq.block_table[-1] - 2])
-            score_table = getattr(seq, "score_block_table", None)
-            if not score_table:
-                score_table = seq.block_table
             score_block_tables.append(
-                score_table[:-1] + [-score_table[-1] - 2]
+                self._history_score_block_table(seq)
             )
             compressed.append(seq.compressed)
             target_block_tables.append(seq.new_block_table)
