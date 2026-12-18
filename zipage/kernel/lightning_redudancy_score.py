@@ -53,7 +53,7 @@ def lightning_redudancy_score_kernel(
 
     m_block_id = tl.load(
         block_table_ptr + batch_idx * stride_tz + m_block_idx * stride_tb
-    )
+    ).to(tl.int64)
 
     if not m_block_id == -1:
         if m_block_id < 0:

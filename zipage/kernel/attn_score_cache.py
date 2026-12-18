@@ -50,7 +50,7 @@ def _score_row_update(
         if slot_in_block == tail_start:
             num_blocks = slot // block_size + 1
             for b in range(0, num_blocks):
-                sbid = tl.load(sbt_row_ptr + b * stride_stn)
+                sbid = tl.load(sbt_row_ptr + b * stride_stn).to(tl.int64)
                 if sbid != -1:
                     if sbid < 0:
                         sbid = -sbid - 2
@@ -75,7 +75,7 @@ def _score_row_update(
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
     # Pass 1: online softmax LSE per query head.
     for b in range(0, num_blocks):
-        kv_bid = tl.load(bt_row_ptr + b * stride_tn)
+        kv_bid = tl.load(bt_row_ptr + b * stride_tn).to(tl.int64)
         if kv_bid != -1:
             if kv_bid < 0:
                 kv_bid = -kv_bid - 2
@@ -115,8 +115,8 @@ def _score_row_update(
 
     # Pass 2: recompute probabilities, max over query heads, accumulate.
     for b in range(0, num_blocks):
-        kv_bid = tl.load(bt_row_ptr + b * stride_tn)
-        sbid = tl.load(sbt_row_ptr + b * stride_stn)
+        kv_bid = tl.load(bt_row_ptr + b * stride_tn).to(tl.int64)
+        sbid = tl.load(sbt_row_ptr + b * stride_stn).to(tl.int64)
         if kv_bid != -1 and sbid != -1:
             if kv_bid < 0:
                 kv_bid = -kv_bid - 2
@@ -324,7 +324,7 @@ def reset_attn_score_kernel(
         num_blocks = slot // block_size + 1
         bt_row_ptr = score_bt_ptr + batch * stride_stb
         for b in range(0, num_blocks):
-            bid = tl.load(bt_row_ptr + b * stride_stn)
+            bid = tl.load(bt_row_ptr + b * stride_stn).to(tl.int64)
             if bid != -1:
                 if bid < 0:
                     bid = -bid - 2
@@ -373,7 +373,9 @@ def read_attn_score_kernel(
         + head_idx * stride_oh
         + block_idx * stride_obl
     )
-    bid = tl.load(block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn)
+    bid = tl.load(
+        block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn
+    ).to(tl.int64)
     for s0 in range(0, block_size, BLOCK_S):
         offs = s0 + tl.arange(0, BLOCK_S)
         mask = offs < block_size

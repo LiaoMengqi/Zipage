@@ -29,7 +29,7 @@ def window_mask_kernel(
     for block_idx in range(max_num_blocks_per_seq):
         block_id = tl.load(
             block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn
-        )
+        ).to(tl.int64)
         if not block_id == -1:
             if block_id < 0:
                 block_id = -block_id - 2

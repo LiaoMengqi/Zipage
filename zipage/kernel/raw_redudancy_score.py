@@ -46,7 +46,7 @@ def raw_redudancy_score_kernel(
     n_block_idx = rem % max_num_blocks_per_seq
     n_block_id = tl.load(
         block_table_ptr + batch_idx * stride_tz + n_block_idx * stride_tb
-    )
+    ).to(tl.int64)
     if not n_block_id == -1:
         if n_block_id < 0:
             n_block_id = -n_block_id - 2
@@ -85,7 +85,7 @@ def raw_redudancy_score_kernel(
             for m_block_idx in range(max_num_blocks_per_seq - 1, -1, -1):
                 m_block_id = tl.load(
                     block_table_ptr + batch_idx * stride_tz + m_block_idx * stride_tb
-                )
+                ).to(tl.int64)
                 if not m_block_id == -1:
                     if m_block_id < 0:
                         m_block_id = -m_block_id - 2

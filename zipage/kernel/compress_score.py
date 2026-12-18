@@ -34,13 +34,15 @@ def compress_score_kernel(
 
     score_base = score_cache_ptr + head_idx * stride_sh+layer_id * stride_sy
     flag_base = flag_ptr + batch_idx * stride_fz + head_idx * stride_fh + layer_id * stride_fy
-    block_id = tl.load(target_block_table_ptr + batch_idx * stride_ttb)
+    block_id = tl.load(
+        target_block_table_ptr + batch_idx * stride_ttb
+    ).to(tl.int64)
     score_save_ptr = score_base + block_id * stride_sb
     pos = 0
     for block_idx in range(max_num_blocks_per_seq):
         block_id = tl.load(
             block_table_ptr + block_idx * stride_tn + batch_idx * stride_tb
-        )
+        ).to(tl.int64)
         if not block_id == -1:
             if block_id < 0:
                 block_id = -block_id - 2
@@ -57,7 +59,7 @@ def compress_score_kernel(
                             target_block_table_ptr
                             + (pos // block_size) * stride_ttn
                             + batch_idx * stride_ttb
-                        )
+                        ).to(tl.int64)
                         score_save_ptr = score_base + next_block_id * stride_sb
                     else:
                         score_save_ptr = score_save_ptr + stride_sl
