@@ -1598,3 +1598,24 @@ def test_mtp_append_chunks_large_batch_and_syncs_host_reuse(monkeypatch):
     assert runner._run_append_entries([1, 2, 3, 4, 5])
     assert chunks == [2, 2, 1]
     assert len(syncs) == 2
+
+
+def test_mtp_dynamic_candidates_are_collected_round_robin():
+    from zipage.engine.spec_mtp import MtpRunner
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.candidate_mode = True
+    runner.draft_vocab_size = 4
+    runner.base_prefix = 0
+    runner.dyn_capacity = 4
+    runner.target_config = SimpleNamespace(speculative_draft_window=8)
+    runner.vocab_size = 100
+    runner._static_id_set = {0, 1, 2}
+    runner._dyn_sig = None
+    runner._host_dyn = torch.zeros(4, dtype=torch.int64)
+    runner._draft_id_map = torch.zeros(4, dtype=torch.int64)
+    runner._inv_dirty = False
+    seq_a = SimpleNamespace(token_ids=[10, 11, 12, 13])
+    seq_b = SimpleNamespace(token_ids=[20, 21, 22, 23])
+    runner._update_draft_candidates([seq_a, seq_b], False)
+    assert runner._host_dyn.tolist() == [13, 23, 12, 22]

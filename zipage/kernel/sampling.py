@@ -65,6 +65,8 @@ def _sample_partial_kernel_seedptr(
     part_val_ptr,
     part_idx_ptr,
     V,
+    STEP: tl.constexpr,
+    MAX_BATCH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -78,7 +80,10 @@ def _sample_partial_kernel_seedptr(
     temp = tl.load(temps_ptr + row).to(tl.float32)
     use_greedy = temp <= 1e-8
     safe_temp = tl.where(use_greedy, 1.0, temp)
-    u = tl.rand(seed, row * V + offs)
+    # Distinct draft steps must consume independent Gumbel noise; including
+    # the step in the counter gives every (step, row, vocab) a unique offset.
+    offset = (STEP * MAX_BATCH + row) * V + offs
+    u = tl.rand(seed, offset)
     u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
     gumbel = -tl.log(-tl.log(u))
     score = tl.where(use_greedy, logits, logits / safe_temp + gumbel)

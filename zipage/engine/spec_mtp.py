@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import glob
+from itertools import zip_longest
 import time
 
 import torch
@@ -848,6 +849,8 @@ class MtpRunner:
                     self._sample_part_val[:bs],
                     self._sample_part_idx[:bs],
                     self.draft_vocab_size,
+                    STEP=j,
+                    MAX_BATCH=self.max_batch,
                     BLOCK=4096,
                     num_warps=8,
                 )
@@ -1161,19 +1164,22 @@ class MtpRunner:
         )
         seen = set()
         dyn = []
+        streams = []
         for seq in seqs:
             toks = seq.token_ids
             start = max(0, len(toks) - window)
-            for tok in reversed(toks[start:]):
-                t = int(tok)
-                if (
-                    t not in self._static_id_set
-                    and t not in seen
-                ):
-                    seen.add(t)
-                    dyn.append(t)
-                    if len(dyn) >= D:
-                        break
+            streams.append(reversed(toks[start:]))
+        for group in zip_longest(*streams, fillvalue=None):
+            for raw_token in group:
+                if raw_token is None:
+                    continue
+                t = int(raw_token)
+                if t in self._static_id_set or t in seen:
+                    continue
+                seen.add(t)
+                dyn.append(t)
+                if len(dyn) >= D:
+                    break
             if len(dyn) >= D:
                 break
         fill = 0

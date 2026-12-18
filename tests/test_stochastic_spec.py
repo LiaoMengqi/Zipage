@@ -175,7 +175,16 @@ def test_seedptr_sampler_greedy_matches_argmax():
     part_idx = torch.empty((2, num_blocks), dtype=torch.int64, device="cuda")
     out = torch.empty(2, dtype=torch.int64, device="cuda")
     _sample_partial_kernel_seedptr[(2, num_blocks)](
-        logits, temps, seed, part_val, part_idx, V, BLOCK=4096, num_warps=8
+        logits,
+        temps,
+        seed,
+        part_val,
+        part_idx,
+        V,
+        STEP=0,
+        MAX_BATCH=2,
+        BLOCK=4096,
+        num_warps=8,
     )
     _sample_reduce_kernel[(2,)](
         part_val,
@@ -186,6 +195,46 @@ def test_seedptr_sampler_greedy_matches_argmax():
         num_warps=4,
     )
     assert out.tolist() == torch.argmax(logits, dim=-1).tolist()
+
+
+def test_seedptr_sampler_uses_distinct_noise_per_draft_step():
+    V, B, T = 256, 4, 8
+    logits = torch.zeros(B, V, dtype=torch.float32, device="cuda")
+    temps = torch.ones(B, dtype=torch.float32, device="cuda")
+    seed = torch.tensor([12345], dtype=torch.int32, device="cuda")
+    num_blocks = (V + 4095) // 4096
+    outputs = []
+    for step in range(T):
+        part_val = torch.empty(
+            (B, num_blocks), dtype=torch.float32, device="cuda"
+        )
+        part_idx = torch.empty(
+            (B, num_blocks), dtype=torch.int64, device="cuda"
+        )
+        out = torch.empty(B, dtype=torch.int64, device="cuda")
+        _sample_partial_kernel_seedptr[(B, num_blocks)](
+            logits,
+            temps,
+            seed,
+            part_val,
+            part_idx,
+            V,
+            STEP=step,
+            MAX_BATCH=B,
+            BLOCK=4096,
+            num_warps=8,
+        )
+        _sample_reduce_kernel[(B,)](
+            part_val,
+            part_idx,
+            out,
+            NUM_BLOCKS=num_blocks,
+            BLOCK_N=1,
+            num_warps=4,
+        )
+        outputs.append(out.clone())
+    tokens = torch.stack(outputs)
+    assert bool((tokens != tokens[0]).any())
 
 
 def test_choose_spec_k_adapts_and_updates_survival():
