@@ -805,9 +805,9 @@ class ModelRunner:
                     (bt == -1).unsqueeze(1).unsqueeze(-1).unsqueeze(0),
                     -float("inf"),
                 )
-                scores = scores.view(1, 1, num_kv_heads, -1)
-                topk_mask(scores, BS)
-                topk_mask(scores, BS * (width - 1))
+                flat_scores = scores.view(1, 1, num_kv_heads, -1)
+                topk_mask(flat_scores, BS)
+                topk_mask(flat_scores, BS * (width - 1))
                 if self.lightning_redundancy:
                     lightning_redudancy_score(
                         k_comp, bt, temperature=self.redundancy_temperature

@@ -212,6 +212,49 @@ def test_raw_redundancy_accumulates_fp16_keys_in_float32():
     assert torch.isfinite(score).all()
 
 
+def test_warmup_redundancy_global_score_receives_five_dimensional_scores(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from zipage.engine import model_runner as mr
+
+    calls = []
+    monkeypatch.setattr(mr, "attn_score_rows_apply", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "attn_score_decode_step", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "read_attn_scores", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "window_mask", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "topk_mask", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "raw_redudancy_score", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "compress_kv", lambda *a, **k: None)
+    monkeypatch.setattr(mr, "compress_score", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mr,
+        "global_score",
+        lambda scores, *a, **k: calls.append(scores.ndim) or scores,
+    )
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                dtype=torch.bfloat16,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                hidden_size=32,
+            )
+        ),
+        world_size=1,
+        block_size=16,
+        score_window_tokens=4,
+        use_redundancy=True,
+        use_global_score=True,
+        lightning_redundancy=False,
+        redundancy_temperature=0.4,
+        decay_factor=0.8,
+    )
+    mr.ModelRunner.warmup_kernel_jit(runner)
+    assert calls == [5, 5]
+
+
 def test_compress_kv_and_score_compaction():
     torch.manual_seed(3)
     num_layers, num_blocks, block_size, num_kv_heads, head_dim = 1, 14, 64, 2, 96
