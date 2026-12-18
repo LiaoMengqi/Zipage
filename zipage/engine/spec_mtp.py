@@ -736,10 +736,21 @@ class MtpRunner:
         attn = self.layer.self_attn
         n = x.shape[0]
         h = self.layer.input_layernorm(x)
-        qkv = attn.qkv_proj(h)
         q_size = attn.num_heads * attn.head_dim * 2
         kv_size = attn.num_kv_heads * attn.head_dim
-        _, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
+        proj = attn.qkv_proj
+        if hasattr(proj, "weight") and not getattr(proj, "fp8", False):
+            # The fused checkpoint layout is Q(+gate), K, V.  Only the K/V
+            # rows are needed when the caller discards the attention output.
+            kv = torch.nn.functional.linear(
+                h, proj.weight[q_size:]
+            )
+            k, v = torch.split(kv, [kv_size, kv_size], dim=-1)
+        else:
+            qkv = proj(h)
+            _, k, v = torch.split(
+                qkv, [q_size, kv_size, kv_size], dim=-1
+            )
         k = attn.k_norm(k.reshape(n, attn.num_kv_heads, attn.head_dim))
         v = v.reshape(n, attn.num_kv_heads, attn.head_dim)
         cos, sin = self.rotary(positions, x.dtype)
