@@ -416,3 +416,6 @@ zipage.egg-info/requires.txt
 zipage.egg-info/dependency_links.txt
 zipage.egg-info/SOURCES.txt
 zipage.egg-info/top_level.txt
+
+# Local benchmark datasets
+benchmarks/data/
