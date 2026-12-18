@@ -35,8 +35,7 @@ def test_scheduler_limits_max_num_seqs_by_max_concurrency():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=5,
-        enable_hybrid_engine=False,
-        query_cache_len=16,
+        score_window_tokens=16,
     )
     sch = Scheduler(cfg)
     assert sch.max_num_seqs == 7
@@ -160,8 +159,7 @@ def test_scheduler_reset_drops_queues_and_rebuilds_block_pool():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=3,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     seq = Sequence(list(range(20)), SamplingParams(temperature=1.0, max_tokens=4))
@@ -188,8 +186,7 @@ def test_scheduler_caps_active_sequences_across_running_and_waiting():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=4,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = SamplingParams(temperature=1.0, max_tokens=4)
@@ -233,8 +230,7 @@ def test_scheduler_does_not_starve_partial_prefills_behind_new_request():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=4,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = SamplingParams(temperature=1.0, max_tokens=4)
@@ -263,8 +259,7 @@ def test_scheduler_prefers_waiting_requests_with_reusable_prefix():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=4,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = SamplingParams(temperature=1.0, max_tokens=4)
@@ -292,8 +287,7 @@ def test_scheduler_prioritizes_higher_priority_then_cache_affinity():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=4,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     low = Sequence(list(range(40)), SamplingParams(temperature=1.0, max_tokens=4, priority=0))
@@ -320,8 +314,7 @@ def test_scheduler_preemption_prefers_lowest_priority_and_skips_higher():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = lambda p: SamplingParams(temperature=1.0, max_tokens=4, priority=p)
@@ -355,8 +348,7 @@ def test_scheduler_preempts_running_for_higher_priority_waiting():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp0 = SamplingParams(temperature=1.0, max_tokens=8, priority=0)
@@ -405,8 +397,7 @@ def test_scheduler_reserves_free_page_for_running_decode():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = SamplingParams(temperature=1.0, max_tokens=4)
@@ -437,8 +428,7 @@ def test_scheduler_counts_preemptions():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     sp = SamplingParams(temperature=1.0, max_tokens=4)
@@ -476,8 +466,7 @@ def test_scheduler_mixes_running_decode_with_prefill_when_enabled():
         enable_prefix_cache=False,
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
-        enable_hybrid_engine=True,
-        query_cache_len=2,
+        score_window_tokens=2,
         enable_mixed_chunk=True,
     )
     sch = Scheduler(cfg)
@@ -566,8 +555,7 @@ def test_block_manager_prefix_hash_registry_is_lru_bounded():
         enable_prefix_cache=True,
         dynamic_cache_ratio=0.0,
         min_cache_pages=3,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     bm = Scheduler(cfg).block_manager
     bm.max_hash_entries = 3

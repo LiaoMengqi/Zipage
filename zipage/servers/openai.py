@@ -323,7 +323,6 @@ def main():
     parser.add_argument("--max_model_len", type=int, default=None)
     parser.add_argument("--max_num_seqs", type=int, default=128)
     parser.add_argument("--enable_async_compress", action="store_true")
-    parser.add_argument("--enable_hybrid_engine", action="store_true")
     parser.add_argument("--enable_prefix_cache", action="store_true")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.9)
     args = parser.parse_args()
@@ -337,7 +336,6 @@ def main():
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,
         enable_async_compress=args.enable_async_compress,
-        enable_hybrid_engine=args.enable_hybrid_engine,
         enable_prefix_cache=args.enable_prefix_cache,
         gpu_memory_utilization=args.gpu_memory_utilization,
     )

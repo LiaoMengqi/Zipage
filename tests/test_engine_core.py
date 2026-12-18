@@ -31,8 +31,7 @@ def make_config(
         dynamic_cache_ratio=ratio,
         min_cache_pages=min_pages or (max_cache_blocks + 1),
         max_concurrency=16,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
 
 

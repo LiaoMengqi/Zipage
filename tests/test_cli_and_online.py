@@ -102,8 +102,7 @@ def make_cpu_scheduler_config():
         dynamic_cache_ratio=0.2,
         min_cache_pages=2,
         max_concurrency=4,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
 
 

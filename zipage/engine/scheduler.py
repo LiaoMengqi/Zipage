@@ -28,7 +28,6 @@ class Scheduler:
         self.enable_prefix_cache = config.enable_prefix_cache
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
-        self.enable_hybrid_engine = config.enable_hybrid_engine
         self.block_size = self.block_manager.block_size
         Sequence.block_size = self.block_size
         self.speculative_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
@@ -252,7 +251,7 @@ class Scheduler:
             if chunk_len <= 0:
                 break
             # Split the first prefill at a shared block-aligned prefix so
-            # the hybrid prefix cache can snapshot the state there.
+            # the state prefix cache can snapshot the state there.
             prefix_limit = int(getattr(seq, "prefix_cache_len", 0) or 0)
             if prefix_limit > seq.prefill_pos:
                 chunk_len = min(chunk_len, prefix_limit - seq.prefill_pos)

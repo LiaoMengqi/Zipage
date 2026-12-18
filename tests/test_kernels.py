@@ -6,7 +6,7 @@ import torch
 cuda_available = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not cuda_available, reason="CUDA required")
 
-from zipage.kernel.attention_score import attention_score
+from reference_attention_score import attention_score
 from zipage.kernel.compress_kv import compress_kv
 from zipage.kernel.compress_score import compress_score
 from zipage.kernel.key_norm import key_norm
@@ -255,13 +255,13 @@ def test_attention_score_gqa_padded_head_dim_and_last_block_mask():
     torch.manual_seed(4)
     num_layers, num_blocks, block_size = 1, 6, 64
     num_kv_heads, num_q_heads, head_dim = 2, 4, 96
-    query_cache_len, max_blocks, max_concurrency = 8, 3, 2
+    score_window_tokens, max_blocks, max_concurrency = 8, 3, 2
     k_cache = torch.randn(
         num_layers, num_blocks, block_size, num_kv_heads, head_dim,
         device="cuda", dtype=torch.float32,
     )
     query_cache = torch.randn(
-        num_layers, max_concurrency, query_cache_len, num_q_heads, head_dim,
+        num_layers, max_concurrency, score_window_tokens, num_q_heads, head_dim,
         device="cuda", dtype=torch.float32,
     )
     block_table = torch.tensor([[0, 1, -4]], device="cuda", dtype=torch.int32)
@@ -286,11 +286,11 @@ def test_attention_score_gqa_padded_head_dim_and_last_block_mask():
     keys_rep = keys.repeat_interleave(num_q_heads // num_kv_heads, dim=1)
     raw_logits = torch.einsum("qhd,khd->hqk", q, keys_rep) * (head_dim ** -0.5)
     total = keys.shape[0]
-    for r in range(query_cache_len):
-        last_allowed = total - query_cache_len + r
+    for r in range(score_window_tokens):
+        last_allowed = total - score_window_tokens + r
         raw_logits[:, r, last_allowed + 1 :] = float("-inf")
     probs = torch.softmax(raw_logits, dim=-1)
-    probs = probs.view(num_kv_heads, num_q_heads // num_kv_heads, query_cache_len, total)
+    probs = probs.view(num_kv_heads, num_q_heads // num_kv_heads, score_window_tokens, total)
     probs = probs.max(dim=1).values.mean(dim=1)
     ref_scores = probs.view(num_layers, 1, num_kv_heads, max_blocks, block_size)
     torch.testing.assert_close(scores, ref_scores, atol=2e-2, rtol=2e-2)
@@ -331,27 +331,6 @@ def test_compress_kv_in_place_safe():
     )
     torch.testing.assert_close(out_k, torch.stack(expected_k))
     torch.testing.assert_close(out_v, torch.stack(expected_v))
-
-
-def test_store_query_cache_simple():
-    total_n, max_seqs, qlen, heads, dim = 8, 4, 4, 3, 8
-    query = torch.randn(total_n, heads, dim, device="cuda", dtype=torch.float32)
-    qcache = torch.zeros(
-        max_seqs, qlen, heads, dim, device="cuda", dtype=torch.float32
-    )
-    slot_mapping = torch.tensor(
-        [[2, 1, 0], [3, 1, 1], [5, 1, 2], [7, 0, 3]],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    from zipage.kernel.store_query_cache import store_query_cache
-
-    store_query_cache(query, qcache, slot_mapping)
-    for row, (pos, seq_id, slot) in enumerate(slot_mapping.tolist()):
-        torch.testing.assert_close(qcache[seq_id, slot], query[pos])
-    # untouched slots stay zero
-    assert qcache[0, 0].abs().sum().item() == 0
-    assert qcache[1, 3].abs().sum().item() == 0
 
 
 def test_window_mask_last_block_only():
@@ -417,7 +396,7 @@ def test_prepare_prefill_slot_and_score_row_mapping():
     runner = object.__new__(ModelRunner)
     runner.block_size = 64
     runner.is_hybrid = False
-    runner.query_cache_len = 8
+    runner.score_window_tokens = 8
 
     # Single-block chunk ending at block boundary marks the tail query rows.
     seq = Sequence(list(range(64)))

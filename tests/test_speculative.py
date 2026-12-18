@@ -140,8 +140,7 @@ def _make_scheduler():
         dynamic_cache_ratio=0.0,
         min_cache_pages=4,
         max_concurrency=4,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     return Scheduler(cfg)
 
@@ -244,8 +243,7 @@ def test_scheduler_preempts_compressed_peer_to_make_progress():
         dynamic_cache_ratio=0.0,
         min_cache_pages=2,
         max_concurrency=4,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
         speculative_tokens=0,
     )
     sch = Scheduler(cfg)

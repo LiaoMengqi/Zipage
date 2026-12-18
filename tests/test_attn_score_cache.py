@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from zipage.kernel.attention_score import attention_score
+from reference_attention_score import attention_score
 from zipage.kernel.attn_score_cache import (
     attn_score_decode_step,
     attn_score_rows_apply,

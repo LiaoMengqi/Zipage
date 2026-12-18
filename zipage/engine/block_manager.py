@@ -139,47 +139,6 @@ class BlockManager:
         while len(self.hash_to_block_id) > self.max_hash_entries:
             self.hash_to_block_id.popitem(last=False)
 
-    def allocate(self, seq: Sequence):
-        # Legacy upfront allocator (non-chunked). Prefer try_allocate_prefix +
-        # ensure_prefill_blocks for chunked prefill.
-        assert not seq.block_table
-        h = -1
-        cache_miss = False
-        for i in range(seq.num_blocks):
-            token_ids = seq.block(i)
-            h = (
-                self.compute_hash(token_ids, h)
-                if (len(token_ids) == self.block_size and self.enable_prefix_cache)
-                else -1
-            )
-            block_id = self.hash_to_block_id.get(h, -1)
-            may_save_query = (
-                i == seq.num_blocks - 1 and seq.num_blocks >= self.max_blocks_per_seq
-            )
-            if (
-                block_id == -1
-                or self.blocks[block_id].token_ids != token_ids
-                or may_save_query
-            ):
-                cache_miss = True
-            if cache_miss:
-                block_id = self.free_block_ids[0]
-                block = self._allocate_block(block_id)
-            else:
-                seq.num_cached_tokens += self.block_size
-                seq.kv_len += self.block_size
-                seq.prefill_pos += self.block_size
-                if block_id in self.used_block_ids:
-                    block = self.blocks[block_id]
-                    block.ref_count += 1
-                else:
-                    block = self._allocate_block(block_id)
-            if h != -1:
-                block.update(h, token_ids)
-                self._store_hash(h, block_id)
-            seq.block_table.append(block_id)
-            seq.block_hashes.append(h)
-
     def try_allocate_prefix(self, seq: Sequence):
         """Match and attach as many leading full prompt blocks as possible.
 
@@ -328,14 +287,6 @@ class BlockManager:
         if len(block_table) < limit:
             return len(self.free_block_ids) > 0
         return self.may_compress(seq)
-
-    def can_append(self, seq: Sequence) -> bool:
-        block_idx = seq.kv_len // self.block_size
-        if block_idx < len(seq.block_table):
-            return True
-        if len(seq.block_table) < self.max_pages_for(seq):
-            return len(self.free_block_ids) > 0
-        return False
 
     def may_append(self, seq: Sequence):
         if seq.require_compress:

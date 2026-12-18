@@ -115,8 +115,8 @@ class ModelRunner:
         self._slot_commit_dst_cache = {}
         self._slot_commit_src_cache = {}
         self._slot_synced_rids = None
-        # CPU snapshots of hybrid (KV + GDN + MTP) states at a common
-        # system/tools prefix boundary, keyed by a hash of that prefix.
+        # CPU snapshots of prefix states (KV, scores, and optional GDN/MTP
+        # state) at a common block-aligned prefix boundary, keyed by a hash.
         self.memory_manager = MemoryManager(
             cpu_budget_bytes=int(
                 getattr(config, "prefix_cache_cpu_mb", 2048)
@@ -129,8 +129,8 @@ class ModelRunner:
             * 1024
             * 1024,
         )
-        self._hybrid_prefix_lock = threading.Lock()
-        self._hybrid_prefix_pending: set[bytes] = set()
+        self._state_prefix_lock = threading.Lock()
+        self._state_prefix_pending: set[bytes] = set()
         self._prefix_cache_epoch = 0
         self._hybrid_gdn_modules = None
         self._spec_surv = None
@@ -144,7 +144,7 @@ class ModelRunner:
         self.compress_event = compress_event
         self.compress_done_event = compress_done_event
 
-        self.query_cache_len = config.query_cache_len
+        self.score_window_tokens = config.score_window_tokens
 
         self.use_global_score = config.use_global_score
         self.max_norm = config.max_norm
@@ -259,7 +259,7 @@ class ModelRunner:
             flush=True,
         )
         self.allocate_kv_cache(
-            self.query_cache_len,
+            self.score_window_tokens,
             self.max_blocks_per_seq,
         )
         self.warmup_kernel_jit()
@@ -472,7 +472,7 @@ class ModelRunner:
             self.free_request_states([seq.request_id for seq in seqs])
         torch.cuda.empty_cache()
 
-    def allocate_kv_cache(self, query_cache_len=16, max_block_perseq=8):
+    def allocate_kv_cache(self, score_window_tokens=16, max_block_perseq=8):
         config = self.config
         hf_config = config.hf_config
         free, total = torch.cuda.mem_get_info()
@@ -609,7 +609,7 @@ class ModelRunner:
                     module._kv_layer_idx = layer_id
                     module.score_block_size = self.block_size
                     module.score_tail_start = (
-                        self.block_size - self.query_cache_len
+                        self.block_size - self.score_window_tokens
                     )
                 layer_id += 1
 
@@ -622,7 +622,7 @@ class ModelRunner:
         dtype = hf.dtype
         device = "cuda"
         BS = self.block_size
-        QCL = self.query_cache_len
+        QCL = self.score_window_tokens
         tail = BS - QCL
         num_q_heads = hf.num_attention_heads // self.world_size
         num_kv_heads = hf.num_key_value_heads // self.world_size
@@ -781,17 +781,17 @@ class ModelRunner:
         self._spec_surv = None
         self._spec_last_k = 0
         self._spec_steps = 0
-        with self._hybrid_prefix_lock:
+        with self._state_prefix_lock:
             self._prefix_cache_epoch += 1
-            self._hybrid_prefix_pending.clear()
+            self._state_prefix_pending.clear()
         self.memory_manager.clear_cpu()
         self.time_record = defaultdict(int)
         torch.cuda.synchronize()
 
     # ------------------------------------------------------------------
-    # Hybrid block-hash prefix state cache
+    # Block-hash prefix state snapshot cache
     # ------------------------------------------------------------------
-    def lookup_hybrid_prefix(self, block_hashes):
+    def lookup_state_prefix(self, block_hashes):
         """Return the longest cached snapshot matching a block-hash chain.
 
         ``block_hashes`` contains the chain hashes of full blocks in logical
@@ -815,7 +815,7 @@ class ModelRunner:
         return self._hybrid_gdn_modules
 
     @torch.inference_mode()
-    def capture_hybrid_prefix(self, seq, prefix_len: int, key=None) -> bool:
+    def capture_state_prefix(self, seq, prefix_len: int, key=None) -> bool:
         """Snapshot the hybrid state after prefilling ``prefix_len`` tokens.
 
         Large KV/score page tensors are cloned on GPU and copied to CPU by a
@@ -840,14 +840,14 @@ class ModelRunner:
                     seq.token_ids[start : start + self.block_size]
                 )
                 key = BlockManager.compute_hash(block, key)
-        with self._hybrid_prefix_lock:
-            if self.memory_manager.contains(key) or key in self._hybrid_prefix_pending:
+        with self._state_prefix_lock:
+            if self.memory_manager.contains(key) or key in self._state_prefix_pending:
                 return True
-            self._hybrid_prefix_pending.add(key)
+            self._state_prefix_pending.add(key)
         n_pages = (int(seq.kv_len) + self.block_size - 1) // self.block_size
         if n_pages <= 0 or n_pages > len(seq.block_table):
-            with self._hybrid_prefix_lock:
-                self._hybrid_prefix_pending.discard(key)
+            with self._state_prefix_lock:
+                self._state_prefix_pending.discard(key)
             return False
         pages = list(seq.block_table[:n_pages])
         staging_bytes = 0
@@ -892,7 +892,7 @@ class ModelRunner:
             }
             epoch = self._prefix_cache_epoch
             thread = threading.Thread(
-                target=self._finish_hybrid_prefix_capture,
+                target=self._finish_state_prefix_capture,
                 args=(key, entry, staging_bytes, epoch),
                 name="zipage-prefix-cache",
                 daemon=True,
@@ -902,15 +902,15 @@ class ModelRunner:
         except Exception as exc:
             if staging_bytes:
                 self.memory_manager.release_gpu(staging_bytes)
-            with self._hybrid_prefix_lock:
-                self._hybrid_prefix_pending.discard(key)
+            with self._state_prefix_lock:
+                self._state_prefix_pending.discard(key)
             print(
-                f"[zipage] hybrid prefix cache capture failed: {exc}",
+                f"[zipage] state prefix cache capture failed: {exc}",
                 flush=True,
             )
             return False
 
-    def _finish_hybrid_prefix_capture(
+    def _finish_state_prefix_capture(
         self, key, entry, staging_bytes=0, epoch=0
     ) -> None:
         """Background D2H copy for a GPU-cloned hybrid prefix snapshot."""
@@ -924,23 +924,23 @@ class ModelRunner:
             nbytes = tensor_nbytes(entry)
             if not self.memory_manager.put(key, entry, nbytes):
                 print(
-                    "[zipage] hybrid prefix cache entry rejected: "
+                    "[zipage] state prefix cache entry rejected: "
                     f"{nbytes / 2**20:.1f} MiB exceeds CPU budget",
                     flush=True,
                 )
         except Exception as exc:
             print(
-                f"[zipage] hybrid prefix cache D2H copy failed: {exc}",
+                f"[zipage] state prefix cache D2H copy failed: {exc}",
                 flush=True,
             )
         finally:
             if staging_bytes:
                 self.memory_manager.release_gpu(staging_bytes)
-            with self._hybrid_prefix_lock:
-                self._hybrid_prefix_pending.discard(key)
+            with self._state_prefix_lock:
+                self._state_prefix_pending.discard(key)
 
     @torch.inference_mode()
-    def restore_hybrid_prefix(self, seq, entry) -> bool:
+    def restore_state_prefix(self, seq, entry) -> bool:
         """Restore a cached hybrid prefix into a freshly allocated sequence."""
         k = entry["k"]
         n_pages = int(k.shape[1])
@@ -976,7 +976,7 @@ class ModelRunner:
             return True
         except Exception as exc:
             print(
-                f"[zipage] hybrid prefix cache restore failed: {exc}",
+                f"[zipage] state prefix cache restore failed: {exc}",
                 flush=True,
             )
             return False
@@ -1046,7 +1046,7 @@ class ModelRunner:
                     }
                 )
             # Forward-time attention-score accumulation only needs the last
-            # query_cache_len slots of the last block touched by this chunk
+            # score_window_tokens slots of the last block touched by this chunk
             # (earlier blocks' tail queries are superseded by later blocks).
             if chunk_len > 0 and seq.block_table:
                 last_logical = kv_start + chunk_len - 1
@@ -1054,7 +1054,7 @@ class ModelRunner:
                 qcache_start = (
                     last_block_idx * self.block_size
                     + self.block_size
-                    - self.query_cache_len
+                    - self.score_window_tokens
                 )
                 start_logical = max(kv_start, qcache_start)
                 end_logical = kv_start + chunk_len
@@ -1188,7 +1188,7 @@ class ModelRunner:
             scores = read_attn_scores(
                 score_cache,
                 block_tables,
-                self.query_cache_len,
+                self.score_window_tokens,
                 k_cache.dtype,
             )
             ed.record(self.compress_stream)
@@ -1302,7 +1302,7 @@ class ModelRunner:
 
             # window mask
             st, ed, name = record("window_mask")
-            scores = window_mask(scores, block_tables, self.query_cache_len)
+            scores = window_mask(scores, block_tables, self.score_window_tokens)
             ed.record(self.compress_stream)
             times.append((name, st, ed))
 
@@ -2235,7 +2235,7 @@ class ModelRunner:
         the speculative verify graph (batched over sequences)."""
         if not hasattr(self, "attn_score_cache") or self.attn_score_cache.numel() == 0:
             return
-        tail_start = self.block_size - self.query_cache_len
+        tail_start = self.block_size - self.score_window_tokens
         q_rows = []
         row_batch = []
         row_slots = []

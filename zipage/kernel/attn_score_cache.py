@@ -4,8 +4,8 @@ Instead of caching recent queries per sequence (query slots), attention layers
 score their own queries against the KV cache during the forward pass and
 accumulate (max-over-query-heads) softmax probabilities into a per-token score
 cache indexed by physical KV block.  At compression time the accumulated sum is
-divided by ``query_cache_len`` to reproduce the mean over the last
-``query_cache_len`` tail queries of the last block.
+divided by ``score_window_tokens`` to reproduce the mean over the last
+``score_window_tokens`` tail queries of the last block.
 """
 
 import triton
@@ -497,13 +497,13 @@ def attn_score_rows_apply(
 def read_attn_scores(
     score_cache: torch.Tensor,
     block_tables: torch.Tensor,
-    query_cache_len: int,
+    score_window_tokens: int,
     out_dtype: torch.dtype,
 ):
     """Gather accumulated scores for block_tables into attention_score layout.
 
     Returns [num_layers, batch, H_kv, max_blocks, block_size] with scores
-    divided by ``query_cache_len``.
+    divided by ``score_window_tokens``.
     """
     num_layers, _, block_size, num_kv_heads = score_cache.shape
     batch_size, max_num_blocks_per_seq = block_tables.shape
@@ -527,7 +527,7 @@ def read_attn_scores(
         **_strides(score_cache, "sy", "sb", "ss", "sh"),
         **_strides(block_tables, "tb", "tn"),
         **_strides(out, "oy", "ob", "oh", "obl", "os"),
-        inv_qcl=1.0 / float(query_cache_len),
+        inv_qcl=1.0 / float(score_window_tokens),
         block_size=block_size,
         BLOCK_S=BLOCK_S,
         batch_size=batch_size,

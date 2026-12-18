@@ -116,7 +116,6 @@ class LLMEngine:
         self._compress_task_seqs: list[Sequence] | None = None
         self.run_future = None
         self.enable_async_compress = config.enable_async_compress
-        self.enable_hybrid_engine = config.enable_hybrid_engine
 
         # Add threading events for task completion
         self.compress_task_event = threading.Event()
@@ -344,7 +343,7 @@ class LLMEngine:
             # Also probe the snapshot cache directly by block-chain hash.
             # This keeps a cached snapshot usable even after its original
             # prompt hash chain has been evicted from the recent-prompt index.
-            lookup = getattr(self.model_runner, "lookup_hybrid_prefix", None)
+            lookup = getattr(self.model_runner, "lookup_state_prefix", None)
             cached = lookup(chain) if lookup is not None else None
             if cached is not None:
                 common = max(common, int(cached.get("prefix_len", 0) or 0))
@@ -392,7 +391,7 @@ class LLMEngine:
             return True
         return bool(getattr(config, "enable_compressed_prefix_cache", False))
 
-    def _try_restore_hybrid_prefix(self, seq) -> bool:
+    def _try_restore_state_prefix(self, seq) -> bool:
         """Attach a cached state snapshot (KV/scores and optional GDN/MTP)."""
         if not self._prefix_state_enabled():
             return False
@@ -405,7 +404,7 @@ class LLMEngine:
         n_blocks = prefix_len // self._block_prefix_index.block_size
         if n_blocks <= 0:
             return False
-        entry = self.model_runner.lookup_hybrid_prefix(
+        entry = self.model_runner.lookup_state_prefix(
             list(hashes[:n_blocks])
         )
         if entry is None:
@@ -420,7 +419,7 @@ class LLMEngine:
             seq.compressed = previous_compressed
             self.time_record["prefix_cache_misses"] += 1
             return False
-        if not self.model_runner.restore_hybrid_prefix(seq, entry):
+        if not self.model_runner.restore_state_prefix(seq, entry):
             block_manager.deallocate(seq)
             seq.compressed = previous_compressed
             self.time_record["prefix_cache_misses"] += 1
@@ -439,7 +438,7 @@ class LLMEngine:
         self.time_record["prefix_cache_hits"] += 1
         return True
 
-    def _maybe_capture_hybrid_prefix(self, seqs) -> None:
+    def _maybe_capture_state_prefix(self, seqs) -> None:
         """Snapshot hybrid or compressed full-attention state at prefix end."""
         if not self._prefix_state_enabled():
             return
@@ -462,7 +461,7 @@ class LLMEngine:
                 )
             if (
                 seq.prefill_pos == prefix_len
-                and self.model_runner.capture_hybrid_prefix(
+                and self.model_runner.capture_state_prefix(
                     seq, prefix_len, key=key
                 )
             ):
@@ -543,7 +542,7 @@ class LLMEngine:
                 return
             if command[0] == "add":
                 seq = command[1]
-                self._try_restore_hybrid_prefix(seq)
+                self._try_restore_state_prefix(seq)
                 self.scheduler.add(seq)
                 continue
             if command[0] == "add_turn":
@@ -824,7 +823,7 @@ class LLMEngine:
     def _run_task(self, run_seqs: list[Sequence], is_prefill: bool):
         token_ids = self.model_runner.call("run", run_seqs, is_prefill)
         if is_prefill:
-            self._maybe_capture_hybrid_prefix(run_seqs)
+            self._maybe_capture_state_prefix(run_seqs)
         return self.scheduler.postprocess(run_seqs, token_ids)
 
     def _maybe_limit_spec_batch(
@@ -947,7 +946,7 @@ class LLMEngine:
         if events is None:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             if is_prefill:
-                self._maybe_capture_hybrid_prefix(seqs)
+                self._maybe_capture_state_prefix(seqs)
             events = self.scheduler.postprocess(seqs, token_ids)
         end_time = perf_counter()
         if is_prefill:

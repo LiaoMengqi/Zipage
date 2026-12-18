@@ -33,7 +33,9 @@ class Config:
     min_cache_pages: int = 0
     # Recent-query window for compression attention scoring (scores are
     # accumulated during forward passes; no per-sequence query cache slots).
-    query_cache_len: int = 16
+    score_window_tokens: int = 16
+    # Deprecated compatibility alias for score_window_tokens.
+    query_cache_len: int | None = None
     # global score config
     use_global_score: bool = False
     decay_factor: float = 0.8
@@ -49,8 +51,6 @@ class Config:
     pooling_size: int = 5
     # engine config
     enable_async_compress: bool = False
-    enable_hybrid_engine: bool = False
-    strict_max_blocks: bool = False
     enable_prefix_cache: bool = False
     # Full-attention models: cache compressed prefix states as opaque snapshots.
     enable_compressed_prefix_cache: bool = False
@@ -93,6 +93,9 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        if self.query_cache_len is not None:
+            self.score_window_tokens = int(self.query_cache_len)
+        self.query_cache_len = int(self.score_window_tokens)
         hf_config = AutoConfig.from_pretrained(self.model)
         # Multimodal wrappers (Qwen3.5, MiniCPM-V-4.7) keep the language
         # decoder under text_config; Zipage runs the text backbone here.
@@ -127,8 +130,8 @@ class Config:
                 )
             if self.enable_prefix_cache:
                 print(
-                    "[zipage] hybrid prefix cache enabled: caching "
-                    "system/tools prefix states across sessions"
+                    "[zipage] state prefix cache enabled: caching "
+                    "shared block-aligned prefix states across sessions"
                 )
         model_max_len = int(
             getattr(self.hf_config, "max_position_embeddings", 0) or 0
@@ -143,7 +146,7 @@ class Config:
         assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
-        assert 1 <= self.query_cache_len <= self.kvcache_block_size
+        assert 1 <= self.score_window_tokens <= self.kvcache_block_size
         assert self.redudancy_temperature > 0
         if self.draft_model is not None:
             assert os.path.isdir(self.draft_model), (

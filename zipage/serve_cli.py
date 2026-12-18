@@ -209,9 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
     parser.add_argument("--enable-async-compress", action="store_true")
-    parser.add_argument("--enable-hybrid-engine", action="store_true")
-    parser.add_argument("--enable-prefix-cache", action="store_true")
-    parser.add_argument("--enable-compressed-prefix-cache", action="store_true")
+    from zipage.cli_args import add_prefix_cache_args, add_score_window_arg
+
+    add_prefix_cache_args(parser)
     parser.add_argument("--enable-mixed-chunk", action="store_true")
     parser.add_argument("--use-global-score", action="store_true")
     parser.add_argument("--decay-factor", type=float, default=0.8)
@@ -234,7 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--continues-pooling", action="store_true")
     parser.add_argument("--use-attention-sink", action="store_true")
     parser.add_argument("--sink-len", type=int, default=4)
-    parser.add_argument("--query-cache-len", type=int, default=16)
+    add_score_window_arg(parser)
     parser.add_argument("--layer-stride", type=int, default=8)
     parser.add_argument("--max-compress-blocks", type=int, default=600)
     parser.add_argument(
@@ -360,7 +360,6 @@ def main(argv=None):
         fp8_weights=args.fp8_weights,
         enforce_eager=not use_cuda_graph,
         enable_async_compress=args.enable_async_compress,
-        enable_hybrid_engine=args.enable_hybrid_engine,
         enable_prefix_cache=args.enable_prefix_cache,
         enable_compressed_prefix_cache=args.enable_compressed_prefix_cache,
         enable_mixed_chunk=args.enable_mixed_chunk,
@@ -377,7 +376,7 @@ def main(argv=None):
         continues_pooling=args.continues_pooling,
         use_attention_sink=args.use_attention_sink,
         sink_len=args.sink_len,
-        query_cache_len=args.query_cache_len,
+        score_window_tokens=args.score_window_tokens,
         layer_stride=args.layer_stride,
         max_compress_blocks=args.max_compress_blocks,
         draft_model=draft_model,

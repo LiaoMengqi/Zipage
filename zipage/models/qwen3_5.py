@@ -505,7 +505,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def snapshot_gdn_state(self, request_id: int):
         """Return a CPU snapshot of this layer's per-request GDN state.
 
-        Used by the hybrid prefix cache at a shared system/tools boundary.
+        Used by the state prefix cache at a shared system/tools boundary.
         The replay checkpoint is already stored transposed; copy it as-is so
         restoring is a straight device copy.
         """

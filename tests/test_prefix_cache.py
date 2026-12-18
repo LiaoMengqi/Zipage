@@ -119,8 +119,8 @@ def test_state_restore_sets_compressed_before_block_allocation():
             enable_prefix_cache=True,
             enable_compressed_prefix_cache=True,
         ),
-        lookup_hybrid_prefix=lambda hashes: entry,
-        restore_hybrid_prefix=lambda seq, e: calls.append(("restore", seq.compressed)) or True,
+        lookup_state_prefix=lambda hashes: entry,
+        restore_state_prefix=lambda seq, e: calls.append(("restore", seq.compressed)) or True,
     )
     engine._block_prefix_index = BlockPrefixIndex(
         block_size=4, max_prompts=4, window_tokens=1024
@@ -139,7 +139,7 @@ def test_state_restore_sets_compressed_before_block_allocation():
     seq = Sequence(list(range(16)), SamplingParams(temperature=1.0, max_tokens=4))
     seq.prefix_cache_len = 12
     seq._prefix_block_hashes = [1, 2, 3]
-    assert engine._try_restore_hybrid_prefix(seq) is True
+    assert engine._try_restore_state_prefix(seq) is True
     assert calls[0] == ("ensure", True)
     assert calls[1] == ("restore", True)
     assert seq.compressed is True
@@ -162,26 +162,26 @@ def _runner_with_entries(tokens, lengths):
     return runner
 
 
-def test_lookup_hybrid_prefix_by_block_hash_chain_picks_longest_match():
+def test_lookup_state_prefix_by_block_hash_chain_picks_longest_match():
     first = list(range(4))
     second = list(range(100, 104))
     third = list(range(200, 204))
     runner = _runner_with_entries(first + second + third, [4, 8, 12])
     index = BlockPrefixIndex(block_size=4, window_tokens=1024)
-    chosen = runner.lookup_hybrid_prefix(
+    chosen = runner.lookup_state_prefix(
         index.chain_hashes(first + second + third)
     )
     assert chosen["prefix_len"] == 12
     # A differing later block falls back to the longest matching boundary.
-    chosen = runner.lookup_hybrid_prefix(
+    chosen = runner.lookup_state_prefix(
         index.chain_hashes(first + second + [999, 999, 999, 999])
     )
     assert chosen["prefix_len"] == 8
-    chosen = runner.lookup_hybrid_prefix(
+    chosen = runner.lookup_state_prefix(
         index.chain_hashes(first + [777, 777, 777, 777])
     )
     assert chosen["prefix_len"] == 4
-    assert runner.lookup_hybrid_prefix(
+    assert runner.lookup_state_prefix(
         index.chain_hashes([999, 999, 999, 999])
     ) is None
 
@@ -266,8 +266,7 @@ def test_shared_prefix_compression_keeps_an_unshared_active_page():
         dynamic_cache_ratio=0.0,
         min_cache_pages=3,
         max_concurrency=16,
-        enable_hybrid_engine=False,
-        query_cache_len=2,
+        score_window_tokens=2,
     )
     sch = Scheduler(cfg)
     tokens = list(range(20))

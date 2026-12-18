@@ -8,7 +8,7 @@ from zipage.kernel.utils import _strides
 def window_mask_kernel(
     scores_ptr,
     block_table_ptr,
-    query_cache_len: tl.constexpr,
+    score_window_tokens: tl.constexpr,
     block_size: tl.int32,
     max_num_blocks_per_seq: tl.int32,
     num_kv_heads: tl.int32,
@@ -32,7 +32,7 @@ def window_mask_kernel(
         if not block_id == -1:
             if block_id < 0:
                 block_id = -block_id - 2
-                offset = block_size - query_cache_len + tl.arange(0, query_cache_len)
+                offset = block_size - score_window_tokens + tl.arange(0, score_window_tokens)
                 score_base = (
                     scores_ptr
                     + batch_idx * stride_sb
@@ -44,13 +44,13 @@ def window_mask_kernel(
                 tl.store(score_ptr, float("inf"))
 
 
-def window_mask(scores: torch.Tensor, block_table: torch.Tensor, query_cache_len: int):
+def window_mask(scores: torch.Tensor, block_table: torch.Tensor, score_window_tokens: int):
     """
-    set the scores of the last query_cache_len tokens to float("inf")
+    set the scores of the last score_window_tokens tokens to float("inf")
     Arguments:
         scores: Shape (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq, block_size)
         block_table: Shape (batch_size, max_num_blocks_per_seq)
-        query_cache_len: int
+        score_window_tokens: int
     Returns:
         scores: Shape (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq, block_size)
     """
@@ -61,7 +61,7 @@ def window_mask(scores: torch.Tensor, block_table: torch.Tensor, query_cache_len
     window_mask_kernel[grid_window_mask](
         scores,
         block_table,
-        query_cache_len,
+        score_window_tokens,
         block_size,
         max_num_blocks_per_seq,
         num_kv_heads,

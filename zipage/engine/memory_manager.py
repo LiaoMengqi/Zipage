@@ -1,8 +1,8 @@
 """Unified accounting for offloaded state and transient GPU snapshot buffers.
 
-Zipage keeps CPU copies of hybrid-model prefix states so that later
-conversations can skip prefilling a shared system/tools prefix.  Those copies
-can be large (KV pages, score caches, GDN checkpoints and MTP context), so
+Zipage keeps CPU copies of prefix states so that later requests can skip
+prefilling a shared block-aligned prefix.  Those copies can be large (KV
+pages, score caches, GDN checkpoints and MTP context), so
 they need the same explicit budgets and LRU eviction as GPU pools instead of
 an unbounded dictionary.
 """
@@ -158,4 +158,3 @@ class MemoryManager:
                 "evictions": self.entries_evicted,
                 "rejections": self.rejections,
             }
-

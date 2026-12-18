@@ -419,3 +419,6 @@ zipage.egg-info/top_level.txt
 
 # Local benchmark datasets
 benchmarks/data/
+
+# Python packaging metadata
+*.egg-info/

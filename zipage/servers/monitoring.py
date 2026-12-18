@@ -141,7 +141,7 @@ def collect_stats(
             "max_cache_blocks_per_seq",
             "dynamic_cache_ratio",
             "min_cache_pages",
-            "query_cache_len",
+            "score_window_tokens",
             "gpu_memory_utilization",
             "enable_prefix_cache",
             "is_hybrid",
