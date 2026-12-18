@@ -193,6 +193,25 @@ def test_raw_redundancy_padded_head_dim_and_batch_broadcast():
         raw_redudancy_score(key_cache, block_table, temperature=0.0)
 
 
+def test_raw_redundancy_accumulates_fp16_keys_in_float32():
+    torch.manual_seed(4)
+    key_cache = torch.randn(
+        1, 4, 64, 1, 32, device="cuda", dtype=torch.float16
+    )
+    block_table = torch.tensor(
+        [[0, 1, -1]], device="cuda", dtype=torch.int32
+    )
+    logits, score = raw_redudancy_score(
+        key_cache,
+        block_table,
+        threshold=2.0,
+        return_logits=True,
+    )
+    assert logits.dtype == torch.float32
+    assert score.dtype == torch.float32
+    assert torch.isfinite(score).all()
+
+
 def test_compress_kv_and_score_compaction():
     torch.manual_seed(3)
     num_layers, num_blocks, block_size, num_kv_heads, head_dim = 1, 14, 64, 2, 96

@@ -20,7 +20,6 @@ def raw_redudancy_score_kernel(
     stride_sy: tl.int64,
     stride_sz,
     stride_sh,
-    stride_sn,
     stride_sb,
     stride_sl,
     stride_ny: tl.int64,
@@ -109,7 +108,6 @@ def raw_redudancy_score_kernel(
                         + head_idx * stride_sh
                         + m_block_idx * stride_sb
                         + layer_id * stride_sy
-                        + n_block_idx * stride_sn
                     )
                     for m_block_offset in range(block_size - BLOCK_M, -1, -BLOCK_M):
                         m_rows = m_block_offset + offs_m
@@ -121,7 +119,6 @@ def raw_redudancy_score_kernel(
                             mask=m_mask[:, None] & dmask[None, :],
                             other=0.0,
                         )
-                        raw_dtype = m_key.dtype
                         m_norm = tl.load(
                             m_norm_base + m_rows * stride_nl,
                             mask=m_mask,
@@ -143,13 +140,12 @@ def raw_redudancy_score_kernel(
                         similarity = tl.where(last_threshold_mask, 0.0, similarity)
                         similarity = tl.sum(similarity, axis=1)
                         zo = (tl.max(last_threshold_mask.to(tl.int32), axis=0) > 0) | zo
-                        s_val = tl.load(
-                            s_base + m_rows * stride_sl, mask=m_mask, other=0.0
-                        )
-                        s_val = similarity + s_val
-                        tl.store(
+                        # FP32 atomic accumulation removes the quadratic
+                        # per-source-page workspace while preserving the
+                        # threshold-filtered score semantics.
+                        tl.atomic_add(
                             s_base + m_rows * stride_sl,
-                            s_val.to(raw_dtype),
+                            similarity,
                             mask=m_mask,
                         )
 
@@ -187,11 +183,10 @@ def raw_redudancy_score(
             batch_size,
             num_kv_heads,
             max_num_blocks_per_seq,
-            max_num_blocks_per_seq,
             block_size,
         ),
         device=key_cache.device,
-        dtype=key_cache.dtype,
+        dtype=torch.float32,
     )
 
     grid = (batch_size * num_kv_heads * max_num_blocks_per_seq, num_layers)
@@ -202,7 +197,7 @@ def raw_redudancy_score(
         norm,
         block_table,
         **_strides(key_cache, "ky", "kb", "kl", "kh", "kd"),
-        **_strides(redudancy, "sy", "sz", "sh", "sn", "sb", "sl"),
+        **_strides(redudancy, "sy", "sz", "sh", "sb", "sl"),
         **_strides(norm, "ny", "nz", "nh", "nb", "nl"),
         **_strides(block_table, "tz", "tb"),
         max_num_blocks_per_seq=max_num_blocks_per_seq,
@@ -216,7 +211,6 @@ def raw_redudancy_score(
         num_warps=4,
     )
     del norm
-    redudancy = redudancy.sum(dim=-3)
     mask = (block_table == -1).unsqueeze(1).unsqueeze(-1).unsqueeze(0)
     redudancy.masked_fill_(mask, float("-inf"))
 
