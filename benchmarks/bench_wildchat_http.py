@@ -38,6 +38,41 @@ def _wait_running(base, minimum, timeout):
         time.sleep(0.02)
 
 
+def _stream_chat(base, body, timeout=900):
+    req = urllib.request.Request(
+        base + "/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    ttft = None
+    chunks = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"]))
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            content = (choices[0].get("delta") or {}).get("content")
+            if content:
+                if ttft is None:
+                    ttft = time.perf_counter() - t0
+                chunks += 1
+    elapsed = time.perf_counter() - t0
+    return resp.status, ttft, chunks, elapsed
+
+
 def load_prompts(path, count):
     parquet = pq.ParquetFile(path)
     prompts = []
@@ -76,6 +111,7 @@ def main():
     parser.add_argument("--wave-max-tokens", type=int, default=256)
     parser.add_argument("--rest-max-tokens", type=int, default=64)
     parser.add_argument("--ignore-eos", action="store_true", default=True)
+    parser.add_argument("--stream", action="store_true")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
@@ -90,8 +126,18 @@ def main():
             "max_tokens": max_tokens,
             "temperature": 0,
             "ignore_eos": args.ignore_eos,
-            "stream": False,
+            "stream": args.stream,
         }
+        if args.stream:
+            status, ttft, chunks, elapsed = _stream_chat(base, body)
+            return {
+                "status": status,
+                "latency_s": elapsed,
+                "ttft_s": ttft,
+                "chunks": chunks,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+            }
         t0 = time.perf_counter()
         status, payload = _http(base, "POST", "/v1/chat/completions", body)
         elapsed = time.perf_counter() - t0
@@ -124,8 +170,16 @@ def main():
     timings = after.get("timings") or {}
     statuses = [r["status"] for r in results]
     latencies = sorted(r["latency_s"] for r in results)
-    output_tokens = sum(r["completion_tokens"] for r in results)
-    input_tokens = sum(r["prompt_tokens"] for r in results)
+    latency_stats = after.get("latency") or {}
+    if args.stream:
+        output_tokens = int(latency_stats.get("generation_tokens_total", 0) or 0)
+        input_tokens = int(latency_stats.get("prompt_tokens_total", 0) or 0)
+    else:
+        output_tokens = sum(r["completion_tokens"] for r in results)
+        input_tokens = sum(r["prompt_tokens"] for r in results)
+    ttfts = sorted(
+        r["ttft_s"] for r in results if r.get("ttft_s") is not None
+    )
     summary = {
         "workload": {
             "dataset": args.dataset,
@@ -148,6 +202,12 @@ def main():
         "latency_p50_s": latencies[len(latencies) // 2],
         "latency_p95_s": latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))],
         "max_latency_s": latencies[-1],
+        "ttft_p50_s": ttfts[len(ttfts) // 2] if ttfts else None,
+        "ttft_p95_s": (
+            ttfts[min(len(ttfts) - 1, int(len(ttfts) * 0.95))] if ttfts else None
+        ),
+        "ttft_max_s": ttfts[-1] if ttfts else None,
+        "server_ttft": latency_stats.get("ttft"),
         "mixed_steps": int(timings.get("mixed_steps", 0) or 0),
         "mixed_tokens": int(timings.get("mixed_tokens", 0) or 0),
         "server_timings": {
