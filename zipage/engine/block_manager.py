@@ -226,11 +226,6 @@ class BlockManager:
             seq.block_table.append(block_id)
             seq.score_block_table.append(block_id)
             seq.block_hashes.append(-1)
-            idx = len(seq.block_table) - 1
-            # Register hashes for full blocks as soon as their token ids are
-            # available (matching the old upfront allocate behaviour).
-            for j in range(max(0, idx - 1), idx + 1):
-                self._register_block_hash(seq, j)
         return True
 
     def deallocate_blocks(self, block_ids: list[int]):
@@ -333,10 +328,27 @@ class BlockManager:
             seq.block_table.append(block_id)
             seq.score_block_table.append(block_id)
             seq.block_hashes.append(-1)
-            if block_idx > 0:
-                self._register_block_hash(seq, block_idx - 1)
-        elif seq.kv_len % self.block_size == 0 and block_idx > 0:
-            self._register_block_hash(seq, block_idx - 1)
+
+    def commit_prefix_hashes(self, seq: Sequence) -> None:
+        """Register only KV blocks whose prefill/decode computation finished.
+
+        Hash registration must happen after the forward pass, never when a
+        block is merely allocated: prompt token ids exist on the CPU before
+        the corresponding KV values have been written on the GPU.
+        """
+        if not self.enable_prefix_cache or seq.compressed:
+            return
+        end = min(
+            int(seq.kv_len) // self.block_size,
+            len(seq.token_ids) // self.block_size,
+            len(seq.block_table),
+        )
+        for block_idx in range(end):
+            if (
+                block_idx >= len(seq.block_hashes)
+                or seq.block_hashes[block_idx] == -1
+            ):
+                self._register_block_hash(seq, block_idx)
 
 
 class BlockPrefixIndex:

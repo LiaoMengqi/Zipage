@@ -336,6 +336,7 @@ def test_block_manager_releases_and_reuses_shared_prefix_score_slots():
         a.prefill_pos = 8
         a.kv_len = 8
         a.num_cached_tokens = 8
+        bm.commit_prefix_hashes(a)
         b = Sequence(list(range(20)), sp)
         bm.try_allocate_prefix(b)
         assert b.block_table == a.block_table[:2]
@@ -369,9 +370,54 @@ def test_block_manager_releases_and_reuses_shared_prefix_score_slots():
         )
         a2 = Sequence(list(range(8)), sp)
         assert bm2.ensure_prefill_blocks(a2, 8)
+        a2.kv_len = 8
+        bm2.commit_prefix_hashes(a2)
         b2 = Sequence(list(range(20)), sp)
         bm2.try_allocate_prefix(b2)
         assert b2.block_table == [] and b2.score_block_table == []
         assert b2.prefill_pos == 0 and b2.kv_len == 0
+    finally:
+        Sequence.block_size = old_block_size
+
+
+def test_prefix_hash_is_published_only_after_kv_block_is_computed():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        bm = BlockManager(
+            num_blocks=8,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=True,
+            num_score_blocks=11,
+        )
+        first = Sequence(list(range(8)), sp)
+        # Only two of the first block's four tokens are scheduled; the full
+        # CPU prompt exists, but its GPU KV page is not complete yet.
+        assert bm.ensure_prefill_blocks(first, 2)
+        assert bm.hash_to_block_id == {}
+        first.kv_len = 2
+        bm.commit_prefix_hashes(first)
+        assert bm.hash_to_block_id == {}
+        second = Sequence(list(range(8)), sp)
+        bm.try_allocate_prefix(second)
+        assert second.block_table == [] and second.prefill_pos == 0
+
+        # Even after scheduling to the block boundary, publication waits for
+        # the forward pass's postprocess commit.
+        assert bm.ensure_prefill_blocks(first, 4)
+        assert bm.hash_to_block_id == {}
+        first.kv_len = 4
+        bm.commit_prefix_hashes(first)
+        assert bm.hash_to_block_id
+        third = Sequence(list(range(8)), sp)
+        bm.try_allocate_prefix(third)
+        assert third.block_table == first.block_table[:1]
+        assert third.prefill_pos == 4 and third.kv_len == 4
     finally:
         Sequence.block_size = old_block_size

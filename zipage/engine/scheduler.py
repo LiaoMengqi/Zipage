@@ -346,6 +346,7 @@ class Scheduler:
                 seq.block_hashes = [-1] * len(seq.block_table)
                 seq.compressed = True
                 seq.require_compress = False
+            self.block_manager.commit_prefix_hashes(seq)
             if token_ids is not None:
                 token_id = token_ids.pop(0)
                 if token_id is not None:
@@ -374,6 +375,7 @@ class Scheduler:
         events: list[tuple[Sequence, int]] = []
         for token_id in token_ids:
             seq.append_token(token_id)
+            self.block_manager.commit_prefix_hashes(seq)
             hit_eos = not seq.ignore_eos and token_id == self.eos
             hit_stop = token_id in getattr(seq, "stop_token_ids", ())
             hit_len = seq.num_completion_tokens == seq.max_tokens
