@@ -77,27 +77,37 @@ class MemoryManager:
         """Insert/replace an entry, evicting least-recently-used entries if needed."""
         nbytes = max(0, int(nbytes))
         with self._lock:
-            old = self._entries.pop(key, None)
-            if old is not None:
-                self.cpu_used_bytes = max(
-                    0, self.cpu_used_bytes - int(old.get("_cpu_bytes", 0))
-                )
+            old = self._entries.get(key)
+            old_bytes = (
+                int(old.get("_cpu_bytes", 0)) if old is not None else 0
+            )
             if nbytes > self.cpu_budget_bytes:
                 self.rejections += 1
                 return False
-            while (
-                self.cpu_used_bytes + nbytes > self.cpu_budget_bytes
-                and self._entries
-            ):
-                _, victim = self._entries.popitem(last=False)
+            # Account for the replacement before selecting victims; the old
+            # entry of ``key`` is not itself a victim and stays visible until
+            # the new entry is committed.
+            required = self.cpu_used_bytes - old_bytes + nbytes
+            for victim_key in list(self._entries.keys()):
+                if required <= self.cpu_budget_bytes:
+                    break
+                if victim_key == key:
+                    continue
+                victim = self._entries.pop(victim_key)
                 self.cpu_used_bytes = max(
                     0,
                     self.cpu_used_bytes - int(victim.get("_cpu_bytes", 0)),
                 )
                 self.entries_evicted += 1
-            if self.cpu_used_bytes + nbytes > self.cpu_budget_bytes:
+                required -= int(victim.get("_cpu_bytes", 0))
+            if required > self.cpu_budget_bytes:
                 self.rejections += 1
                 return False
+            if old is not None:
+                self._entries.pop(key, None)
+                self.cpu_used_bytes = max(
+                    0, self.cpu_used_bytes - old_bytes
+                )
             entry["_cpu_bytes"] = nbytes
             self._entries[key] = entry
             self.cpu_used_bytes += nbytes

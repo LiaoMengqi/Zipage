@@ -148,6 +148,31 @@ def test_memory_manager_enforces_cpu_lru_and_gpu_staging_budgets():
     assert mm.gpu_transient_used_bytes == 0
 
 
+def test_memory_manager_rejected_replacement_preserves_old_entry():
+    mm = MemoryManager(cpu_budget_bytes=100)
+    old = {"prefix_len": 1}
+    assert mm.put(b"a", old, 60)
+    # A too-large replacement must not remove the still-valid old entry.
+    assert not mm.put(b"a", {"prefix_len": 2}, 101)
+    assert dict(mm.items())[b"a"] is old
+    assert mm.cpu_used_bytes == 60
+    assert mm.entries_evicted == 0
+    assert mm.rejections == 1
+
+    # A valid larger replacement skips its own older copy and evicts another
+    # LRU entry only after accounting for the replaced entry's bytes.
+    assert mm.put(b"b", {"prefix_len": 3}, 40)
+    replacement = {"prefix_len": 4}
+    assert mm.put(b"a", replacement, 70)
+    # b was the LRU victim; the old a was never chosen as a victim.
+    items = dict(mm.items())
+    assert b"a" in items
+    assert b"b" not in items
+    assert items[b"a"] is replacement
+    assert mm.cpu_used_bytes == 70
+    assert mm.entries_evicted == 1
+
+
 def test_scheduler_reset_drops_queues_and_rebuilds_block_pool():
     cfg = SimpleNamespace(
         max_num_seqs=4,
