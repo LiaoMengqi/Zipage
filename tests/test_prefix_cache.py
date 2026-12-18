@@ -472,3 +472,63 @@ def test_reused_page_cannot_match_stale_parent_hash():
         assert bm.hash_to_block_id[hash_a] == block_a
     finally:
         Sequence.block_size = old_block_size
+
+
+def test_compression_handles_non_contiguous_shared_pages():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        common_first = [1, 2, 3, 4]
+        a_tokens = common_first + [10, 11, 12, 13, 14, 15, 16, 17]
+        # B's second block is partial, so B only publishes the first-block
+        # hash while A publishes both first and second-block hashes.
+        b_tokens = common_first + [99]
+        c_tokens = common_first + [10, 11, 12, 13, 77]
+        bm = BlockManager(
+            num_blocks=12,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=True,
+            num_score_blocks=18,
+        )
+        a = Sequence(a_tokens, sp)
+        assert bm.ensure_prefill_blocks(a, 12)
+        a.kv_len = 12
+        bm.commit_prefix_hashes(a)
+        assert a.block_table == [0, 1, 2]
+
+        b = Sequence(b_tokens, sp)
+        assert bm.ensure_prefill_blocks(b, 8)
+        b.kv_len = 5
+        bm.commit_prefix_hashes(b)
+        assert b.block_table == [3, 4]
+
+        c = Sequence(c_tokens, sp)
+        bm.try_allocate_prefix(c)
+        # C composes its logical prefix from B's first page and A's second
+        # page.  Physical sharing is therefore not a contiguous prefix in A.
+        assert c.block_table == [3, 1]
+        assert all(slot >= 12 for slot in c.score_block_table)
+        assert [bm.blocks[bid].ref_count for bid in a.block_table] == [1, 2, 1]
+
+        assert bm.may_compress(a)
+        assert a.new_block_table[0] == 0
+        assert a.new_block_table[1] != 1
+        assert a.new_block_table[2] == 2
+        assert a.block_to_release == [1]
+
+        bm.deallocate_block_to_release(a)
+        a.block_table = a.new_block_table
+        a.new_block_table = []
+        bm.commit_compression_score_table(a)
+        bm.deallocate(c)
+        # C must not release a page still referenced by A's compressed table.
+        assert not (set(a.block_table) & set(bm.free_block_ids))
+        assert all(bm.blocks[bid].ref_count > 0 for bid in a.block_table)
+    finally:
+        Sequence.block_size = old_block_size

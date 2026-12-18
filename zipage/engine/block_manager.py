@@ -283,38 +283,35 @@ class BlockManager:
             seq.compress_pages = limit
             seq.require_compress = True
         else:
-            # preserve share prefix
-            non_prefix_start = 0
-            for block_id in seq.block_table:
-                if self.blocks[block_id].ref_count > 1:
-                    non_prefix_start += 1
-                else:
-                    break
-            assert len(seq.block_table) - non_prefix_start >= 1
-            num_new_blocks = min(non_prefix_start, limit - 1)
-            if num_new_blocks + max(0, reserve_blocks) > len(self.free_block_ids):
+            # Shared physical pages can occur at arbitrary logical positions:
+            # two requests may combine pages from different owners.  Never
+            # assume shared pages form a contiguous leading prefix.
+            targets = list(seq.block_table[:limit])
+            shared_indices = [
+                idx
+                for idx, block_id in enumerate(targets)
+                if self.blocks[block_id].ref_count > 1
+            ]
+            if (
+                len(shared_indices) + max(0, reserve_blocks)
+                > len(self.free_block_ids)
+            ):
                 return False
-            seq.new_block_table = []
-            for _ in range(num_new_blocks):
+            new_table = list(targets)
+            release = list(seq.block_table[limit:])
+            for idx in shared_indices:
+                old_block_id = targets[idx]
                 block_id = self.free_block_ids[0]
                 self._allocate_block(block_id)
-                seq.new_block_table.append(block_id)
-            seq.new_block_table += seq.block_table[
-                non_prefix_start : non_prefix_start
-                + limit
-                - num_new_blocks
-            ]
-            assert len(seq.new_block_table) == limit
-            seq.block_to_release = seq.block_table[:non_prefix_start]
-            seq.block_to_release += seq.block_table[
-                non_prefix_start + limit - num_new_blocks :
-            ]
-            for block_id in seq.block_table[
-                non_prefix_start : non_prefix_start
-                + limit
-                - num_new_blocks
-            ]:
-                self._reset_block(block_id)
+                new_table[idx] = block_id
+                release.append(old_block_id)
+            shared_set = set(shared_indices)
+            for idx, block_id in enumerate(targets):
+                if idx not in shared_set:
+                    self._reset_block(block_id)
+            assert len(new_table) == limit
+            seq.new_block_table = new_table
+            seq.block_to_release = release
             seq.compress_pages = limit
             seq.require_compress = True
         return True
