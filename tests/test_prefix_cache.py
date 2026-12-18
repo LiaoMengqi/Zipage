@@ -249,8 +249,8 @@ def test_monitor_metrics_track_actual_prefill_vs_reused_tokens():
     assert metrics["recent"][0]["reused_prompt_tokens"] == 60
 
 
-def test_shared_prefix_compression_keeps_an_unshared_active_page():
-    """A full shared prefix must not leave may_compress() with zero unshared pages."""
+def test_scheduler_disables_block_sharing_while_score_state_is_per_request():
+    """Block sharing would alias mutable per-request attention-score state."""
     from zipage.engine.scheduler import Scheduler
     from zipage.engine.sequence import Sequence
     from zipage.sampling_params import SamplingParams
@@ -287,10 +287,11 @@ def test_shared_prefix_compression_keeps_an_unshared_active_page():
     sch.waiting.remove(first)
     batch, is_prefill = sch.schedule()
     assert is_prefill and second in batch
-    # At most limit-1 blocks may be shared; the active page is freshly
-    # allocated, so the shared prefix never occupies all ``limit`` pages.
+    # The KV blocks must be private to second; otherwise its score updates
+    # would mutate first's score cache for the same physical blocks.
     assert len(second.block_table) == 3
-    assert second.prefill_chunk_len == 4
+    assert second.prefill_chunk_len == 12
     bm = sch.block_manager
-    assert all(bm.blocks[bid].ref_count > 1 for bid in second.block_table[:2])
-    assert bm.blocks[second.block_table[-1]].ref_count == 1
+    assert bm.enable_prefix_cache is False
+    assert not (set(first.block_table) & set(second.block_table))
+    assert all(bm.blocks[bid].ref_count == 1 for bid in second.block_table)

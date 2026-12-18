@@ -21,8 +21,13 @@ class Scheduler:
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             config.max_cache_blocks_per_seq + 1,
-            config.enable_prefix_cache
-            and not getattr(config, "is_hybrid", False),
+            # Attention-score state is indexed by physical block and is
+            # request-local.  Sharing a physical block would also share and
+            # mutate that score state across requests, so zero-copy block
+            # prefix sharing is disabled until scores have private COW
+            # ownership.  State snapshots (PrefixStateCoordinator) remain
+            # enabled because they copy a private KV/score snapshot.
+            False,
             dynamic_ratio=config.dynamic_cache_ratio,
             min_cache_pages=config.min_cache_pages,
         )

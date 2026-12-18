@@ -381,9 +381,11 @@ claude
 - `--enable-compressed-prefix-cache` (with `--enable-prefix-cache`, for
   full-attention models) treats a compressed KV + attention-score state as an
   opaque reusable snapshot keyed by the original token block-chain hash at a
-  block-aligned common prefix. Short uncompressed prefixes continue to use the
-  zero-copy exact block cache; long compressed prefixes can be restored from
-  the state snapshot and then continue prefilling.
+  block-aligned common prefix. Zero-copy shared KV blocks are currently
+  disabled because attention-score state is indexed by physical block and must
+  remain request-local; snapshots copy private KV and score state. Long
+  compressed prefixes can be restored from the state snapshot and then
+  continue prefilling.
 - `--enable-mixed-chunk`: opt-in mixed prefill/decode batches. Running decode
   requests take one token from the prefill token budget and run as 1-token
   queries in the same eager forward as chunked prefills; speculative decoding
