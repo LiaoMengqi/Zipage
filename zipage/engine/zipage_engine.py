@@ -8,7 +8,7 @@ import torch.multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
-from zipage.config import Config
+from zipage.config import Config, normalize_engine_kwargs
 from zipage.sampling_params import SamplingParams
 from zipage.engine.sequence import Sequence, SequenceStatus
 from zipage.engine.block_manager import BlockPrefixIndex
@@ -29,7 +29,7 @@ class AdmissionError(RuntimeError):
 class LLMEngine:
     def __init__(self, model, **kwargs):
         config_fields = {field.name for field in fields(Config)}
-        config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
+        config_kwargs = normalize_engine_kwargs(kwargs, config_fields)
         config = Config(model, **config_kwargs)
         if kwargs.get("enable_log", False):
             config.compression.profile_compression = True

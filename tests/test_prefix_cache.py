@@ -282,10 +282,9 @@ def test_shared_prefix_compression_keeps_an_unshared_active_page():
 
     second = Sequence(tokens, SamplingParams(temperature=1.0, max_tokens=2))
     sch.add(second)
-    # Bring the matching prefix request to the front of the waiting queue.
-    # This test exercises block sharing independently of cache-aware ordering.
-    sch.cache_aware_waiting = False
-    sch.waiting.rotate(-1)
+    # This test exercises block sharing without letting the active partial
+    # first request win the scheduler's continuation priority.
+    sch.waiting.remove(first)
     batch, is_prefill = sch.schedule()
     assert is_prefill and second in batch
     # At most limit-1 blocks may be shared; the active page is freshly

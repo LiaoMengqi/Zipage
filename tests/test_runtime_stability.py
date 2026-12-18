@@ -247,6 +247,41 @@ def test_scheduler_does_not_starve_partial_prefills_behind_new_request():
     assert len(sch.running) <= 2
 
 
+@pytest.mark.parametrize("cache_aware", [True, False])
+def test_scheduler_never_windows_out_active_partial_prefill(cache_aware):
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=4,
+        eos=-999,
+        num_kvcache_blocks=64,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=8,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=4,
+        score_window_tokens=2,
+        cache_aware_waiting=cache_aware,
+        cache_aware_window=8,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    active = Sequence(list(range(20)), sp)
+    sch.add(active)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [active]
+    assert active in sch.waiting and active.block_table
+    for i in range(9):
+        sch.add(Sequence([100 + i, 200 + i, 300 + i, 400 + i], sp))
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and active in batch
+    # Round-robin put the active partial behind more than a full window of
+    # blocked new requests; it must still be picked next.
+    assert list(sch.waiting).index(active) >= 8
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [active]
+
+
 def test_scheduler_prefers_waiting_requests_with_reusable_prefix():
     cfg = SimpleNamespace(
         max_num_seqs=1,
@@ -564,3 +599,87 @@ def test_block_manager_prefix_hash_registry_is_lru_bounded():
     assert list(bm.hash_to_block_id) == [2, 3, 4]
     bm._store_hash(3, 3)
     assert list(bm.hash_to_block_id) == [2, 4, 3]
+
+
+def test_normalize_engine_kwargs_maps_legacy_compression_and_rejects_unknown():
+    from dataclasses import fields
+
+    from zipage.config import (
+        CompressionConfig,
+        Config,
+        normalize_engine_kwargs,
+    )
+
+    config_fields = {field.name for field in fields(Config)}
+    normalized = normalize_engine_kwargs(
+        {
+            "query_cache_len": 8,
+            "use_redudancy": True,
+            "max_num_seqs": 4,
+            "enable_log": True,
+            "port": 2333,
+        },
+        config_fields,
+    )
+    assert normalized["max_num_seqs"] == 4
+    assert normalized["compression"].score_window_tokens == 8
+    assert normalized["compression"].use_redundancy is True
+    assert "enable_log" not in normalized
+    with pytest.raises(TypeError, match="unexpected"):
+        normalize_engine_kwargs({"not_a_field": 1}, config_fields)
+    with pytest.raises(TypeError, match="either compression"):
+        normalize_engine_kwargs(
+            {"compression": CompressionConfig(), "query_cache_len": 8},
+            config_fields,
+        )
+
+
+def test_priority_preemption_threshold_and_per_request_limit():
+    def make_scheduler(threshold=0, max_preemptions=0):
+        cfg = SimpleNamespace(
+            max_num_seqs=1,
+            max_concurrency=1,
+            max_num_batched_tokens=16,
+            eos=-999,
+            num_kvcache_blocks=16,
+            kvcache_block_size=4,
+            max_cache_blocks_per_seq=4,
+            enable_prefix_cache=False,
+            dynamic_cache_ratio=0.0,
+            min_cache_pages=2,
+            score_window_tokens=2,
+            priority_preemption_threshold=threshold,
+            max_preemptions_per_request=max_preemptions,
+        )
+        sch = Scheduler(cfg)
+        low = Sequence(
+            list(range(8)),
+            SamplingParams(temperature=1.0, max_tokens=8, priority=0),
+        )
+        assert sch.block_manager.ensure_prefill_blocks(low, 4)
+        low.prefill_pos = 4
+        low.kv_len = 4
+        low.status = SequenceStatus.RUNNING
+        sch.running.append(low)
+        high = Sequence(
+            [100, 101, 102, 103],
+            SamplingParams(temperature=1.0, max_tokens=8, priority=5),
+        )
+        sch.add(high)
+        return sch, low, high
+
+    sch, low, high = make_scheduler(threshold=5)
+    batch, is_prefill = sch.schedule()
+    assert not is_prefill and low in batch
+    assert high in sch.waiting and sch.preempt_count == 0
+
+    sch, low, high = make_scheduler(threshold=4)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and high in batch
+    assert low in sch.waiting and sch.preempt_count == 1
+
+    sch, low, high = make_scheduler(max_preemptions=2)
+    low.preemptions = 2
+    batch, is_prefill = sch.schedule()
+    assert not is_prefill and low in batch
+    assert high in sch.waiting and sch.preempt_count == 0

@@ -23,6 +23,67 @@ class CompressionConfig:
     profile_compression: bool = False
 
 
+_LEGACY_COMPRESSION_KWARGS = {
+    "score_window_tokens": "score_window_tokens",
+    "query_cache_len": "score_window_tokens",
+    "use_global_score": "use_global_score",
+    "decay_factor": "decay_factor",
+    "max_norm": "max_norm",
+    "use_redudancy": "use_redundancy",
+    "use_redundancy": "use_redundancy",
+    "lightning_redudancy": "lightning_redundancy",
+    "lightning_redundancy": "lightning_redundancy",
+    "redudancy_lambda": "redundancy_lambda",
+    "redundancy_lambda": "redundancy_lambda",
+    "redudancy_temperature": "redundancy_temperature",
+    "redundancy_temperature": "redundancy_temperature",
+    "enable_pooling": "enable_pooling",
+    "continues_pooling": "continues_pooling",
+    "pooling_size": "pooling_size",
+    "use_attention_sink": "use_attention_sink",
+    "sink_len": "sink_len",
+    "layer_stride": "layer_stride",
+    "profile_compression": "profile_compression",
+}
+_ENGINE_ONLY_KWARGS = {"enable_log", "log_interval", "port"}
+
+
+def normalize_engine_kwargs(kwargs: dict, config_fields: set[str]) -> dict:
+    """Validate LLMEngine kwargs and map legacy flat compression options."""
+    values = dict(kwargs)
+    legacy = {}
+    for legacy_key, field_name in _LEGACY_COMPRESSION_KWARGS.items():
+        if legacy_key in values:
+            legacy[field_name] = values.pop(legacy_key)
+    compression_arg = values.pop("compression", None)
+    if compression_arg is not None and legacy:
+        raise TypeError(
+            "pass either compression=CompressionConfig(...) or legacy "
+            "flat compression options, not both"
+        )
+    if compression_arg is not None:
+        if isinstance(compression_arg, CompressionConfig):
+            values["compression"] = compression_arg
+        elif isinstance(compression_arg, dict):
+            values["compression"] = CompressionConfig(**compression_arg)
+        else:
+            raise TypeError("compression must be a CompressionConfig")
+    elif legacy:
+        values["compression"] = CompressionConfig(**legacy)
+    unknown = sorted(
+        set(values) - set(config_fields) - _ENGINE_ONLY_KWARGS
+    )
+    if unknown:
+        raise TypeError(
+            "unexpected configuration argument(s): " + ", ".join(unknown)
+        )
+    return {
+        key: value
+        for key, value in values.items()
+        if key in config_fields
+    }
+
+
 @dataclass
 class Config:
     model: str
@@ -31,6 +92,8 @@ class Config:
     max_num_seqs: int = 512
     cache_aware_waiting: bool = True
     cache_aware_window: int = 8
+    priority_preemption_threshold: int = 0
+    max_preemptions_per_request: int = 0
     enable_mixed_chunk: bool = False
     fp8_weights: bool = False
     max_concurrency:int = -1

@@ -69,6 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--priority-preemption-threshold", type=int, default=0)
+    parser.add_argument("--max-preemptions-per-request", type=int, default=0)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument(
@@ -355,6 +357,8 @@ def main(argv=None):
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
+        priority_preemption_threshold=args.priority_preemption_threshold,
+        max_preemptions_per_request=args.max_preemptions_per_request,
         gpu_memory_utilization=args.gpu_memory_utilization,
         tensor_parallel_size=args.tensor_parallel_size,
         repetition_penalty=args.repetition_penalty,

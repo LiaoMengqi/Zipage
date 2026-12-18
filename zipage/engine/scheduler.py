@@ -38,6 +38,12 @@ class Scheduler:
         self.cache_aware_window = max(
             1, int(getattr(config, "cache_aware_window", 8) or 8)
         )
+        self.priority_preemption_threshold = max(
+            0, int(getattr(config, "priority_preemption_threshold", 0) or 0)
+        )
+        self.max_preemptions_per_request = max(
+            0, int(getattr(config, "max_preemptions_per_request", 0) or 0)
+        )
         self.preempt_count = 0
         self.enable_mixed_chunk = bool(
             getattr(config, "enable_mixed_chunk", False)
@@ -75,13 +81,32 @@ class Scheduler:
     def _pick_waiting_for_prefill(
         self, scheduled_ids: set, active_count: int
     ) -> tuple[int, bool] | None:
-        """Pick the best schedulable waiting request from a bounded window."""
-        scan_limit = (
-            self.cache_aware_window if self.cache_aware_waiting else 1
-        )
+        """Pick a waiting request; active partial prefills are never windowed out."""
         best_idx = None
         best_is_new = True
         best_score = None
+        # Already-active partial prefills can have been rotated behind new
+        # requests.  Scan the whole waiting queue for them so a bounded
+        # cache-aware window can never starve an in-progress prefill.
+        for idx, candidate in enumerate(self.waiting):
+            if (
+                candidate.request_id in scheduled_ids
+                or candidate.require_compress
+                or not self._is_active_waiting(candidate)
+            ):
+                continue
+            score = (
+                self._priority(candidate),
+                1,
+                self._cache_affinity(candidate),
+            )
+            if best_score is None or score > best_score:
+                best_score = score
+                best_idx = idx
+                best_is_new = False
+        scan_limit = (
+            self.cache_aware_window if self.cache_aware_waiting else 1
+        )
         for idx in range(min(scan_limit, len(self.waiting))):
             candidate = self.waiting[idx]
             if (
@@ -89,20 +114,19 @@ class Scheduler:
                 or candidate.require_compress
             ):
                 continue
-            is_new = not self._is_active_waiting(candidate)
-            if is_new and active_count >= self.max_num_seqs:
+            if self._is_active_waiting(candidate):
                 continue
-            # Continue already-active partial prefills first, then prefer
-            # requests with more reusable prefix tokens.
+            if active_count >= self.max_num_seqs:
+                continue
             score = (
                 self._priority(candidate),
-                0 if is_new else 1,
+                0,
                 self._cache_affinity(candidate),
             )
             if best_score is None or score > best_score:
                 best_score = score
                 best_idx = idx
-                best_is_new = is_new
+                best_is_new = True
         if best_idx is None:
             return None
         return best_idx, best_is_new
@@ -134,7 +158,16 @@ class Scheduler:
             if candidate.require_compress:
                 continue
             priority = self._priority(candidate)
-            if priority > current_priority:
+            if (
+                priority
+                > current_priority + self.priority_preemption_threshold
+            ):
+                continue
+            if (
+                self.max_preemptions_per_request
+                and int(getattr(candidate, "preemptions", 0) or 0)
+                >= self.max_preemptions_per_request
+            ):
                 continue
             key = (priority, -idx)
             if best_key is None or key < best_key:
@@ -160,7 +193,16 @@ class Scheduler:
                 if seq.require_compress:
                     continue
                 priority = self._priority(seq)
-                if priority >= candidate_priority:
+                if (
+                    priority + self.priority_preemption_threshold
+                    >= candidate_priority
+                ):
+                    continue
+                if (
+                    self.max_preemptions_per_request
+                    and int(getattr(seq, "preemptions", 0) or 0)
+                    >= self.max_preemptions_per_request
+                ):
                     continue
                 key = (priority, -idx)
                 if victim_key is None or key < victim_key:
