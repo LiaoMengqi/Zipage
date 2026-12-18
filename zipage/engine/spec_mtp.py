@@ -580,6 +580,15 @@ class MtpRunner:
                     self.used_pages.remove(page)
                     self.free_pages.append(page)
 
+    def _invalidate_state(self, state: _MtpState) -> None:
+        """Mark an MTP state unusable and return all of its pages immediately."""
+        for page in state.block_table:
+            if page in self.used_pages:
+                self.used_pages.remove(page)
+                self.free_pages.append(page)
+        state.block_table.clear()
+        state.valid = False
+
     def reset(self):
         """Return all MTP state pages and candidate-map state to a clean slate."""
         for rid in list(self.states):
@@ -623,12 +632,12 @@ class MtpRunner:
         state.ctx_len = max(0, int(snap["ctx_len"]))
         state.pos_offset = int(snap["pos_offset"])
         if state.ctx_len > 0 and not self._ensure_pages(state, state.ctx_len):
-            state.valid = False
+            self._invalidate_state(state)
             return False
         k = snap.get("k")
         if k is not None:
             if len(state.block_table) != k.shape[0]:
-                state.valid = False
+                self._invalidate_state(state)
                 return False
             for i, page in enumerate(state.block_table):
                 self.k_cache[page].copy_(k[i])
@@ -706,6 +715,7 @@ class MtpRunner:
         needed_pages = (needed_slots + self.block_size - 1) // self.block_size
         if needed_pages > self.max_pages_width:
             return False
+        start_len = len(state.block_table)
         while len(state.block_table) < needed_pages:
             if self.free_pages:
                 page = self.free_pages.popleft()
@@ -715,6 +725,11 @@ class MtpRunner:
                     protected_ids=protected_ids,
                 )
                 if page is None:
+                    while len(state.block_table) > start_len:
+                        added = state.block_table.pop()
+                        if added in self.used_pages:
+                            self.used_pages.remove(added)
+                        self.free_pages.append(added)
                     return False
             self.used_pages.add(page)
             state.block_table.append(page)
@@ -1023,7 +1038,7 @@ class MtpRunner:
         if not state.valid:
             return False
         if not self._ensure_pages(state, logical_slot + 1):
-            state.valid = False
+            self._invalidate_state(state)
             return False
         return self._run_append(
             state,
@@ -1104,7 +1119,7 @@ class MtpRunner:
                     state.ctx_len + count,
                     protected_ids=protected_ids,
                 ):
-                    state.valid = False
+                    self._invalidate_state(state)
                     protected_ids.discard(id(state))
                     continue
                 ids = torch.tensor(
@@ -1199,7 +1214,7 @@ class MtpRunner:
                 logical_slot + 1,
                 protected_ids=protected_ids,
             ):
-                state.valid = False
+                self._invalidate_state(state)
                 protected_ids.discard(id(state))
                 continue
             entries.append(
@@ -1355,7 +1370,7 @@ class MtpRunner:
                 base + k + 1,
                 protected_ids=protected_ids,
             ):
-                state.valid = False
+                self._invalidate_state(state)
                 protected_ids.discard(id(state))
                 return None
             states.append((state, base))
@@ -1459,7 +1474,7 @@ class MtpRunner:
                     base + k + 1,
                     protected_ids=protected_ids,
                 ):
-                    state.valid = False
+                    self._invalidate_state(state)
                     protected_ids.discard(id(state))
                     continue
                 n_ref = k

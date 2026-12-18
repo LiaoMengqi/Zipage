@@ -2069,3 +2069,35 @@ def test_prefix_restore_preserves_global_score_history_pages(monkeypatch):
     }
     assert runner.restore_state_prefix(seq, entry)
     assert seq.history_pages == 1
+
+
+def test_mtp_failed_page_allocation_releases_partial_pages():
+    from collections import deque
+    from zipage.engine.spec_mtp import MtpRunner
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.block_size = 2
+    runner.max_pages_width = 4
+    runner.free_pages = deque([5])
+    runner.used_pages = {1}
+    state = SimpleNamespace(
+        block_table=[1],
+        ctx_len=2,
+        pos_offset=0,
+        valid=True,
+        last_used=0,
+    )
+    runner.states = {"r": state}
+    assert not runner._ensure_pages(
+        state, 6, protected_ids={id(state)}
+    )
+    # The page allocated during the failed attempt must be rolled back.
+    assert state.block_table == [1]
+    assert runner.used_pages == {1}
+    assert list(runner.free_pages) == [5]
+    assert state.valid
+    runner._invalidate_state(state)
+    assert not state.valid
+    assert state.block_table == []
+    assert runner.used_pages == set()
+    assert sorted(runner.free_pages) == [1, 5]
