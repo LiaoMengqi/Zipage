@@ -483,6 +483,21 @@ def test_prepare_score_block_tables_falls_back_before_padding():
 
 
 @pytest.mark.skipif(not cuda_available, reason="CUDA required")
+@pytest.mark.parametrize("window", [16, 24, 48, 96, 128, 256])
+def test_window_mask_supports_non_power_of_two_window(window):
+    from zipage.kernel.window_mask import window_mask
+
+    block_size = 256
+    scores = torch.ones(
+        1, 1, 1, 1, block_size, device="cuda", dtype=torch.float32
+    )
+    block_table = torch.tensor([[-2]], device="cuda", dtype=torch.int32)
+    out = window_mask(scores, block_table, window)
+    assert torch.isinf(out[..., -window:]).all()
+    assert torch.isfinite(out[..., :-window]).all()
+
+
+@pytest.mark.skipif(not cuda_available, reason="CUDA required")
 def test_fla_fused_gate_recurrent_matches_reference():
     import torch.nn.functional as F
     from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule

@@ -6,6 +6,7 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from zipage.engine.scheduler import Scheduler
 from zipage.engine.memory_manager import MemoryManager
@@ -902,3 +903,61 @@ def test_concurrent_reset_commands_notify_all_and_reset_once():
     assert first.is_set() and second.is_set()
     assert resets == [1]
     assert not eng._pending_commands
+
+
+def test_forced_score_budget_rejects_sink_plus_window_over_capacity():
+    from zipage.config import CompressionConfig, validate_forced_score_budget
+
+    cfg = SimpleNamespace(
+        dynamic_cache_ratio=0.0,
+        max_cache_blocks_per_seq=1,
+        kvcache_block_size=256,
+        compression=CompressionConfig(
+            use_attention_sink=True,
+            sink_len=4,
+            score_window_tokens=256,
+        ),
+    )
+    with pytest.raises(ValueError, match="forced retention exceeds"):
+        validate_forced_score_budget(cfg)
+    cfg.compression.score_window_tokens = 252
+    validate_forced_score_budget(cfg)
+
+
+def test_spec_verify_score_rows_only_keep_latest_window(monkeypatch):
+    from zipage.engine import model_runner as mr
+
+    runner = object.__new__(mr.ModelRunner)
+    runner.block_size = 4
+    runner.score_window_tokens = 4
+    runner.num_kv_layers = 1
+    runner.attn_score_cache = torch.zeros(1)
+    runner.kv_cache = torch.zeros(1, 1, 1, 1, 1)
+    runner._verify_vars = {
+        "q_capture": torch.zeros(1, 3, 1, 1),
+        "block_tables": torch.tensor([[0, 1]], dtype=torch.int32),
+        "score_block_tables": torch.tensor([[2, 3]], dtype=torch.int32),
+    }
+    captured = {}
+
+    def fake_apply(
+        q,
+        k,
+        score,
+        block_tables,
+        score_block_tables,
+        row_q,
+        row_batch,
+        row_slots,
+        scale,
+        block_size,
+        tail_start,
+    ):
+        captured["rows"] = row_q.tolist()
+        captured["slots"] = row_slots.tolist()
+
+    monkeypatch.setattr(mr, "attn_score_rows_apply", fake_apply)
+    runner._apply_verify_attn_scores_batch([object()], [3], [3], 3)
+    # Last accepted token is logical slot 5 in block 1; the page-crossing
+    # logical slot 3 from the old window must not be accumulated.
+    assert captured == {"rows": [1, 2], "slots": [4, 5]}

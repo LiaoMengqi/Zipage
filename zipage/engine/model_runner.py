@@ -2345,13 +2345,20 @@ class ModelRunner:
         row_batch = []
         row_slots = []
         for i, (seq, kv0, p) in enumerate(zip(seqs, kv0s, ps)):
+            if p <= 0:
+                continue
             base_row = i * T
-            for j in range(p):
-                logical = kv0 + j
-                if logical % self.block_size >= tail_start:
-                    q_rows.append(base_row + j)
-                    row_batch.append(i)
-                    row_slots.append(logical)
+            # Only the last score window touched by the accepted tokens is
+            # live.  Earlier tail queries are superseded by a later block's
+            # window, and keeping them across a page boundary would add stale
+            # scores to the new window after the reset kernel runs.
+            last = kv0 + p - 1
+            last_block = last // self.block_size
+            window_start = last_block * self.block_size + tail_start
+            for logical in range(max(kv0, window_start), kv0 + p):
+                q_rows.append(base_row + logical - kv0)
+                row_batch.append(i)
+                row_slots.append(logical)
         if not q_rows:
             return
         vv = self._verify_vars

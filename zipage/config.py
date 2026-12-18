@@ -106,6 +106,28 @@ def score_cache_extra_blocks(config) -> int:
     return min(num_blocks, max(0, max_seqs * max_blocks))
 
 
+def validate_forced_score_budget(config) -> None:
+    """Forced-retention tokens must fit in the minimum compressed budget."""
+    if config.dynamic_cache_ratio > 0:
+        min_pages = int(config.min_cache_pages)
+    else:
+        min_pages = int(config.max_cache_blocks_per_seq) + 1
+    capacity = max(0, min_pages - 1) * int(config.kvcache_block_size)
+    compression = config.compression
+    sink_tokens = (
+        int(compression.sink_len)
+        if compression.use_attention_sink
+        else 0
+    )
+    forced = sink_tokens + int(compression.score_window_tokens)
+    if forced > capacity:
+        raise ValueError(
+            "forced retention exceeds compression capacity: "
+            f"sink={sink_tokens}, window={compression.score_window_tokens}, "
+            f"capacity={capacity}"
+        )
+
+
 @dataclass
 class Config:
     model: str
@@ -226,6 +248,10 @@ class Config:
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
         assert 1 <= self.compression.score_window_tokens <= self.kvcache_block_size
         assert self.compression.redundancy_temperature > 0
+        assert self.compression.layer_stride >= 1
+        assert self.compression.pooling_size >= 1
+        assert 0.0 <= self.compression.redundancy_lambda <= 1.0
+        assert self.compression.sink_len >= 0
         if self.draft_model is not None:
             assert os.path.isdir(self.draft_model), (
                 f"draft_model directory not found: {self.draft_model}"
@@ -240,3 +266,4 @@ class Config:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2
         assert self.compression.pooling_size % 2 == 1
+        validate_forced_score_budget(self)

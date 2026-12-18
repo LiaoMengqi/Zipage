@@ -9,6 +9,7 @@ def window_mask_kernel(
     scores_ptr,
     block_table_ptr,
     score_window_tokens: tl.constexpr,
+    BLOCK_W: tl.constexpr,
     block_size: tl.int32,
     max_num_blocks_per_seq: tl.int32,
     num_kv_heads: tl.int32,
@@ -32,7 +33,8 @@ def window_mask_kernel(
         if not block_id == -1:
             if block_id < 0:
                 block_id = -block_id - 2
-                offset = block_size - score_window_tokens + tl.arange(0, score_window_tokens)
+                offs = tl.arange(0, BLOCK_W)
+                offset = block_size - score_window_tokens + offs
                 score_base = (
                     scores_ptr
                     + batch_idx * stride_sb
@@ -41,7 +43,11 @@ def window_mask_kernel(
                     + layer_id * stride_sy
                 )
                 score_ptr = score_base + offset * stride_sp
-                tl.store(score_ptr, float("inf"))
+                tl.store(
+                    score_ptr,
+                    float("inf"),
+                    mask=offs < score_window_tokens,
+                )
 
 
 def window_mask(scores: torch.Tensor, block_table: torch.Tensor, score_window_tokens: int):
@@ -58,10 +64,12 @@ def window_mask(scores: torch.Tensor, block_table: torch.Tensor, score_window_to
         scores.shape
     )
     grid_window_mask = (batch_size * num_kv_heads, num_layers)
+    block_w = triton.next_power_of_2(score_window_tokens)
     window_mask_kernel[grid_window_mask](
         scores,
         block_table,
         score_window_tokens,
+        block_w,
         block_size,
         max_num_blocks_per_seq,
         num_kv_heads,
