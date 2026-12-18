@@ -39,6 +39,7 @@ def test_qwen35_dynamic_rope_uses_double_phase_precision():
 
     rope = Qwen3_5RotaryEmbedding.__new__(Qwen3_5RotaryEmbedding)
     rope.rotary_dim = 8
+    rope.attention_scaling = 1.0
     rope.inv_freq = 1.0 / (
         10000.0
         ** (torch.arange(0, 8, 2, dtype=torch.float32) / 8)
@@ -47,6 +48,83 @@ def test_qwen35_dynamic_rope_uses_double_phase_precision():
     cos, sin = rope.forward(positions, torch.float32)
     assert not torch.allclose(cos[0], cos[1])
     assert not torch.allclose(sin[0], sin[1])
+
+
+def test_qwen35_rope_linear_scaling_matches_hf_formula():
+    from types import SimpleNamespace
+    from zipage.models.qwen3_5 import Qwen3_5RotaryEmbedding
+
+    def make(rope_parameters):
+        return Qwen3_5RotaryEmbedding(
+            SimpleNamespace(
+                rope_parameters=rope_parameters,
+                rope_theta=10000.0,
+                partial_rotary_factor=1.0,
+                head_dim=8,
+                hidden_size=8,
+                num_attention_heads=1,
+                max_position_embeddings=4096,
+            )
+        )
+
+    default = make(
+        {"rope_type": "default", "rope_theta": 10000.0}
+    )
+    linear = make(
+        {
+            "rope_type": "linear",
+            "factor": 4.0,
+            "rope_theta": 10000.0,
+        }
+    )
+    assert torch.allclose(linear.inv_freq, default.inv_freq / 4.0)
+
+
+def test_qwen35_rope_rejects_unsupported_type_and_invalid_partial_dim():
+    from types import SimpleNamespace
+    from zipage.models.qwen3_5 import Qwen3_5RotaryEmbedding
+
+    def make(rope_parameters, partial=1.0):
+        return Qwen3_5RotaryEmbedding(
+            SimpleNamespace(
+                rope_parameters=rope_parameters,
+                rope_theta=10000.0,
+                partial_rotary_factor=partial,
+                head_dim=8,
+                hidden_size=8,
+                num_attention_heads=1,
+                max_position_embeddings=4096,
+            )
+        )
+
+    with pytest.raises(NotImplementedError, match="Unsupported RoPE"):
+        make({"rope_type": "made_up", "rope_theta": 10000.0})
+    with pytest.raises(ValueError, match="Rotary dimension must be even"):
+        make(
+            {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.4,
+            },
+            partial=0.4,
+        )
+    with pytest.raises(ValueError, match="Invalid rotary dimension"):
+        make(
+            {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 1.5,
+            },
+            partial=1.5,
+        )
+
+
+def test_generic_rope_supports_linear_scaling():
+    default = get_rope(8, 8, 16, 10000.0)
+    linear = get_rope(
+        8, 8, 16, 10000.0, {"rope_type": "linear", "factor": 4.0}
+    )
+    assert torch.allclose(linear.inv_freq, default.inv_freq / 4.0)
 
 
 def test_local_kv_head_count_supports_replication():

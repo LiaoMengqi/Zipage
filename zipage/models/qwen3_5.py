@@ -17,6 +17,7 @@ from torch import nn
 
 from zipage.layers.attention import Attention
 from zipage.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from zipage.layers.rotary_embedding import compute_rope_parameters
 from zipage.utils.context import get_context
 from fla.ops.gated_delta_rule import (
     chunk_gated_delta_rule,
@@ -138,7 +139,12 @@ class Qwen3_5RotaryEmbedding(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        rope = getattr(config, "rope_parameters", None) or {}
+        rope = dict(
+            getattr(config, "rope_parameters", None)
+            or getattr(config, "rope_scaling", None)
+            or {}
+        )
+        rope_type = rope.get("rope_type", rope.get("type", "default"))
         base = rope.get("rope_theta", getattr(config, "rope_theta", 10000000.0))
         partial = rope.get("partial_rotary_factor", getattr(config, "partial_rotary_factor", 1.0))
         head_dim = getattr(config, "head_dim", None) or (
@@ -146,8 +152,21 @@ class Qwen3_5RotaryEmbedding(nn.Module):
         )
         self.head_dim = int(head_dim)
         self.rotary_dim = int(head_dim * partial)
-        inv_freq = 1.0 / (
-            base ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim)
+        if not 0 < self.rotary_dim <= self.head_dim:
+            raise ValueError(
+                f"Invalid rotary dimension {self.rotary_dim} "
+                f"for head_dim={self.head_dim}"
+            )
+        if self.rotary_dim % 2:
+            raise ValueError(
+                f"Rotary dimension must be even, got {self.rotary_dim}"
+            )
+        inv_freq, self.attention_scaling = compute_rope_parameters(
+            rope_type,
+            base,
+            self.rotary_dim,
+            int(getattr(config, "max_position_embeddings", 4096)),
+            rope,
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
@@ -156,8 +175,8 @@ class Qwen3_5RotaryEmbedding(nn.Module):
             device=positions.device, dtype=torch.float64
         )
         freqs = positions.to(torch.float64)[:, None] * inv_freq[None, :]
-        cos = freqs.cos().to(torch.float32)
-        sin = freqs.sin().to(torch.float32)
+        cos = (freqs.cos() * self.attention_scaling).to(torch.float32)
+        sin = (freqs.sin() * self.attention_scaling).to(torch.float32)
         # Text-only mRoPE recomposition is equivalent to duplicating each frequency.
         cos = torch.cat([cos, cos], dim=-1).to(dtype)
         sin = torch.cat([sin, sin], dim=-1).to(dtype)

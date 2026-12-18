@@ -1,6 +1,14 @@
 import torch
 from torch import nn
 import math
+from types import SimpleNamespace
+
+try:
+    from transformers.modeling_rope_utils import (
+        ROPE_INIT_FUNCTIONS as _HF_ROPE_INIT_FUNCTIONS,
+    )
+except Exception:  # pragma: no cover - older transformers fallback
+    _HF_ROPE_INIT_FUNCTIONS = {}
 
 
 def apply_rotary_emb(
@@ -55,6 +63,52 @@ ROPE_INIT_FUNCTIONS = {
 }
 
 
+def compute_rope_parameters(
+    rope_type: str,
+    base: float,
+    rotary_dim: int,
+    max_position: int,
+    rope_scaling: dict | None = None,
+):
+    """Resolve RoPE frequencies, including HF scaling implementations."""
+    if rope_type == "default":
+        return _compute_default_rope_parameters(
+            base=base, dim=rotary_dim
+        )
+    if rope_type == "llama3":
+        return _compute_llama3_parameters(
+            base=base, dim=rotary_dim, **(rope_scaling or {})
+        )
+    if rope_type == "dynamic":
+        raise NotImplementedError(
+            "Dynamic NTK RoPE scaling needs runtime sequence-length "
+            "updates and is not supported"
+        )
+    initializer = _HF_ROPE_INIT_FUNCTIONS.get(rope_type)
+    if initializer is None:
+        raise NotImplementedError(f"Unsupported RoPE type: {rope_type}")
+    params = dict(rope_scaling or {})
+    params["rope_type"] = rope_type
+    params.setdefault("rope_theta", base)
+    partial = float(params.get("partial_rotary_factor", 1.0))
+    cfg = SimpleNamespace(
+        rope_parameters=params,
+        rope_theta=base,
+        head_dim=rotary_dim,
+        hidden_size=rotary_dim,
+        num_attention_heads=1,
+        max_position_embeddings=int(max_position),
+        original_max_position_embeddings=int(
+            params.get(
+                "original_max_position_embeddings", max_position
+            )
+        ),
+        partial_rotary_factor=partial,
+        standardize_rope_params=lambda: None,
+    )
+    return initializer(cfg)
+
+
 class RotaryEmbedding(nn.Module):
 
     def __init__(
@@ -75,9 +129,12 @@ class RotaryEmbedding(nn.Module):
         else:
             self.rope_type = "default"
         
-        assert self.rope_type in ROPE_INIT_FUNCTIONS
-        inv_freq, self.attention_scaling = ROPE_INIT_FUNCTIONS[self.rope_type](
-            base=base, dim=rotary_dim, **rope_scaling if rope_scaling else {}
+        inv_freq, self.attention_scaling = compute_rope_parameters(
+            self.rope_type,
+            base,
+            rotary_dim,
+            max_position_embeddings,
+            rope_scaling,
         )
         # Keep only the small frequency table.  Computing cos/sin from the
         # logical positions avoids a fixed max_position_embeddings cache and
