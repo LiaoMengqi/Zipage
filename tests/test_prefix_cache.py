@@ -313,3 +313,65 @@ def test_scheduler_shares_kv_prefix_but_uses_private_score_slots():
     bm.commit_compression_score_table(second)
     assert second.score_block_table == second.block_table
     assert len(bm.free_score_block_ids) == free_score_before + 2
+
+
+def test_block_manager_releases_and_reuses_shared_prefix_score_slots():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        bm = BlockManager(
+            num_blocks=8,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=True,
+            num_score_blocks=11,
+        )
+        a = Sequence(list(range(8)), sp)
+        assert bm.ensure_prefill_blocks(a, 8)
+        a.prefill_pos = 8
+        a.kv_len = 8
+        a.num_cached_tokens = 8
+        b = Sequence(list(range(20)), sp)
+        bm.try_allocate_prefix(b)
+        assert b.block_table == a.block_table[:2]
+        assert len(b.score_block_table) == 2
+        used_extra = set(b.score_block_table)
+        assert used_extra <= set(range(8, 11))
+        assert bm.ensure_prefill_blocks(b, 12)
+        assert b.score_block_table[-1] == b.block_table[-1]
+        assert len(b.score_block_table) == len(b.block_table) == 3
+
+        bm.deallocate(b)
+        assert b.score_block_table == [] and b.block_table == []
+        assert used_extra <= set(bm.free_score_block_ids)
+        assert a.score_block_table == a.block_table
+        assert all(bm.blocks[bid].ref_count == 1 for bid in a.block_table)
+
+        # Re-sharing reuses released sidecar slots rather than growing a pool.
+        c = Sequence(list(range(20)), sp)
+        bm.try_allocate_prefix(c)
+        assert len(c.score_block_table) == 2
+        assert set(c.score_block_table) <= set(range(8, 11))
+        assert not (set(c.score_block_table) & set(a.score_block_table))
+
+        # With no extra score slots, sharing is skipped entirely (safe fallback).
+        bm2 = BlockManager(
+            num_blocks=8,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=True,
+            num_score_blocks=8,
+        )
+        a2 = Sequence(list(range(8)), sp)
+        assert bm2.ensure_prefill_blocks(a2, 8)
+        b2 = Sequence(list(range(20)), sp)
+        bm2.try_allocate_prefix(b2)
+        assert b2.block_table == [] and b2.score_block_table == []
+        assert b2.prefill_pos == 0 and b2.kv_len == 0
+    finally:
+        Sequence.block_size = old_block_size

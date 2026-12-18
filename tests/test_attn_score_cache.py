@@ -94,6 +94,98 @@ def test_rows_scores_use_request_local_score_block_table():
     assert torch.count_nonzero(score_cache[:, [2, 4]]) == 0
 
 
+def test_shared_kv_rows_keep_scores_isolated_and_reset_only_own_slots():
+    torch.manual_seed(4)
+    L, NB, BS, Hkv, Hq, D, QCL = 1, 24, 64, 2, 8, 128, 8
+    k = torch.randn(L, NB, BS, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    # Both requests read the same physical KV blocks 2 and 4.
+    block_tables = torch.tensor(
+        [[2, -6], [2, -6]], device="cuda", dtype=torch.int32
+    )
+    # A owns score slots 15/16; B owns 17/18.
+    score_tables = torch.tensor(
+        [[15, -18], [17, -20]], device="cuda", dtype=torch.int32
+    )
+    q_a = torch.randn(L, QCL, Hq, D, device="cuda", dtype=torch.bfloat16)
+    q_b = torch.randn(L, QCL, Hq, D, device="cuda", dtype=torch.bfloat16)
+    q = torch.cat([q_a[0], q_b[0]], dim=0)
+    rows = torch.arange(2 * QCL, device="cuda", dtype=torch.int32)
+    batches = torch.tensor(
+        [0] * QCL + [1] * QCL, device="cuda", dtype=torch.int32
+    )
+    slots = torch.tensor(
+        [BS + BS - QCL + i for i in range(QCL)] * 2,
+        device="cuda",
+        dtype=torch.int32,
+    )
+    score_cache = torch.zeros(L, NB, BS, Hkv, device="cuda", dtype=torch.float32)
+    attn_score_rows_apply(
+        q,
+        k[0],
+        score_cache[0],
+        block_tables,
+        score_tables,
+        rows,
+        batches,
+        slots,
+        D ** -0.5,
+        BS,
+        BS - QCL,
+    )
+    out_a = read_attn_scores(
+        score_cache, score_tables[:1], QCL, torch.bfloat16
+    ).clone()
+    out_b = read_attn_scores(
+        score_cache, score_tables[1:], QCL, torch.bfloat16
+    ).clone()
+    ref_a = attention_score(
+        k,
+        q_a.unsqueeze(1),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        block_tables[:1],
+    )
+    ref_b = attention_score(
+        k,
+        q_b.unsqueeze(1),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        block_tables[1:],
+    )
+    torch.testing.assert_close(out_a.float(), ref_a.float(), atol=2e-4, rtol=2e-2)
+    torch.testing.assert_close(out_b.float(), ref_b.float(), atol=2e-4, rtol=2e-2)
+    # Scores live only in sidecar slots; physical KV-indexed slots stay untouched.
+    assert torch.count_nonzero(score_cache[:, [2, 4]]) == 0
+
+    # A new query tail for B resets only B's slots. A's scores must remain exact.
+    q_b2 = torch.randn(L, QCL, Hq, D, device="cuda", dtype=torch.bfloat16)
+    attn_score_rows_apply(
+        q_b2[0],
+        k[0],
+        score_cache[0],
+        block_tables[1:],
+        score_tables[1:],
+        torch.arange(QCL, device="cuda", dtype=torch.int32),
+        torch.zeros(QCL, device="cuda", dtype=torch.int32),
+        slots[:QCL],
+        D ** -0.5,
+        BS,
+        BS - QCL,
+    )
+    out_a_after = read_attn_scores(
+        score_cache, score_tables[:1], QCL, torch.bfloat16
+    )
+    torch.testing.assert_close(out_a_after.float(), out_a.float(), atol=0, rtol=0)
+    ref_b2 = attention_score(
+        k,
+        q_b2.unsqueeze(1),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        block_tables[1:],
+    )
+    out_b2 = read_attn_scores(
+        score_cache, score_tables[1:], QCL, torch.bfloat16
+    )
+    torch.testing.assert_close(out_b2.float(), ref_b2.float(), atol=2e-4, rtol=2e-2)
+
+
 def test_decode_incremental_and_block_reset():
     torch.manual_seed(1)
     L, NB, BS, Hkv, Hq, D, QCL = 1, 10, 64, 2, 8, 128, 8
