@@ -421,3 +421,54 @@ def test_prefix_hash_is_published_only_after_kv_block_is_computed():
         assert third.prefill_pos == 4 and third.kv_len == 4
     finally:
         Sequence.block_size = old_block_size
+
+
+def test_reused_page_cannot_match_stale_parent_hash():
+    from zipage.engine.block_manager import BlockManager
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    old_block_size = Sequence.block_size
+    Sequence.block_size = 4
+    try:
+        sp = SamplingParams(temperature=1.0, max_tokens=4)
+        a_tokens = [1, 2, 3, 4]
+        b_tokens = [5, 6, 7, 8]
+        c_tokens = [9, 10, 11, 12]
+        bm = BlockManager(
+            num_blocks=3,
+            block_size=4,
+            max_blocks_per_seq=3,
+            enable_prefix_cache=True,
+            num_score_blocks=6,
+        )
+        first = Sequence(a_tokens + c_tokens, sp)
+        assert bm.ensure_prefill_blocks(first, 8)
+        first.kv_len = 8
+        bm.commit_prefix_hashes(first)
+        block_a, block_c = first.block_table
+        hash_a, hash_ac = first.block_hashes
+        assert bm.hash_to_block_id[hash_a] == block_a
+        assert bm.hash_to_block_id[hash_ac] == block_c
+        bm.deallocate(first)
+
+        # Reuse block_c for C in a different context B -> C.  Reallocation
+        # must invalidate the old A -> C hash mapping for that physical page.
+        second = Sequence(b_tokens + c_tokens, sp)
+        assert bm.ensure_prefill_blocks(second, 8)
+        assert second.block_table[1] == block_c
+        second.kv_len = 8
+        bm.commit_prefix_hashes(second)
+        assert hash_ac not in bm.hash_to_block_id
+
+        # Even if a stale mapping is present (e.g. a duplicate registration),
+        # lookup must validate the complete chained hash, not only the current
+        # page's token ids.
+        bm.hash_to_block_id[hash_ac] = block_c
+        third = Sequence(a_tokens + c_tokens, sp)
+        bm.try_allocate_prefix(third)
+        assert third.block_table == [block_a]
+        assert third.prefill_pos == 4 and third.kv_len == 4
+        assert bm.hash_to_block_id[hash_a] == block_a
+    finally:
+        Sequence.block_size = old_block_size

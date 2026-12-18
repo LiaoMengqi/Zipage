@@ -96,8 +96,19 @@ class BlockManager:
             self.used_block_ids.add(block_id)
             block = self.blocks[block_id]
             assert block.ref_count == 0
-            block.reset()
+            self._reset_block(block_id)
         return block
+
+    def _reset_block(self, block_id: int) -> None:
+        """Clear a block's old hash mapping before reusing its contents."""
+        block = self.blocks[block_id]
+        old_hash = block.hash
+        if (
+            old_hash != -1
+            and self.hash_to_block_id.get(old_hash) == block_id
+        ):
+            del self.hash_to_block_id[old_hash]
+        block.reset()
 
     def _deallocate_block(self, block_id: int):
         with self.block_lock:
@@ -190,6 +201,7 @@ class BlockManager:
             )
             if (
                 block_id == -1
+                or self.blocks[block_id].hash != h
                 or self.blocks[block_id].token_ids != token_ids
                 or may_save_query
             ):
@@ -206,6 +218,9 @@ class BlockManager:
                 block = self._allocate_block(block_id)
                 score_block_id = block_id
             block.update(h, token_ids)
+            # Re-register in the free-block-hit case: _allocate_block clears
+            # the old mapping before resetting the block metadata.
+            self._store_hash(h, block_id)
             seq.block_table.append(block_id)
             seq.score_block_table.append(score_block_id)
             seq.block_hashes.append(h)
@@ -299,7 +314,7 @@ class BlockManager:
                 + limit
                 - num_new_blocks
             ]:
-                self.blocks[block_id].reset()
+                self._reset_block(block_id)
             seq.compress_pages = limit
             seq.require_compress = True
         return True
