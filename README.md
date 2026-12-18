@@ -102,6 +102,7 @@ Generation
 ```python
 from transformers import AutoTokenizer
 from zipage import ZipLLM as LLM, SamplingParams
+from zipage.config import CompressionConfig
 
 
 path = './models/qwen3_8b'
@@ -110,12 +111,13 @@ llm = LLM(
     gpu_memory_utilization=0.9,
     max_cache_blocks_per_seq=8,
     enable_async_compress=True,
-    enable_hybrid_engine=True,
     enable_prefix_cache=True,
-    use_global_score=True,
-    use_redudancy=True,
-    lightning_redudancy=True,
-    enable_pooling=True
+    compression=CompressionConfig(
+        use_global_score=True,
+        use_redundancy=True,
+        lightning_redundancy=True,
+        enable_pooling=True,
+    ),
 )
 sampling_params = SamplingParams(temperature=0.6, max_tokens=2048)
 prompts=['hello, zipage.']

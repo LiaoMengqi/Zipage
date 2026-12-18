@@ -16,6 +16,7 @@ import os
 import time
 
 from zipage.cli import model_has_mtp, resolve_model_path
+from zipage.cli_args import compression_from_args
 from zipage.llm import ZipLLM
 
 
@@ -365,19 +366,7 @@ def main(argv=None):
         enable_mixed_chunk=args.enable_mixed_chunk,
         prefix_cache_cpu_mb=args.prefix_cache_cpu_mb,
         prefix_cache_gpu_mb=args.prefix_cache_gpu_mb,
-        use_global_score=args.use_global_score,
-        decay_factor=args.decay_factor,
-        max_norm=args.max_norm,
-        use_redudancy=args.use_redundancy,
-        lightning_redudancy=args.lightning_redundancy,
-        redudancy_lambda=args.redundancy_lambda,
-        redudancy_temperature=args.redundancy_temperature,
-        enable_pooling=args.enable_pooling,
-        continues_pooling=args.continues_pooling,
-        use_attention_sink=args.use_attention_sink,
-        sink_len=args.sink_len,
-        score_window_tokens=args.score_window_tokens,
-        layer_stride=args.layer_stride,
+        compression=compression_from_args(args),
         max_compress_blocks=args.max_compress_blocks,
         draft_model=draft_model,
         speculative_tokens=speculative_tokens,

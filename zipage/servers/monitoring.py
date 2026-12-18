@@ -141,7 +141,6 @@ def collect_stats(
             "max_cache_blocks_per_seq",
             "dynamic_cache_ratio",
             "min_cache_pages",
-            "score_window_tokens",
             "gpu_memory_utilization",
             "enable_prefix_cache",
             "is_hybrid",
@@ -153,6 +152,19 @@ def collect_stats(
         ):
             if hasattr(config, field):
                 value = getattr(config, field)
+                if isinstance(value, (int, float, bool, str)) or value is None:
+                    config_snapshot[field] = value
+        compression = getattr(config, "compression", None)
+        if compression is not None:
+            for field in (
+                "score_window_tokens",
+                "use_global_score",
+                "use_redundancy",
+                "enable_pooling",
+                "use_attention_sink",
+                "layer_stride",
+            ):
+                value = getattr(compression, field, None)
                 if isinstance(value, (int, float, bool, str)) or value is None:
                     config_snapshot[field] = value
 

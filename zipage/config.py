@@ -1,12 +1,32 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import torch
 from transformers import AutoConfig
 
 
 @dataclass
+class CompressionConfig:
+    score_window_tokens: int = 16
+    use_global_score: bool = False
+    decay_factor: float = 0.8
+    max_norm: bool = False
+    use_redundancy: bool = False
+    lightning_redundancy: bool = False
+    redundancy_lambda: float = 0.2
+    redundancy_temperature: float = 0.4
+    enable_pooling: bool = False
+    continues_pooling: bool = False
+    pooling_size: int = 5
+    use_attention_sink: bool = False
+    sink_len: int = 4
+    layer_stride: int = 8
+    profile_compression: bool = False
+
+
+@dataclass
 class Config:
     model: str
+    compression: CompressionConfig = field(default_factory=CompressionConfig)
     max_num_batched_tokens: int = 8192
     max_num_seqs: int = 512
     cache_aware_waiting: bool = True
@@ -31,24 +51,6 @@ class Config:
     # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.
     dynamic_cache_ratio: float = 0.0
     min_cache_pages: int = 0
-    # Recent-query window for compression attention scoring (scores are
-    # accumulated during forward passes; no per-sequence query cache slots).
-    score_window_tokens: int = 16
-    # Deprecated compatibility alias for score_window_tokens.
-    query_cache_len: int | None = None
-    # global score config
-    use_global_score: bool = False
-    decay_factor: float = 0.8
-    max_norm: bool = False
-    # redudancy score config
-    use_redudancy: bool = False
-    lightning_redudancy: bool = False
-    redudancy_lambda: float = 0.2
-    redudancy_temperature: float = 0.4
-    # pooling config
-    enable_pooling: bool = False
-    continues_pooling: bool = False
-    pooling_size: int = 5
     # engine config
     enable_async_compress: bool = False
     enable_prefix_cache: bool = False
@@ -60,12 +62,6 @@ class Config:
     prefix_cache_gpu_mb: int = 512
     prefix_index_prompts: int = 32
     prefix_index_window: int = 32768
-    # Collect per-kernel CUDA timing events during compression (debug/profiling).
-    profile_compression: bool = False
-    # others
-    layer_stride: int = 8
-    use_attention_sink: bool = False
-    sink_len: int = 4
     repetition_penalty: float = 1.0
     # Speculative decoding (draft model or n-gram lookup verification).
     # 0 disables speculative decoding; when draft_model is set and this is 0
@@ -93,9 +89,6 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
-        if self.query_cache_len is not None:
-            self.score_window_tokens = int(self.query_cache_len)
-        self.query_cache_len = int(self.score_window_tokens)
         hf_config = AutoConfig.from_pretrained(self.model)
         # Multimodal wrappers (Qwen3.5, MiniCPM-V-4.7) keep the language
         # decoder under text_config; Zipage runs the text backbone here.
@@ -146,8 +139,8 @@ class Config:
         assert self.max_num_batched_tokens >= 1
         assert self.max_cache_blocks_per_seq >= 1
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
-        assert 1 <= self.score_window_tokens <= self.kvcache_block_size
-        assert self.redudancy_temperature > 0
+        assert 1 <= self.compression.score_window_tokens <= self.kvcache_block_size
+        assert self.compression.redundancy_temperature > 0
         if self.draft_model is not None:
             assert os.path.isdir(self.draft_model), (
                 f"draft_model directory not found: {self.draft_model}"
@@ -161,4 +154,4 @@ class Config:
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2
-        assert self.pooling_size % 2 == 1
+        assert self.compression.pooling_size % 2 == 1

@@ -144,27 +144,32 @@ class ModelRunner:
         self.compress_event = compress_event
         self.compress_done_event = compress_done_event
 
-        self.score_window_tokens = config.score_window_tokens
+        compression = getattr(config, "compression", None)
+        if compression is None:
+            from zipage.config import CompressionConfig
 
-        self.use_global_score = config.use_global_score
-        self.max_norm = config.max_norm
-        self.decay_factor = config.decay_factor
+            compression = CompressionConfig()
+        self.score_window_tokens = compression.score_window_tokens
+
+        self.use_global_score = compression.use_global_score
+        self.max_norm = compression.max_norm
+        self.decay_factor = compression.decay_factor
         self.score_cache = None
 
-        self.use_redudancy = config.use_redudancy
-        self.lightning_redudancy = config.lightning_redudancy
-        self.redudancy_lambda = config.redudancy_lambda
-        self.redudancy_temperature = config.redudancy_temperature
+        self.use_redundancy = compression.use_redundancy
+        self.lightning_redundancy = compression.lightning_redundancy
+        self.redundancy_lambda = compression.redundancy_lambda
+        self.redundancy_temperature = compression.redundancy_temperature
 
-        self.enable_pooling = config.enable_pooling
-        self.continues_pooling = config.continues_pooling
+        self.enable_pooling = compression.enable_pooling
+        self.continues_pooling = compression.continues_pooling
 
-        self.use_attention_sink = config.use_attention_sink
-        self.sink_len = config.sink_len
-        self.layer_stride = config.layer_stride
+        self.use_attention_sink = compression.use_attention_sink
+        self.sink_len = compression.sink_len
+        self.layer_stride = compression.layer_stride
 
-        self.pooling_size = config.pooling_size
-        self.profile_compression = getattr(config, "profile_compression", False)
+        self.pooling_size = compression.pooling_size
+        self.profile_compression = compression.profile_compression
 
         min_pages = (
             self.min_cache_pages
@@ -667,7 +672,7 @@ class ModelRunner:
                 tail,
             )
             read_attn_scores(score_dummy.unsqueeze(0), bt, QCL, dtype)
-        if self.use_redudancy:
+        if self.use_redundancy:
             k_comp = k_dummy.unsqueeze(0)
             v_comp = v_dummy.unsqueeze(0)
             target = torch.zeros((1, 1), device=device, dtype=torch.int32)
@@ -689,13 +694,13 @@ class ModelRunner:
                 scores = scores.view(1, 1, num_kv_heads, -1)
                 topk_mask(scores, BS)
                 topk_mask(scores, BS * (width - 1))
-                if self.lightning_redudancy:
+                if self.lightning_redundancy:
                     lightning_redudancy_score(
-                        k_comp, bt, temperature=self.redudancy_temperature
+                        k_comp, bt, temperature=self.redundancy_temperature
                     )
                 else:
                     raw_redudancy_score(
-                        k_comp, bt, temperature=self.redudancy_temperature
+                        k_comp, bt, temperature=self.redundancy_temperature
                     )
                 compress_kv(k_comp, v_comp, flag, bt, target)
                 if self.use_global_score:
@@ -1254,19 +1259,19 @@ class ModelRunner:
             )
 
             # redudancy score
-            if self.use_redudancy:
+            if self.use_redundancy:
                 st, ed, name = record("redudancy_score")
-                if self.lightning_redudancy:
+                if self.lightning_redundancy:
                     redudancy = lightning_redudancy_score(
                         k_cache,
                         block_tables,
-                        temperature=self.redudancy_temperature,
+                        temperature=self.redundancy_temperature,
                     )
                 else:
                     redudancy = raw_redudancy_score(
                         k_cache,
                         block_tables,
-                        temperature=self.redudancy_temperature,
+                        temperature=self.redundancy_temperature,
                     )
                 if self.use_global_score and self.max_norm:
                     redudancy = redudancy.view(num_layers, bsz, num_kv_heads, -1)
@@ -1276,8 +1281,8 @@ class ModelRunner:
                     redudancy = redudancy.reshape(
                         num_layers, bsz, num_kv_heads, num_blocks, block_size
                     )
-                scores.mul_(self.redudancy_lambda)
-                scores.add_(redudancy, alpha=-(1 - self.redudancy_lambda))
+                scores.mul_(self.redundancy_lambda)
+                scores.add_(redudancy, alpha=-(1 - self.redundancy_lambda))
                 ed.record(self.compress_stream)
                 times.append((name, st, ed))
 
