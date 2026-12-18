@@ -22,6 +22,10 @@ class CompressionConfig:
     layer_stride: int = 8
     profile_compression: bool = False
 
+    def __post_init__(self):
+        if int(self.layer_stride) <= 0:
+            raise ValueError("layer_stride must be positive")
+
 
 _LEGACY_COMPRESSION_KWARGS = {
     "score_window_tokens": "score_window_tokens",
@@ -266,7 +270,8 @@ class Config:
         assert 0.0 <= self.dynamic_cache_ratio <= 1.0
         assert 1 <= self.compression.score_window_tokens <= self.kvcache_block_size
         assert self.compression.redundancy_temperature > 0
-        assert self.compression.layer_stride >= 1
+        if int(self.compression.layer_stride) <= 0:
+            raise ValueError("layer_stride must be positive")
         assert self.compression.pooling_size >= 1
         assert 0.0 <= self.compression.redundancy_lambda <= 1.0
         assert self.compression.sink_len >= 0

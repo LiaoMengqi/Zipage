@@ -1914,3 +1914,12 @@ def test_resolve_no_progress_evicts_idle_session_only_when_pages_exhausted():
     engine.scheduler.block_manager.free_block_ids = [0]
     assert engine._resolve_no_progress() is False
     assert calls == []
+
+
+def test_compression_layer_stride_must_be_positive():
+    from zipage.config import CompressionConfig
+
+    assert CompressionConfig(layer_stride=1).layer_stride == 1
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="layer_stride must be positive"):
+            CompressionConfig(layer_stride=bad)
