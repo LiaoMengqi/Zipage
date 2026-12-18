@@ -2681,8 +2681,8 @@ class ModelRunner:
         single miss cannot permanently collapse the draft length, then turns
         them into survival probabilities for a simple cost model.
         """
-        if max_allowed <= 1:
-            return max_allowed
+        if max_allowed <= 0:
+            return 0
         if self.mtp_runner is None or not getattr(
             self.config, "speculative_adaptive", True
         ):
@@ -2715,8 +2715,10 @@ class ModelRunner:
             eff_max = min(max_allowed, 6)
         else:
             eff_max = min(max_allowed, last_obs + 1)
-        best_k = 1
-        best_score = -1.0
+        # k=0 is ordinary decode: one token at baseline cost.  Only choose a
+        # speculative length when its expected-token speedup beats that.
+        best_k = 0
+        best_score = 1.0
         tok = 1.0
         surv = 1.0
         for cand in range(1, eff_max + 1):
@@ -2727,11 +2729,13 @@ class ModelRunner:
                 best_score = score
                 best_k = cand
         if (
-            last_obs > 0
-            and best_k < eff_max
+            best_k < eff_max
             and self._spec_steps % 8 == 7
         ):
             best_k = eff_max
+        # Increment for every decision (including a fallback to k=0) so
+        # periodic exploration still fires when speculation is mostly off.
+        self._spec_steps += 1
         return best_k
 
     def _update_spec_acceptance(
@@ -2788,7 +2792,6 @@ class ModelRunner:
             succ[j] += n_succ
             fail[j] += n_reach - n_succ
         self._spec_last_k = k
-        self._spec_steps += 1
 
     @torch.inference_mode()
     def spec_decode_batch(self, seqs: list[Sequence], max_k: int):
@@ -2832,6 +2835,8 @@ class ModelRunner:
         if max_allowed < 1:
             return None
         k = self._choose_spec_k(max_allowed)
+        if k <= 0:
+            return None
         T = k + 1
         if T > max_T or (B, T) not in graphs:
             return None

@@ -290,6 +290,47 @@ def test_spec_acceptance_still_counts_normal_rejection():
     assert runner._spec_fail[3] == 0.0
 
 
+def test_choose_spec_k_falls_back_to_normal_decode_under_zero_acceptance():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = object.__new__(ModelRunner)
+    runner.config = SimpleNamespace(speculative_tokens=4)
+    runner.mtp_runner = SimpleNamespace(draft_cost_ratio=0.16)
+    runner._spec_surv = None
+    runner._spec_last_k = 0
+    runner._spec_steps = 0
+    choices = []
+    for _ in range(160):
+        runner._update_spec_acceptance(4, [0], [4])
+        choices.append(runner._choose_spec_k(4))
+    assert choices.count(0) > 0
+    # Periodic exploration still retries speculation instead of disabling it
+    # permanently, while normal decisions use k=0.
+    assert any(choice > 0 for choice in choices[-8:])
+    assert 0 in choices[-8:]
+
+
+def test_spec_decode_returns_none_when_adaptive_k_is_zero():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = object.__new__(ModelRunner)
+    runner.config = SimpleNamespace(speculative_tokens=4)
+    runner._verify_graphs = {"g": object()}
+    runner._verify_vars = {
+        "block_tables": torch.zeros(1, 1, dtype=torch.int32)
+    }
+    runner.spec_max_batch = 1
+    runner.block_size = 4
+    runner.max_pages_for = lambda seq: 4
+    runner._last_spec_stats = None
+    runner._choose_spec_k = lambda max_allowed: 0
+    seq = SimpleNamespace(
+        block_table=[0],
+        kv_len=0,
+    )
+    assert runner._spec_decode_batch_impl([seq], max_k=4) is None
+
+
 def test_stochastic_spec_single_step_matches_target_distribution():
     import math
     import random
