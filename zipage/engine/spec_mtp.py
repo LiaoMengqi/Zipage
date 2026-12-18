@@ -213,10 +213,19 @@ class MtpRunner:
         self._draft_logits_step = None
         self._dyn_sig = None
         self._inv_dirty = True
+        self._static_id_set: set[int] = set()
         if self.candidate_mode:
+            static_ids = self._build_static_candidate_ids(
+                self.base_prefix,
+                int(getattr(target_config, "speculative_draft_cjk", 0) or 0),
+            )
+            self._static_id_set = set(static_ids)
             self._host_id_map = torch.arange(
                 self.draft_vocab_size, dtype=torch.int64, device="cpu"
             ).pin_memory()
+            self._host_id_map[: self.base_prefix] = torch.tensor(
+                static_ids, dtype=torch.int64
+            )
             self._draft_id_map = self._host_id_map.to(self.device)
             self._host_dyn = torch.zeros(
                 self.dyn_capacity,
@@ -240,6 +249,7 @@ class MtpRunner:
                 dtype=self.dtype,
                 device=self.device,
             )
+
         # Static buffers for the KV-refresh graph.  The graph only recomputes
         # K/V for accepted token positions (skipping MLP attention output), so
         # it is far cheaper than appending each entry separately.
@@ -394,6 +404,53 @@ class MtpRunner:
             flush=True,
         )
 
+    def _build_static_candidate_ids(self, base: int, cjk_count: int) -> list[int]:
+        """Build the static id_map for the candidate draft vocabulary.
+
+        The default is the plain token-id prefix ``0..base-1``.  Optionally
+        reserve ``cjk_count`` slots for the lowest-id CJK tokens, which in
+        Qwen vocabularies live around ids 95k-147k and are otherwise never
+        draftable in candidate mode.
+        """
+        vocab_limit = min(self.vocab_size, 248320)
+        prefix_count = max(0, base - max(0, cjk_count))
+        ids = list(range(min(prefix_count, vocab_limit)))
+        if cjk_count > 0 and len(ids) < base:
+            try:
+                import re
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(
+                    self.model_path, use_fast=True
+                )
+                tokenizer_len = min(len(tok), vocab_limit)
+                decoded = tok.batch_decode(
+                    [[i] for i in range(tokenizer_len)],
+                    skip_special_tokens=False,
+                )
+                pat = re.compile("[\u3400-\u9fff]")
+                need = base - len(ids)
+                picked = 0
+                for i, text in enumerate(decoded):
+                    if pat.search(text):
+                        ids.append(i)
+                        picked += 1
+                        if picked >= need:
+                            break
+            except Exception as exc:
+                print(
+                    f"[zipage] could not build CJK draft candidates: {exc}",
+                    flush=True,
+                )
+        seen = set(ids)
+        fill = 0
+        while len(ids) < base and fill < vocab_limit:
+            if fill not in seen:
+                ids.append(fill)
+                seen.add(fill)
+            fill += 1
+        return ids[:base]
+
     def _load_weights(self):
         weights = {}
         for path in sorted(glob.glob(self.model_path + "/*.safetensors")):
@@ -488,6 +545,57 @@ class MtpRunner:
                 if page in self.used_pages:
                     self.used_pages.remove(page)
                     self.free_pages.append(page)
+
+    def reset(self):
+        """Return all MTP state pages and candidate-map state to a clean slate."""
+        for rid in list(self.states):
+            self.free_requests([rid])
+        self.states.clear()
+        self.free_pages = deque(range(self.num_pages))
+        self.used_pages.clear()
+        self._state_tick = 0
+        self._dyn_sig = None
+        self._inv_dirty = True
+
+    def snapshot_prefix_state(self, request_id: int):
+        """CPU snapshot of an MTP context at a shared-prefix boundary."""
+        state = self.states.get(request_id)
+        if state is None or not state.valid or state.last_hidden is None:
+            return None
+        pages = list(state.block_table)
+        if pages:
+            k = self.k_cache[pages].detach().to("cpu", copy=True)
+            v = self.v_cache[pages].detach().to("cpu", copy=True)
+        else:
+            k = v = None
+        return {
+            "k": k,
+            "v": v,
+            "ctx_len": int(state.ctx_len),
+            "pos_offset": int(state.pos_offset),
+            "last_hidden": state.last_hidden.detach().to("cpu", copy=True),
+        }
+
+    def restore_prefix_state(self, request_id: int, snap) -> bool:
+        self.free_requests([request_id])
+        state = self._get_state(request_id)
+        state.valid = True
+        state.ctx_len = max(0, int(snap["ctx_len"]))
+        state.pos_offset = int(snap["pos_offset"])
+        if state.ctx_len > 0 and not self._ensure_pages(state, state.ctx_len):
+            state.valid = False
+            return False
+        k = snap.get("k")
+        if k is not None:
+            if len(state.block_table) != k.shape[0]:
+                state.valid = False
+                return False
+            for i, page in enumerate(state.block_table):
+                self.k_cache[page].copy_(k[i])
+                self.v_cache[page].copy_(snap["v"][i])
+        state.last_hidden.copy_(snap["last_hidden"])
+        self._touch_state(state)
+        return True
 
     def _touch_state(self, state: _MtpState):
         self._state_tick += 1
@@ -996,24 +1104,33 @@ class MtpRunner:
         W = self.draft_vocab_size
         base = self.base_prefix
         D = self.dyn_capacity
+        window = max(
+            1, int(getattr(self.target_config, "speculative_draft_window", 4096) or 4096)
+        )
         seen = set()
         dyn = []
         for seq in seqs:
             toks = seq.token_ids
-            start = max(0, len(toks) - 512)
+            start = max(0, len(toks) - window)
             for tok in reversed(toks[start:]):
                 t = int(tok)
-                if t >= base and t not in seen:
+                if (
+                    t not in self._static_id_set
+                    and t not in seen
+                ):
                     seen.add(t)
                     dyn.append(t)
                     if len(dyn) >= D:
                         break
             if len(dyn) >= D:
                 break
-        fill = base
-        limit = min(W, self.vocab_size)
+        fill = 0
+        limit = self.vocab_size
         while len(dyn) < D:
-            while fill in seen and fill < limit:
+            while (
+                fill in seen
+                or fill in self._static_id_set
+            ) and fill < limit:
                 fill += 1
             if fill >= limit:
                 break

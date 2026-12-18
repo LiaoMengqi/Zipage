@@ -46,14 +46,16 @@ def build_app(
     enable_thinking: bool = False,
 ) -> FastAPI:
     app = FastAPI(title="Zipage OpenAI-compatible API")
-    from zipage.servers.monitoring import register_monitoring_routes
+    from zipage.servers.monitoring import engine_health, register_monitoring_routes
 
     register_monitoring_routes(app, llm, model_name)
     next_async = asyncio.to_thread
 
     @app.get("/health")
     async def health():
-        return {"status": "ok"}
+        snapshot = engine_health(llm)
+        status_code = 200 if snapshot["status"] == "ok" else 503
+        return JSONResponse(snapshot, status_code=status_code)
 
     @app.get("/v1/models")
     async def models():
@@ -203,10 +205,17 @@ def build_app(
         )
         if max_tokens <= 0:
             return JSONResponse({"error": "max_tokens must be positive"}, status_code=400)
+        try:
+            priority = int(body.get("priority", 0) or 0)
+        except (TypeError, ValueError):
+            return JSONResponse(
+                {"error": "priority must be an integer"}, status_code=400
+            )
         sampling_params = SamplingParams(
             temperature=temperature,
             max_tokens=max_tokens,
             ignore_eos=bool(body.get("ignore_eos", False)),
+            priority=priority,
         )
         stop_strings = _normalize_stop(body.get("stop"))
         stop_token_ids = body.get("stop_token_ids") or []
@@ -220,6 +229,10 @@ def build_app(
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            if int(getattr(exc, "status_code", 500) or 500) == 429:
+                return JSONResponse({"error": str(exc)}, status_code=429)
+            raise
 
         if body.get("stream", False):
             return StreamingResponse(

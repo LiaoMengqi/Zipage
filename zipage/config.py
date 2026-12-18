@@ -9,6 +9,8 @@ class Config:
     model: str
     max_num_batched_tokens: int = 8192
     max_num_seqs: int = 512
+    cache_aware_waiting: bool = True
+    cache_aware_window: int = 8
     fp8_weights: bool = False
     max_concurrency:int = -1
     max_compress_blocks:int = 600
@@ -49,6 +51,12 @@ class Config:
     enable_hybrid_engine: bool = False
     strict_max_blocks: bool = False
     enable_prefix_cache: bool = False
+    # CPU memory budget for offloaded hybrid prefix snapshots, and GPU budget
+    # for temporary GPU clones while snapshots are being copied out.
+    prefix_cache_cpu_mb: int = 2048
+    prefix_cache_gpu_mb: int = 512
+    prefix_index_prompts: int = 32
+    prefix_index_window: int = 32768
     # Collect per-kernel CUDA timing events during compression (debug/profiling).
     profile_compression: bool = False
     # others
@@ -64,6 +72,14 @@ class Config:
     speculative_adaptive: bool = True
     speculative_stochastic: bool = True
     speculative_draft_vocab: int = 16384
+    # Number of recent context tokens scanned to populate the dynamic part of
+    # the candidate draft vocabulary. Larger windows let rare (e.g. CJK)
+    # tokens that appeared earlier in the prompt stay draftable.
+    speculative_draft_window: int = 4096
+    # Optionally reserve part of the static candidate vocabulary for CJK
+    # tokens (they have high token ids in Qwen vocabularies and are not
+    # covered by a plain token-id prefix).
+    speculative_draft_cjk: int = 8192
     draft_model: str | None = None
     use_mtp: bool = True
     # ReplaySSM: GDN state as checkpoint + bounded ring of recent SSM inputs.
@@ -108,10 +124,9 @@ class Config:
                 )
             if self.enable_prefix_cache:
                 print(
-                    "[zipage] disabling prefix cache for hybrid "
-                    "linear-attention model (recurrent state is per-sequence)"
+                    "[zipage] hybrid prefix cache enabled: caching "
+                    "system/tools prefix states across sessions"
                 )
-                self.enable_prefix_cache = False
         model_max_len = int(
             getattr(self.hf_config, "max_position_embeddings", 0) or 0
         )

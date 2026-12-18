@@ -113,6 +113,21 @@ def test_sample_logits_greedy_and_distribution():
     assert (freq - probs).abs().max() < 0.08
 
 
+def test_sampler_greedy_flag_returns_argmax():
+    from zipage.layers.sampler import Sampler
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    sampler = Sampler()
+    logits = torch.tensor(
+        [[0.5, 3.0, 3.0, 1.0]], dtype=torch.float32, device=device
+    )
+    temperatures = torch.zeros(1, dtype=torch.float32, device=device)
+    # Lowest index wins ties.
+    assert sampler(
+        logits, temperatures, None, greedy=True
+    ).item() == 1
+
+
 def _make_scheduler():
     cfg = SimpleNamespace(
         max_num_seqs=4,

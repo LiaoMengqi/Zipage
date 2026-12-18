@@ -1,4 +1,4 @@
-from collections import deque
+from collections import OrderedDict, deque
 import threading
 import xxhash
 import numpy as np
@@ -36,7 +36,9 @@ class BlockManager:
     ):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
-        self.hash_to_block_id: dict[int, int] = dict()
+        self.hash_to_block_id: OrderedDict[int, int] = OrderedDict()
+        # Bound the token-block prefix hash registry on long-running servers.
+        self.max_hash_entries = max(1024, num_blocks * 4)
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
 
@@ -65,6 +67,14 @@ class BlockManager:
         return len(self.used_block_ids) / (
             len(self.used_block_ids) + len(self.free_block_ids)
         )
+
+    def reset(self):
+        """Discard every block, hash mapping and reference count."""
+        with self.block_lock:
+            self.blocks = [Block(i) for i in range(len(self.blocks))]
+            self.hash_to_block_id.clear()
+            self.free_block_ids = deque(range(len(self.blocks)))
+            self.used_block_ids.clear()
 
     def _allocate_block(self, block_id: int) -> Block:
         with self.block_lock:
@@ -121,7 +131,13 @@ class BlockManager:
         seq.block_hashes[block_idx] = h
         block_id = seq.block_table[block_idx]
         self.blocks[block_id].update(h, token_ids)
+        self._store_hash(h, block_id)
+
+    def _store_hash(self, h: int, block_id: int) -> None:
         self.hash_to_block_id[h] = block_id
+        self.hash_to_block_id.move_to_end(h)
+        while len(self.hash_to_block_id) > self.max_hash_entries:
+            self.hash_to_block_id.popitem(last=False)
 
     def allocate(self, seq: Sequence):
         # Legacy upfront allocator (non-chunked). Prefer try_allocate_prefix +
@@ -160,7 +176,7 @@ class BlockManager:
                     block = self._allocate_block(block_id)
             if h != -1:
                 block.update(h, token_ids)
-                self.hash_to_block_id[h] = block_id
+                self._store_hash(h, block_id)
             seq.block_table.append(block_id)
             seq.block_hashes.append(h)
 
@@ -181,7 +197,11 @@ class BlockManager:
         limit = self.max_pages_for(seq)
         h = -1
         for i in range(seq.num_blocks):
-            if len(seq.block_table) >= limit:
+            # Always leave at least one unshared page for the active prefill
+            # window.  Sharing all ``limit`` pages leaves may_compress() with
+            # no unshared block to keep when the prefix is full, which trips
+            # its invariant assertion (and would overwrite shared KV pages).
+            if len(seq.block_table) >= limit - 1:
                 break
             # Never share the final full block; the caller still needs to run
             # its queries to obtain logits for the next token.
@@ -252,7 +272,7 @@ class BlockManager:
         self.deallocate_blocks(reversed(seq.block_to_release))
         seq.block_to_release.clear()
 
-    def may_compress(self, seq: Sequence) -> bool:
+    def may_compress(self, seq: Sequence, reserve_blocks: int = 0) -> bool:
         limit = self.max_pages_for(seq)
         if seq.compressed:
             seq.new_block_table = seq.block_table[:limit]
@@ -269,7 +289,7 @@ class BlockManager:
                     break
             assert len(seq.block_table) - non_prefix_start >= 1
             num_new_blocks = min(non_prefix_start, limit - 1)
-            if num_new_blocks > len(self.free_block_ids):
+            if num_new_blocks + max(0, reserve_blocks) > len(self.free_block_ids):
                 return False
             seq.new_block_table = []
             for _ in range(num_new_blocks):
@@ -331,3 +351,86 @@ class BlockManager:
                 self._register_block_hash(seq, block_idx - 1)
         elif seq.kv_len % self.block_size == 0 and block_idx > 0:
             self._register_block_hash(seq, block_idx - 1)
+
+
+class BlockPrefixIndex:
+    """Recent prompts stored as per-block hash chains.
+
+    This mirrors the existing ``BlockManager`` prefix-hash chain (xxhash of
+    each full block, chained from the previous block hash) but stores only
+    the hashes, not KV blocks.  It is used by the hybrid state cache to find
+    the longest block-aligned prefix shared with recent requests without
+    keeping or comparing full prompt token lists.
+    """
+
+    def __init__(
+        self,
+        block_size: int,
+        max_prompts: int = 32,
+        window_tokens: int = 32768,
+    ):
+        self.block_size = max(1, int(block_size))
+        self.max_prompts = max(1, int(max_prompts))
+        self.window_tokens = max(1, int(window_tokens))
+        self._lock = threading.Lock()
+        self._chains: deque[tuple[int, ...]] = deque(maxlen=self.max_prompts)
+
+    def chain_hashes(self, token_ids) -> list[int]:
+        limit = min(len(token_ids), self.window_tokens)
+        n_blocks = limit // self.block_size
+        hashes: list[int] = []
+        prefix_hash = -1
+        for i in range(n_blocks):
+            start = i * self.block_size
+            block_tokens = list(token_ids[start : start + self.block_size])
+            prefix_hash = BlockManager.compute_hash(block_tokens, prefix_hash)
+            hashes.append(prefix_hash)
+        return hashes
+
+    def common_prefix_tokens_from_hashes(self, hashes) -> int:
+        if not hashes:
+            return 0
+        with self._lock:
+            chains = list(self._chains)
+        best = 0
+        for chain in chains:
+            n = min(len(hashes), len(chain))
+            i = 0
+            while i < n and hashes[i] == chain[i]:
+                i += 1
+            if i > best:
+                best = i
+        return best * self.block_size
+
+    def common_prefix_tokens(self, token_ids) -> int:
+        """Longest block-aligned prefix shared with a recent prompt."""
+        return self.common_prefix_tokens_from_hashes(
+            self.chain_hashes(token_ids)
+        )
+
+    def add_hashes(self, hashes) -> None:
+        with self._lock:
+            self._chains.append(tuple(hashes))
+
+    def add(self, token_ids) -> None:
+        self.add_hashes(self.chain_hashes(token_ids))
+
+    def hash_prefix(self, token_ids, prefix_len: int) -> int:
+        """Block-chain hash at a block-aligned prefix length."""
+        prefix_hash = -1
+        for start in range(0, prefix_len, self.block_size):
+            block = list(token_ids[start : start + self.block_size])
+            prefix_hash = BlockManager.compute_hash(block, prefix_hash)
+        return prefix_hash
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chains.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "prompts": len(self._chains),
+                "window_tokens": self.window_tokens,
+                "block_size": self.block_size,
+            }

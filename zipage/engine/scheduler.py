@@ -9,14 +9,19 @@ import time
 
 class Scheduler:
     def __init__(self, config: Config):
-        self.max_num_seqs = config.max_num_seqs
+        max_seqs = int(config.max_num_seqs)
+        max_concurrency = int(getattr(config, "max_concurrency", -1) or -1)
+        if max_concurrency > 0:
+            max_seqs = min(max_seqs, max_concurrency)
+        self.max_num_seqs = max(1, max_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             config.max_cache_blocks_per_seq + 1,
-            config.enable_prefix_cache,
+            config.enable_prefix_cache
+            and not getattr(config, "is_hybrid", False),
             dynamic_ratio=config.dynamic_cache_ratio,
             min_cache_pages=config.min_cache_pages,
         )
@@ -28,12 +33,111 @@ class Scheduler:
         Sequence.block_size = self.block_size
         self.speculative_tokens = int(getattr(config, "speculative_tokens", 0) or 0)
         self._last_was_prefill = False
+        self.cache_aware_waiting = bool(
+            getattr(config, "cache_aware_waiting", True)
+        )
+        self.cache_aware_window = max(
+            1, int(getattr(config, "cache_aware_window", 8) or 8)
+        )
+        self.preempt_count = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
 
+    def reset(self):
+        """Drop queued/running work and return the block pool to its initial state."""
+        self.waiting.clear()
+        self.running.clear()
+        self._last_was_prefill = False
+        self.block_manager.reset()
+        self.preempt_count = 0
+
     def add(self, seq: Sequence):
         self.waiting.append(seq)
+
+    @staticmethod
+    def _is_active_waiting(seq: Sequence) -> bool:
+        return bool(seq.block_table or seq.prefill_pos > 0 or seq.kv_len > 0)
+
+    @staticmethod
+    def _priority(seq) -> int:
+        return int(getattr(seq, "priority", 0) or 0)
+
+    def _cache_affinity(self, seq: Sequence) -> int:
+        return max(
+            int(getattr(seq, "num_cached_tokens", 0) or 0),
+            int(getattr(seq, "prefix_cache_len", 0) or 0),
+        )
+
+    def _pick_waiting_for_prefill(
+        self, scheduled_ids: set, active_count: int
+    ) -> tuple[int, bool] | None:
+        """Pick the best schedulable waiting request from a bounded window."""
+        scan_limit = (
+            self.cache_aware_window if self.cache_aware_waiting else 1
+        )
+        best_idx = None
+        best_is_new = True
+        best_score = None
+        for idx in range(min(scan_limit, len(self.waiting))):
+            candidate = self.waiting[idx]
+            if (
+                candidate.request_id in scheduled_ids
+                or candidate.require_compress
+            ):
+                continue
+            is_new = not self._is_active_waiting(candidate)
+            if is_new and active_count >= self.max_num_seqs:
+                continue
+            # Continue already-active partial prefills first, then prefer
+            # requests with more reusable prefix tokens.
+            score = (
+                self._priority(candidate),
+                0 if is_new else 1,
+                self._cache_affinity(candidate),
+            )
+            if best_score is None or score > best_score:
+                best_score = score
+                best_idx = idx
+                best_is_new = is_new
+        if best_idx is None:
+            return None
+        return best_idx, best_is_new
+
+    def _decode_page_reserve(self) -> int:
+        """Pages kept free so every running decode covers its next step."""
+        reserve = 0
+        horizon = max(1, int(getattr(self, "speculative_tokens", 0) or 0) + 1)
+        for seq in self.running:
+            if seq.require_compress:
+                continue
+            available_slots = (
+                len(seq.block_table) * self.block_size - seq.kv_len
+            )
+            if (
+                available_slots < horizon
+                and len(seq.block_table)
+                < self.block_manager.max_pages_for(seq)
+            ):
+                reserve += 1
+        return reserve
+
+    def _select_preemption_victim(self, current) -> int | None:
+        """Pick the lowest-priority (then youngest) preemptible running seq."""
+        current_priority = self._priority(current)
+        best_idx = None
+        best_key = None
+        for idx, candidate in enumerate(self.running):
+            if candidate.require_compress:
+                continue
+            priority = self._priority(candidate)
+            if priority > current_priority:
+                continue
+            key = (priority, -idx)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+        return best_idx
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         # prefill (chunked)
@@ -45,14 +149,23 @@ class Scheduler:
             self.running and self.waiting and self._last_was_prefill
         )
         scheduled_ids = set()
+        # max_num_seqs bounds all simultaneously active sequences: decoding
+        # sequences, partially prefilled waiting sequences, and newly started
+        # prefills.  Counting only the current prefill batch allowed the
+        # running queue to grow past the limit and starve later decodes.
+        active_count = len(self.running) + sum(
+            1
+            for seq in self.waiting
+            if seq.block_table or seq.prefill_pos > 0 or seq.kv_len > 0
+        )
         while allow_prefill and self.waiting and len(prefilling_seqs) < self.max_num_seqs:
-            seq = self.waiting[0]
-            if seq.request_id in scheduled_ids:
-                # Only partially prefilled sequences remain; next step continues.
+            picked = self._pick_waiting_for_prefill(
+                scheduled_ids, active_count
+            )
+            if picked is None:
                 break
-            if seq.require_compress:
-                # A previous compression is still pending; wait for the engine.
-                break
+            seq_index, is_new = picked
+            seq = self.waiting[seq_index]
             # Match prefix-cache blocks once when the request starts.
             if not seq.block_table and seq.kv_len == 0 and seq.prefill_pos == 0:
                 self.block_manager.try_allocate_prefix(seq)
@@ -67,6 +180,7 @@ class Scheduler:
                 remaining = 1
             max_pages = self.block_manager.max_pages_for(seq)
             page_capacity = max_pages * self.block_size
+            decode_reserve = self._decode_page_reserve()
 
             budget = self.max_num_batched_tokens - num_batched_tokens
             if budget <= 0:
@@ -75,7 +189,9 @@ class Scheduler:
             need_compress = False
             if seq.kv_len >= page_capacity:
                 # All max pages are full: compress before prefilling next chunk.
-                if not self.block_manager.may_compress(seq):
+                if not self.block_manager.may_compress(
+                    seq, reserve_blocks=decode_reserve
+                ):
                     break
                 need_compress = True
                 available_slots = page_capacity - (max_pages - 1) * self.block_size
@@ -85,10 +201,19 @@ class Scheduler:
             chunk_len = min(remaining, budget, available_slots)
             if chunk_len <= 0:
                 break
+            # Split the first prefill at a shared block-aligned prefix so
+            # the hybrid prefix cache can snapshot the state there.
+            prefix_limit = int(getattr(seq, "prefix_cache_len", 0) or 0)
+            if prefix_limit > seq.prefill_pos:
+                chunk_len = min(chunk_len, prefix_limit - seq.prefill_pos)
+                if chunk_len <= 0:
+                    break
 
             if not need_compress:
                 allocatable = (
-                    len(seq.block_table) + len(self.block_manager.free_block_ids)
+                    len(seq.block_table)
+                    + len(self.block_manager.free_block_ids)
+                    - decode_reserve
                 ) * self.block_size - seq.kv_len
                 chunk_len = min(chunk_len, allocatable)
                 if chunk_len <= 0:
@@ -102,15 +227,18 @@ class Scheduler:
             is_final = seq.prefill_pos + chunk_len >= total_len
             seq.status = SequenceStatus.RUNNING
             if is_final:
-                self.waiting.popleft()
+                del self.waiting[seq_index]
                 self.running.append(seq)
             else:
                 # Round-robin chunked prefill across waiting requests so one
                 # long prompt does not monopolize all prefill steps.
-                self.waiting.rotate(-1)
+                del self.waiting[seq_index]
+                self.waiting.append(seq)
             scheduled_ids.add(seq.request_id)
             num_batched_tokens += chunk_len
             prefilling_seqs.append(seq)
+            if is_new:
+                active_count += 1
         if prefilling_seqs:
             self._last_was_prefill = True
             return prefilling_seqs, True
@@ -123,12 +251,17 @@ class Scheduler:
             seq = self.running.popleft()
             rejoining_seqs = []
             while not self.block_manager.can_append_or_compress(seq):
-                if self.running:
-                    last_seq = self.running.pop()
-                    if not last_seq.require_compress:
-                        self.preempt(last_seq)
-                    else:
-                        rejoining_seqs.append(last_seq)
+                victim_idx = self._select_preemption_victim(seq)
+                if victim_idx is not None:
+                    victim = self.running[victim_idx]
+                    del self.running[victim_idx]
+                    self.preempt(victim)
+                elif any(s.require_compress for s in self.running):
+                    for idx in range(len(self.running) - 1, -1, -1):
+                        if self.running[idx].require_compress:
+                            rejoining_seqs.append(self.running[idx])
+                            del self.running[idx]
+                            break
                 else:
                     # No other sequence available to preempt; suspend for
                     # this step (a pending compression may free memory).
@@ -155,6 +288,8 @@ class Scheduler:
 
     def preempt(self, seq: Sequence):
         assert seq.require_compress == False
+        self.preempt_count += 1
+        seq.preemptions = int(getattr(seq, "preemptions", 0) or 0) + 1
         seq.status = SequenceStatus.WAITING
         # Preemption restarts from the full token sequence; clear compressed
         # state so the re-prefill treats it as a fresh sequence.

@@ -3,9 +3,9 @@ from torch import nn
 import torch.distributed as dist
 from transformers import Qwen3Config
 
-from nanovllm.layers.activation import SiluAndMul
-from nanovllm.layers.layernorm import RMSNorm
-from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from zipage.layers.activation import SiluAndMul
+from zipage.layers.layernorm import RMSNorm
+from zipage.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 
 from zipage.layers.attention import Attention
 from zipage.layers.rotary_embedding import get_rope

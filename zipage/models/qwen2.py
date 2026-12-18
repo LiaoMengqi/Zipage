@@ -3,10 +3,10 @@ from torch import nn
 import torch.distributed as dist
 from transformers import Qwen2Config
 
-from nanovllm.layers.activation import SiluAndMul
+from zipage.layers.activation import SiluAndMul
 from zipage.layers.attention import Attention
-from nanovllm.layers.layernorm import RMSNorm
-from nanovllm.layers.linear import (
+from zipage.layers.layernorm import RMSNorm
+from zipage.layers.linear import (
     QKVParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,

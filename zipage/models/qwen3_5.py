@@ -281,6 +281,15 @@ class ReplayStateManager:
             self.is_flush[slot] = 0
             self.free_slots.append(slot)
 
+    def reset(self):
+        """Release every slot and reset ring cursors (used by engine reset)."""
+        self.free_slots = deque(range(1, self.total_slots))
+        self.rid_to_slot.clear()
+        for i in range(self.total_slots):
+            self.write_pos[i] = 0
+            self.cache_base[i] = 0
+            self.is_flush[i] = 0
+
     def reset_cursor(self, rid: int):
         slot = self.acquire(rid)
         self.write_pos[slot] = 0
@@ -492,6 +501,52 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def clear_request_states(self, request_ids):
         for rid in request_ids:
             self._states.pop(rid, None)
+
+    def snapshot_gdn_state(self, request_id: int):
+        """Return a CPU snapshot of this layer's per-request GDN state.
+
+        Used by the hybrid prefix cache at a shared system/tools boundary.
+        The replay checkpoint is already stored transposed; copy it as-is so
+        restoring is a straight device copy.
+        """
+        state = self._states.get(request_id)
+        if state is None:
+            return None
+        snap = {"conv": state["conv"].detach().to("cpu", copy=True)}
+        if self.replayssm_enabled:
+            mgr = self._replay_manager
+            slot = mgr.rid_to_slot.get(request_id)
+            if slot is None:
+                return None
+            snap.update(
+                checkpoint=self._replay_checkpoint[slot]
+                .detach()
+                .to("cpu", copy=True),
+                write_pos=int(mgr.write_pos[slot]),
+                cache_base=int(mgr.cache_base[slot]),
+                is_flush=int(mgr.is_flush[slot]),
+            )
+        else:
+            rec = state.get("recurrent")
+            if rec is None:
+                return None
+            snap["recurrent"] = rec.detach().to("cpu", copy=True)
+        return snap
+
+    def restore_gdn_state(self, request_id: int, snap):
+        device = self.conv1d.weight.device
+        dtype = self.conv1d.weight.dtype
+        state = self._init_state(request_id, device, dtype)
+        state["conv"].copy_(snap["conv"])
+        if self.replayssm_enabled:
+            mgr = self._replay_manager
+            slot = mgr.reset_cursor(request_id)
+            self._replay_checkpoint[slot].copy_(snap["checkpoint"])
+            mgr.write_pos[slot] = int(snap.get("write_pos", 0))
+            mgr.cache_base[slot] = int(snap.get("cache_base", 0))
+            mgr.is_flush[slot] = int(snap.get("is_flush", 0))
+        else:
+            state["recurrent"].copy_(snap["recurrent"])
 
     def graph_init_states(self, slot_ids, device, dtype):
         for sid in slot_ids:

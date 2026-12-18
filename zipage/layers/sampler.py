@@ -39,6 +39,7 @@ class Sampler(nn.Module):
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         past_tokens: torch.Tensor = None,
+        greedy: bool = False,
     ):
         """
         logits: [batch, vocab_size]
@@ -48,6 +49,8 @@ class Sampler(nn.Module):
         if past_tokens is not None and self.repetition_penalty_processor is not None:
             if past_tokens.numel() > 0:
                 logits = self.repetition_penalty_processor(past_tokens, logits)
+        if greedy:
+            return logits.argmax(dim=-1)
         if logits.is_cuda:
             self._seed = (self._seed * 1103515245 + 12345) & 0x7FFFFFFF
             rows, vocab = logits.shape

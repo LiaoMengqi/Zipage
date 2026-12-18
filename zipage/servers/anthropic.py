@@ -1054,6 +1054,10 @@ def prepare_request(
     if temperature <= 1e-10:
         temperature = 1e-9
     stream = bool(body.get("stream", False))
+    try:
+        priority = int(body.get("priority", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("priority must be an integer") from exc
 
     system = normalize_system(body.get("system"))
     raw_tools = body.get("tools") or []
@@ -1100,6 +1104,7 @@ def prepare_request(
         max_tokens=max_tokens,
         ignore_eos=False,
         stop_token_ids=list(stop_token_ids),
+        priority=priority,
     )
     thinking_cfg = body.get("thinking")
     requested_thinking = (
@@ -1408,8 +1413,13 @@ def build_app(
     thinking_mode: str = "auto",
     request_log_path: str | None = None,
 ) -> FastAPI:
+    engine_session_cap = getattr(llm, "max_sessions", None)
+    if engine_session_cap:
+        max_conversations = max(
+            1, min(int(max_conversations), int(engine_session_cap))
+        )
     app = FastAPI(title="Zipage Anthropic Messages API")
-    from zipage.servers.monitoring import register_monitoring_routes
+    from zipage.servers.monitoring import engine_health, register_monitoring_routes
 
     register_monitoring_routes(app, llm, model_name)
     stop_token_ids, _ = get_chat_stop_token_ids(llm.tokenizer)
@@ -1421,6 +1431,33 @@ def build_app(
         except Exception:
             pass
     request_log_lock = threading.Lock()
+
+    def reset_local_state() -> None:
+        conversations.clear()
+        recent_requests.clear()
+        if request_log_path:
+            try:
+                with request_log_lock:
+                    with open(request_log_path, "w", encoding="utf-8"):
+                        pass
+            except Exception:
+                pass
+
+    add_reset_callback = getattr(llm, "add_reset_callback", None)
+    if add_reset_callback is not None:
+        add_reset_callback(reset_local_state)
+
+    def on_session_evicted(session_id: str) -> None:
+        for key, conv in list(conversations.items()):
+            try:
+                if conv.session_id == session_id and not conv.lock.locked():
+                    conversations.pop(key, None)
+            except Exception:
+                pass
+
+    add_evict_callback = getattr(llm, "add_session_evict_callback", None)
+    if add_evict_callback is not None:
+        add_evict_callback(on_session_evicted)
 
     def write_request_event(event: dict) -> None:
         if not request_log_path:
@@ -1477,7 +1514,9 @@ def build_app(
 
     @app.get("/health")
     async def health():
-        return {"status": "ok"}
+        snapshot = engine_health(llm)
+        status_code = 200 if snapshot["status"] == "ok" else 503
+        return JSONResponse(snapshot, status_code=status_code)
 
     @app.get("/v1/models")
     async def list_models():
@@ -1916,7 +1955,11 @@ def build_app(
         except Exception as exc:
             _invalidate_conversation(llm, conv, close_session=True)
             conv.lock.release()
-            return _anthropic_error(str(exc), "api_error", 500)
+            status_code = int(getattr(exc, "status_code", 500) or 500)
+            error_type = (
+                "rate_limit_error" if status_code == 429 else "api_error"
+            )
+            return _anthropic_error(str(exc), error_type, status_code)
 
         if prep.stream:
             return StreamingResponse(

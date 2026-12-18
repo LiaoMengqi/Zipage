@@ -32,7 +32,8 @@ Supported models
 
 Note: hybrid linear-attention models (Qwen3.5 / MiniCPM-V-4.7) run the
 GatedDeltaNet layers through `flash-linear-attention`, require `tensor_parallel_size=1`,
-and disable prefix caching. Vision inputs are not supported yet.
+and support a hybrid prefix-state cache via `--enable-prefix-cache` (see below).
+Vision inputs are not supported yet.
 
 While achieving over 95% of the performance of vLLM, Zipage more than doubled its TPS.
 
@@ -59,7 +60,8 @@ Environment
   `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones)
 - fastapi, uvicorn (for the `zipage-serve` HTTP server)
 - `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones currently require
-  `tensor_parallel_size=1`, and prefix caching is automatically disabled.
+  `tensor_parallel_size=1`; `--enable-prefix-cache` enables the hybrid
+  automatic common-prefix state cache.
 
 ```
 conda create --name zipage python=3.12
@@ -180,6 +182,10 @@ The server exposes monitoring endpoints on the same port:
   `zipage_requests_completed_total` / `zipage_prompt_tokens_total` /
   `zipage_generation_tokens_total`, and histograms `zipage_ttft_seconds`,
   `zipage_tpot_seconds`, `zipage_request_duration_seconds`, etc.).
+- `POST /reset` (alias `POST /admin/reset`): testing reset. Drops queued
+  requests and sessions, releases KV/GDN/MTP state, clears prefix snapshots
+  and CPU/GPU memory-staging accounting, resets metrics, conversation caches
+  and the request log. Active streams receive an `engine reset` error.
 
 ```shell
 curl http://127.0.0.1:8000/stats
@@ -301,6 +307,11 @@ Glossary of relevant server flags:
 - `--speculative-draft-vocab N`: draft-head candidate vocabulary size (static
   token-id prefix plus recent context tokens; default 16384; 0 = full
   vocabulary). Verification remains full-vocabulary and lossless.
+- `--speculative-draft-window N`: recent-context window scanned for dynamic
+  candidate tokens (default 4096).
+- `--speculative-draft-cjk N`: reserve N static candidate slots for CJK tokens
+  (default 8192; with the default 16384-slot candidate vocabulary this
+  substantially increases Chinese draft acceptance).
 - `--replayssm / --no-replayssm`: use ReplaySSM checkpoint+ring state for
   GatedDeltaNet layers (default enabled; fp32 checkpoint, bf16 ring inputs).
 - `--replayssm-buffer-len N`: ReplaySSM ring window between checkpoint flushes
@@ -352,6 +363,23 @@ claude
 - `--thinking-mode auto|on|off` controls Qwen3.5 thinking (default `auto`:
   only when the Anthropic request sets `thinking.type = "enabled"`). Disabling
   thinking for normal turns significantly lowers response latency.
+- `--enable-prefix-cache`: for hybrid models, automatically discover the
+  longest common block-aligned prefix shared with recent prompts using
+  per-block chained hashes (the same xxhash chain scheme as `BlockManager`,
+  without sharing raw KV blocks); no chat-template or system/tools special
+  casing. Snapshot target KV pages, GDN state and MTP context at that block
+  boundary (CPU memory), and restore it for later requests sharing the prefix.
+  The first request only seeds the hash index; the second with a shared prefix
+  captures the snapshot; subsequent matches skip re-prefilling that prefix.
+- `--prefix-cache-cpu-mb N` (default 2048) and `--prefix-cache-gpu-mb N`
+  (default 512) bound the CPU snapshot store (LRU-evicted) and the temporary
+  GPU staging buffers used while copying snapshots. `/stats.memory` and the
+  Prometheus `zipage_cpu_offload_*` / `zipage_gpu_transient_bytes` metrics
+  report usage, budgets, peaks, evictions and rejections.
+- For long agent prompts, `--min-pages 64 --max-num-batched-tokens 16384`
+  avoids repeated 256-token prefill/compress cycles (measured 12.8k-token
+  prompt TTFT 2.63s -> 1.78s), at the cost of a smaller max concurrency
+  (7 vs 16 on a 32GB Qwen3.5-9B setup).
 - If Claude Code runs on the Windows host while the server runs in WSL, bind
   the server with `--host 0.0.0.0` and use `http://<wsl-ip>:8000`.
 - Tool use relies on the model emitting the chat template's `<tool_call>` XML;
@@ -361,6 +389,10 @@ claude
 - The server also exposes Anthropic `/v1/messages/count_tokens`, OpenAI
   `/v1/chat/completions` and `/v1/completions`, plus `/v1/models` and
   `/health` on the same port.
+  `/health` returns 503 when the serve thread has died or the engine reported
+  an error. Cached conversations are capped to the engine's session/slot
+  capacity (oldest idle conversations are evicted), and admission exhaustion
+  is reported as HTTP 429 instead of failing inside the engine.
 
 ## Terminal Chat CLI
 
@@ -388,6 +420,25 @@ zipage-chat /mnt/e/models/Qwen3-0.6B --kv-budget 2048 --max-tokens 512
   `--color auto|always|never` (terminal colors; respect `NO_COLOR`).
 - In-chat commands: `/clear` resets the session, `/help`, `/exit` or `/quit`.
 - Run `zipage-chat --help` for all options.
+
+## Testing
+
+```shell
+pytest -q
+```
+
+The unit/kernel test suite skips the long-running service-level tests by
+default. To run them (they start a real `zipage-serve`, load a model, send
+concurrent HTTP requests and exercise prefix-cache/reset paths):
+
+```shell
+ZIPAGE_RUN_SCALE_TESTS=1 ZIPAGE_TEST_MODEL=/mnt/e/models/Qwen3.5-9B \
+    pytest -q -s tests/test_service_scale.py
+```
+
+Optional: `ZIPAGE_SCALE_REQUESTS` (default 24),
+`ZIPAGE_SCALE_STARTUP_TIMEOUT` (default 600 seconds) and
+`ZIPAGE_TEST_EXTRA_ARGS` (extra `zipage-serve` flags).
 
 ## Citation
 

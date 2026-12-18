@@ -23,17 +23,54 @@ class IncrementalDetokenizer:
         self._decoded = ""
         self._hold = ""
         self.matched_stop: str | None = None
+        # Re-base the decoded prefix periodically.  Between re-bases only the
+        # short suffix is decoded, avoiding an O(N^2) full-history decode per
+        # generated token while keeping a small decoding context window.
+        self._decode_window = 64
+        self._base_count = 0
+        self._base_text = ""
+
+    def _decode(self, token_ids: list[int]) -> str:
+        return self.tokenizer.decode(
+            token_ids,
+            skip_special_tokens=self.skip_special_tokens,
+            clean_up_tokenization_spaces=False,
+        )
+
+    def _rebase(self, full_text: str) -> None:
+        """Pick a stable prefix boundary near the end of the token list."""
+        n = len(self.token_ids)
+        # Keep several tail tokens for tokenizers whose decode is sensitive to
+        # local context; fall back to full decoding if no safe split exists.
+        start = min(4, n)
+        for back in range(start, min(n, start + 8) + 1):
+            boundary = n - back
+            prefix = self._decode(self.token_ids[:boundary]) if boundary else ""
+            if prefix.endswith("\ufffd"):
+                continue
+            suffix = self._decode(self.token_ids[boundary:]) if boundary < n else ""
+            if prefix + suffix == full_text:
+                self._base_count = boundary
+                self._base_text = prefix
+                return
+        self._base_count = 0
+        self._base_text = ""
 
     def add_token(self, token_id: int) -> tuple[str, bool]:
         """Add one generated token; returns (text_delta, stop_hit)."""
         if token_id in self.stop_token_ids:
             return "", True
         self.token_ids.append(token_id)
-        text = self.tokenizer.decode(
-            self.token_ids,
-            skip_special_tokens=self.skip_special_tokens,
-            clean_up_tokenization_spaces=False,
-        )
+        n = len(self.token_ids)
+        if n - self._base_count >= self._decode_window:
+            text = self._decode(self.token_ids)
+            self._rebase(text)
+        elif self._base_count:
+            text = self._base_text + self._decode(
+                self.token_ids[self._base_count :]
+            )
+        else:
+            text = self._decode(self.token_ids)
         if text.startswith(self._decoded):
             delta = text[len(self._decoded) :]
         else:

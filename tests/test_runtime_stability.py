@@ -1,0 +1,510 @@
+import threading
+from collections import defaultdict, deque
+from itertools import count
+from types import SimpleNamespace
+
+import pytest
+
+from zipage.engine.scheduler import Scheduler
+from zipage.engine.memory_manager import MemoryManager
+from zipage.engine.zipage_engine import AdmissionError, LLMEngine
+from zipage.engine.sequence import Sequence, SequenceStatus
+from zipage.sampling_params import SamplingParams
+from zipage.servers.monitoring import engine_health
+
+
+class _AliveThread:
+    def is_alive(self):
+        return True
+
+
+class _DeadThread:
+    def is_alive(self):
+        return False
+
+
+def test_scheduler_limits_max_num_seqs_by_max_concurrency():
+    cfg = SimpleNamespace(
+        max_num_seqs=16,
+        max_concurrency=7,
+        max_num_batched_tokens=64,
+        eos=-999,
+        num_kvcache_blocks=100,
+        kvcache_block_size=256,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=5,
+        enable_hybrid_engine=False,
+        query_cache_len=16,
+    )
+    sch = Scheduler(cfg)
+    assert sch.max_num_seqs == 7
+
+
+def _bare_engine(max_sessions=1, replay_manager=None):
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._command_lock = threading.RLock()
+    eng._condition = threading.Condition(eng._command_lock)
+    eng._request_handles = {}
+    eng._seq_handles = {}
+    eng._sessions = {}
+    eng._session_active = {}
+    eng._pending_commands = deque()
+    eng._request_counter = count()
+    eng.max_sessions = max_sessions
+    eng.model_runner = SimpleNamespace(_replay_manager=replay_manager)
+    eng.time_record = defaultdict(int)
+    return eng
+
+
+def test_add_request_rejects_new_sessions_when_capacity_is_full():
+    eng = _bare_engine(max_sessions=1)
+    sp = SimpleNamespace(temperature=1.0, max_tokens=8, ignore_eos=False, stop_token_ids=[])
+    eng.add_request([1, 2], sp, request_id="a", stream=True, session_id="s1")
+    with pytest.raises(AdmissionError) as exc_info:
+        eng.add_request([1, 2], sp, request_id="b", stream=True, session_id="s2")
+    assert exc_info.value.status_code == 429
+    # Existing sessions may still accept their next turn.
+    eng._session_active["s1"] = None
+    assert eng.add_request(
+        [3], sp, request_id="c", stream=True, session_id="s1"
+    ) is not None
+
+
+def test_add_request_rejects_when_recurrent_slots_full():
+    replay = SimpleNamespace(rid_to_slot={11: 1}, max_active=1)
+    eng = _bare_engine(max_sessions=4, replay_manager=replay)
+    sp = SimpleNamespace(temperature=1.0, max_tokens=8, ignore_eos=False, stop_token_ids=[])
+    with pytest.raises(AdmissionError):
+        eng.add_request([1, 2], sp, request_id="a", stream=True, session_id=None)
+
+
+def test_compress_worker_does_not_touch_scheduler():
+    eng = LLMEngine.__new__(LLMEngine)
+    calls = []
+    eng.model_runner = SimpleNamespace(call=lambda *args: calls.append(args))
+    elapsed = eng._compress_task([object()])
+    assert elapsed >= 0.0
+    assert len(calls) == 1 and calls[0][0] == "compress"
+
+
+def test_compress_completion_is_postprocessed_on_serving_thread():
+    eng = LLMEngine.__new__(LLMEngine)
+    seen = []
+    owner = threading.get_ident()
+    eng.scheduler = SimpleNamespace(
+        postprocess=lambda seqs: seen.append((threading.get_ident(), list(seqs)))
+    )
+    eng.time_record = defaultdict(int)
+    eng._compress_task_seqs = ["seq"]
+    eng.compress_task_event = threading.Event()
+    eng.compress_task_event.set()
+    eng.compress_future = SimpleNamespace(done=lambda: True, result=lambda: 0.125)
+    assert eng._drain_compress_future(wait=False) is True
+    assert seen == [(owner, ["seq"])]
+    assert eng.compress_future is None
+    assert not eng.compress_task_event.is_set()
+    assert eng.time_record["compress_sum"] == 0.125
+
+
+def test_engine_health_reports_error_and_dead_thread():
+    assert engine_health(
+        SimpleNamespace(_serve_error=None, _serve_thread=_AliveThread())
+    )["status"] == "ok"
+    dead = engine_health(
+        SimpleNamespace(_serve_error=None, _serve_thread=_DeadThread())
+    )
+    assert dead["status"] == "error" and dead["serve_thread_alive"] is False
+    failed = engine_health(
+        SimpleNamespace(
+            _serve_error=RuntimeError("boom"), _serve_thread=_AliveThread()
+        )
+    )
+    assert failed["status"] == "error" and "boom" in failed["serve_error"]
+
+
+def test_memory_manager_enforces_cpu_lru_and_gpu_staging_budgets():
+    mm = MemoryManager(cpu_budget_bytes=100, gpu_transient_budget_bytes=50)
+    assert mm.put(b"a", {"prefix_len": 1}, 60)
+    assert mm.put(b"b", {"prefix_len": 2}, 60)
+    assert [key for key, _ in mm.items()] == [b"b"]
+    assert mm.cpu_used_bytes == 60
+    assert mm.entries_evicted == 1
+    assert not mm.put(b"huge", {"prefix_len": 3}, 101)
+    assert mm.rejections == 1
+    # LRU hit moves the entry to the most-recent position.
+    lru = MemoryManager(cpu_budget_bytes=100)
+    assert lru.put(b"a", {"prefix_len": 1}, 40)
+    assert lru.put(b"b", {"prefix_len": 2}, 40)
+    assert lru.get(b"a") is not None  # touches a; b is now the LRU victim
+    assert lru.put(b"c", {"prefix_len": 3}, 40)
+    assert lru.get(b"a") is not None and lru.get(b"c") is not None
+    assert lru.get(b"b") is None
+    # GPU staging bytes are a separate hard budget.
+    assert mm.reserve_gpu(30)
+    assert not mm.reserve_gpu(30)
+    mm.release_gpu(30)
+    assert mm.gpu_transient_used_bytes == 0
+
+
+def test_scheduler_reset_drops_queues_and_rebuilds_block_pool():
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_concurrency=4,
+        max_num_batched_tokens=8,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=3,
+        enable_hybrid_engine=False,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    seq = Sequence(list(range(20)), SamplingParams(temperature=1.0, max_tokens=4))
+    sch.add(seq)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch
+    sch.reset()
+    assert not sch.waiting and not sch.running
+    bm = sch.block_manager
+    assert not bm.used_block_ids
+    assert len(bm.free_block_ids) == 16
+    assert all(block.ref_count == 0 for block in bm.blocks)
+
+
+def test_scheduler_caps_active_sequences_across_running_and_waiting():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=64,
+        eos=-999,
+        num_kvcache_blocks=64,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=8,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=4,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    first = [Sequence([1, 2, 3, 4], sp), Sequence([5, 6, 7, 8], sp)]
+    for seq in first:
+        sch.add(seq)
+    seqs, is_prefill = sch.schedule()
+    assert is_prefill and len(seqs) == 2
+    # The prefill step moves both sequences to running; two new requests wait.
+    assert len(sch.running) == 2
+    later = [Sequence([9, 10, 11, 12], sp), Sequence([13, 14, 15, 16], sp)]
+    for seq in later:
+        sch.add(seq)
+    # Alternation gives the running decodes a turn first.
+    seqs, is_prefill = sch.schedule()
+    assert not is_prefill
+    # Running is at max_num_seqs: no new sequence may be started.
+    seqs, is_prefill = sch.schedule()
+    assert not is_prefill
+    assert set(id(s) for s in seqs) <= {id(s) for s in first}
+    assert len(sch.running) == 2
+    assert all(seq in sch.waiting for seq in later)
+    # After one running sequence finishes, a waiting request can start.
+    first[0].max_tokens = 1
+    sch.postprocess([first[0]], [999])
+    assert len(sch.running) == 1
+    seqs, is_prefill = sch.schedule()
+    assert is_prefill and seqs and seqs[0] is later[0]
+    assert len(sch.running) <= 2
+
+
+def test_scheduler_does_not_starve_partial_prefills_behind_new_request():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=2,
+        eos=-999,
+        num_kvcache_blocks=64,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=8,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=4,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    seqs = [Sequence(list(range(i * 8, i * 8 + 8)), sp) for i in range(3)]
+    for seq in seqs:
+        sch.add(seq)
+    # With three chunked prompts, max_num_seqs=2 is already occupied by the
+    # two partially-prefilled sequences; the trailing new prompt must not
+    # block them forever.
+    for _ in range(4):
+        batch, is_prefill = sch.schedule()
+        assert is_prefill and batch
+        assert all(s is not seqs[2] for s in batch)
+    assert len(sch.running) <= 2
+
+
+def test_scheduler_prefers_waiting_requests_with_reusable_prefix():
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=64,
+        eos=-999,
+        num_kvcache_blocks=64,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=16,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=4,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    a = Sequence(list(range(40)), sp)
+    b = Sequence(list(range(100, 140)), sp)
+    c = Sequence(list(range(200, 240)), sp)
+    a.prefix_cache_len = 0
+    b.prefix_cache_len = 8
+    c.prefix_cache_len = 16
+    for seq in (a, b, c):
+        sch.add(seq)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [c]
+
+
+def test_scheduler_prioritizes_higher_priority_then_cache_affinity():
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=64,
+        eos=-999,
+        num_kvcache_blocks=64,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=16,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=4,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    low = Sequence(list(range(40)), SamplingParams(temperature=1.0, max_tokens=4, priority=0))
+    normal = Sequence(list(range(100, 140)), SamplingParams(temperature=1.0, max_tokens=4, priority=5))
+    high = Sequence(list(range(200, 240)), SamplingParams(temperature=1.0, max_tokens=4, priority=5))
+    low.prefix_cache_len = 32
+    normal.prefix_cache_len = 0
+    high.prefix_cache_len = 16
+    for seq in (low, normal, high):
+        sch.add(seq)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [high]
+
+
+def test_scheduler_preemption_prefers_lowest_priority_and_skips_higher():
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_concurrency=4,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=8,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = lambda p: SamplingParams(temperature=1.0, max_tokens=4, priority=p)
+    low = Sequence([1], sp(0))
+    high = Sequence([2], sp(5))
+    equal = Sequence([3], sp(2))
+    current = Sequence([4], sp(2))
+    sch.running = deque([low, high, equal])
+    assert sch._select_preemption_victim(current) == 0
+    low.require_compress = True
+    # The high-priority request is never preempted for a lower/equal one.
+    assert sch._select_preemption_victim(current) == 2
+    high.priority = 0
+    current.priority = -1
+    # All remaining preemptible requests are higher priority than current.
+    low.require_compress = True
+    high.priority = 5
+    equal.priority = 5
+    assert sch._select_preemption_victim(current) is None
+
+
+def test_engine_scheduler_limit_reserves_replay_slots_for_idle_sessions():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._base_scheduler_max_num_seqs = 8
+    eng.scheduler = SimpleNamespace(max_num_seqs=8)
+    eng.model_runner = SimpleNamespace(
+        _replay_manager=SimpleNamespace(max_active=8)
+    )
+    eng._sessions = {"a": object(), "b": object(), "c": object()}
+    eng._session_active = {"a": None, "b": None, "c": "active-request"}
+    eng._refresh_scheduler_limit()
+    # Two idle sessions still own ReplaySSM slots.
+    assert eng.scheduler.max_num_seqs == 6
+    eng._session_active["c"] = None
+    eng._refresh_scheduler_limit()
+    assert eng.scheduler.max_num_seqs == 5
+
+
+def test_scheduler_reserves_free_page_for_running_decode():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=2,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    running = Sequence(list(range(8)), sp)
+    assert sch.block_manager.ensure_prefill_blocks(running, 4)
+    running.prefill_pos = 4
+    running.kv_len = 4
+    running.status = SequenceStatus.RUNNING
+    sch.running.append(running)
+    assert len(sch.block_manager.free_block_ids) == 1
+    waiting = Sequence(list(range(8)), sp)
+    sch.add(waiting)
+    batch, is_prefill = sch.schedule()
+    # The only free page is reserved for the running decode's next page.
+    assert not is_prefill
+    assert waiting in sch.waiting and not waiting.block_table
+
+
+def test_scheduler_counts_preemptions():
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=8,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    seq = Sequence(list(range(8)), sp)
+    sch.block_manager.ensure_prefill_blocks(seq, 4)
+    sch.running.append(seq)
+    sch.preempt(seq)
+    assert sch.preempt_count == 1
+    assert seq.preemptions == 1
+    assert seq in sch.waiting
+
+
+def test_explicit_reset_restarts_dead_serve_thread():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._serve_thread = SimpleNamespace(is_alive=lambda: False)
+    eng._serve_error = RuntimeError("serve died")
+    calls = []
+    eng._drain_compress_future = lambda wait=True: False
+    eng._reset_internal = lambda: calls.append("reset")
+    eng.start = lambda: calls.append("start")
+    assert eng.reset() is True
+    assert calls == ["reset", "start"]
+    assert eng._serve_error is None
+
+
+def test_engine_reset_clears_requests_sessions_metrics_and_calls_callbacks():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._command_lock = threading.RLock()
+    eng._condition = threading.Condition(eng._command_lock)
+    eng._request_handles = {}
+    eng._seq_handles = {}
+    eng._sessions = {"s": object()}
+    eng._session_active = {"s": None}
+    eng._pending_commands = deque(["queued"])
+    calls = []
+    eng.model_runner = SimpleNamespace(reset_state=lambda: calls.append("model"))
+    eng.scheduler = SimpleNamespace(reset=lambda: calls.append("scheduler"))
+    eng.time_record = defaultdict(int, {"prefill_sum": 1.5})
+    eng._monitor_state = eng._new_monitor_state()
+    eng._reset_callbacks = [lambda: calls.append("server")]
+    eng.compress_future = None
+    eng._compress_task_seqs = None
+    eng.compress_task_event = threading.Event()
+    eng.compress_task_event.set()
+    eng.run_future = object()
+    eng._request_counter = count(10)
+    eng._spec_serial_rr = 3
+    eng._reset_internal()
+    assert calls == ["model", "scheduler", "server"]
+    assert not eng._sessions and not eng._session_active and not eng._pending_commands
+    assert not eng.time_record
+    assert eng.run_future is None
+    assert not eng.compress_task_event.is_set()
+    assert next(eng._request_counter) == 0
+    assert eng._spec_serial_rr == 0
+
+
+def test_evict_idle_session_prefers_lru_and_skips_active_session():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._condition = threading.Condition(threading.RLock())
+    eng._sessions = {
+        "old": SimpleNamespace(request_id=1),
+        "new": SimpleNamespace(request_id=2),
+        "active": SimpleNamespace(request_id=3),
+    }
+    eng._session_active = {"old": None, "new": None, "active": "req"}
+    eng._session_last_used = {"old": 1.0, "new": 2.0, "active": 100.0}
+    calls = []
+    eng.close_session = lambda sid, reason="abort": calls.append((sid, reason)) or True
+    assert eng._evict_idle_session() is True
+    assert calls == [("old", "evicted")]
+
+    eng._session_last_used["old"] = 200.0
+    replay = SimpleNamespace(rid_to_slot={2: 1, 3: 2})
+    calls.clear()
+    assert eng._evict_idle_session(replay_manager=replay, require_slot=True)
+    # "active" holds a slot but is skipped; "new" is the LRU idle slot holder.
+    assert calls == [("new", "evicted")]
+
+
+def test_block_manager_prefix_hash_registry_is_lru_bounded():
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_concurrency=4,
+        max_num_batched_tokens=8,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=True,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=3,
+        enable_hybrid_engine=False,
+        query_cache_len=2,
+    )
+    bm = Scheduler(cfg).block_manager
+    bm.max_hash_entries = 3
+    for h in range(5):
+        bm._store_hash(h, h)
+    assert list(bm.hash_to_block_id) == [2, 3, 4]
+    bm._store_hash(3, 3)
+    assert list(bm.hash_to_block_id) == [2, 4, 3]

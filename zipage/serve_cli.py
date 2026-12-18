@@ -153,6 +153,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--speculative-draft-window",
+        type=int,
+        default=4096,
+        help=(
+            "Recent-token window scanned for dynamic candidate draft vocabulary "
+            "tokens (default: 4096)."
+        ),
+    )
+    parser.add_argument(
+        "--speculative-draft-cjk",
+        type=int,
+        default=8192,
+        help=(
+            "Reserve this many static candidate draft-vocabulary slots for "
+            "CJK tokens (high token ids; default: 8192)."
+        ),
+    )
+    parser.add_argument(
         "--replayssm",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -217,6 +235,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query-cache-len", type=int, default=16)
     parser.add_argument("--layer-stride", type=int, default=8)
     parser.add_argument("--max-compress-blocks", type=int, default=600)
+    parser.add_argument(
+        "--prefix-cache-cpu-mb",
+        type=int,
+        default=2048,
+        help="CPU memory budget for offloaded hybrid prefix snapshots (default: 2048 MB)",
+    )
+    parser.add_argument(
+        "--prefix-cache-gpu-mb",
+        type=int,
+        default=512,
+        help="GPU budget for temporary prefix snapshot clones (default: 512 MB)",
+    )
     parser.add_argument(
         "--thinking-mode",
         choices=("auto", "on", "off"),
@@ -330,6 +360,8 @@ def main(argv=None):
         enable_async_compress=args.enable_async_compress,
         enable_hybrid_engine=args.enable_hybrid_engine,
         enable_prefix_cache=args.enable_prefix_cache,
+        prefix_cache_cpu_mb=args.prefix_cache_cpu_mb,
+        prefix_cache_gpu_mb=args.prefix_cache_gpu_mb,
         use_global_score=args.use_global_score,
         decay_factor=args.decay_factor,
         max_norm=args.max_norm,
@@ -350,6 +382,8 @@ def main(argv=None):
         speculative_adaptive=args.speculative_adaptive,
         speculative_stochastic=args.speculative_stochastic,
         speculative_draft_vocab=args.speculative_draft_vocab,
+        speculative_draft_window=args.speculative_draft_window,
+        speculative_draft_cjk=args.speculative_draft_cjk,
         use_mtp=use_mtp,
         use_replayssm=getattr(args, "replayssm", True),
         replayssm_buffer_len=getattr(args, "replayssm_buffer_len", 16),

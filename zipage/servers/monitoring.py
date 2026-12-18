@@ -8,10 +8,24 @@ Registers:
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
+
+
+def engine_health(llm) -> dict:
+    """Liveness snapshot: an engine whose serve thread died is not healthy."""
+    error = getattr(llm, "_serve_error", None)
+    thread = getattr(llm, "_serve_thread", None)
+    alive = bool(thread is not None and thread.is_alive())
+    healthy = bool(error is None and alive)
+    return {
+        "status": "ok" if healthy else "error",
+        "serve_thread_alive": alive,
+        "serve_error": str(error) if error else None,
+    }
 
 
 def _safe_list_len(value) -> int:
@@ -191,6 +205,16 @@ def collect_stats(
             item.setdefault("tpot_ms", match.get("tpot_ms"))
             item.setdefault("total_ms", match.get("total_ms"))
 
+    memory = {}
+    memory_manager = getattr(llm, "memory_manager", None) or getattr(
+        model_runner, "memory_manager", None
+    )
+    if memory_manager is not None:
+        try:
+            memory = memory_manager.stats()
+        except Exception:
+            memory = {}
+
     return {
         "status": "error" if serve_error else "ok",
         "model": model_name,
@@ -212,12 +236,15 @@ def collect_stats(
         "scheduler": {
             "waiting_seqs": _safe_list_len(waiting),
             "running_seqs": _safe_list_len(running),
+            "max_num_seqs": int(getattr(scheduler, "max_num_seqs", 0) or 0),
             "active_requests": len(requests_snapshot),
             "pending_commands": pending_count,
             "sessions": len(sessions_snapshot),
             "active_session_turns": active_session_turns,
+            "preemptions": int(getattr(scheduler, "preempt_count", 0) or 0),
         },
         "timings": timings,
+        "memory": memory,
         "latency": latency,
         "requests": requests_snapshot,
         "sessions": sessions_snapshot,
@@ -258,6 +285,9 @@ def _prometheus_text(stats: dict) -> str:
         "# HELP zipage_requests_active Active request handles.",
         "# TYPE zipage_requests_active gauge",
         f"zipage_requests_active {sched['active_requests']}",
+        "# HELP zipage_preemptions_total Running sequences preempted by the scheduler.",
+        "# TYPE zipage_preemptions_total counter",
+        f"zipage_preemptions_total {sched.get('preemptions', 0)}",
         "# HELP zipage_sessions_total Cached persistent conversation sessions.",
         "# TYPE zipage_sessions_total gauge",
         f"zipage_sessions_total {sched['sessions']}",
@@ -273,6 +303,24 @@ def _prometheus_text(stats: dict) -> str:
                 f"zipage_max_concurrency {engine['max_concurrency']}",
             ]
         )
+    memory = stats.get("memory") or {}
+    if memory:
+        lines.extend(
+            [
+                "# HELP zipage_cpu_offload_bytes CPU bytes used by offloaded prefix snapshots.",
+                "# TYPE zipage_cpu_offload_bytes gauge",
+                f"zipage_cpu_offload_bytes {int(memory.get('cpu_used_bytes', 0) or 0)}",
+                "# HELP zipage_cpu_offload_budget_bytes CPU budget for offloaded prefix snapshots.",
+                "# TYPE zipage_cpu_offload_budget_bytes gauge",
+                f"zipage_cpu_offload_budget_bytes {int(memory.get('cpu_budget_bytes', 0) or 0)}",
+                "# HELP zipage_gpu_transient_bytes GPU bytes held by in-flight prefix snapshots.",
+                "# TYPE zipage_gpu_transient_bytes gauge",
+                f"zipage_gpu_transient_bytes {int(memory.get('gpu_transient_used_bytes', 0) or 0)}",
+                "# HELP zipage_cpu_offload_evictions_total Prefix snapshots evicted for CPU budget.",
+                "# TYPE zipage_cpu_offload_evictions_total counter",
+                f"zipage_cpu_offload_evictions_total {int(memory.get('evictions', 0) or 0)}",
+            ]
+        )
     latency = stats.get("latency") or {}
     lines.extend(
         [
@@ -282,6 +330,12 @@ def _prometheus_text(stats: dict) -> str:
             "# HELP zipage_prompt_tokens_total Total prompt tokens of completed requests.",
             "# TYPE zipage_prompt_tokens_total counter",
             f"zipage_prompt_tokens_total {int(latency.get('prompt_tokens_total', 0) or 0)}",
+            "# HELP zipage_prefill_tokens_total Prompt tokens actually prefilled (excludes reused prefixes).",
+            "# TYPE zipage_prefill_tokens_total counter",
+            f"zipage_prefill_tokens_total {int(latency.get('prefill_tokens_total', 0) or 0)}",
+            "# HELP zipage_reused_prompt_tokens_total Prompt tokens served from reused/cached prefixes.",
+            "# TYPE zipage_reused_prompt_tokens_total counter",
+            f"zipage_reused_prompt_tokens_total {int(latency.get('reused_prompt_tokens_total', 0) or 0)}",
             "# HELP zipage_generation_tokens_total Total generated tokens of completed requests.",
             "# TYPE zipage_generation_tokens_total counter",
             f"zipage_generation_tokens_total {int(latency.get('generation_tokens_total', 0) or 0)}",
@@ -349,6 +403,23 @@ def register_monitoring_routes(
     @app.get("/monitor")
     async def monitor():
         return collect_stats(llm, model_name, started_at)
+
+    @app.post("/reset")
+    @app.post("/admin/reset")
+    async def reset_engine():
+        reset = getattr(llm, "reset", None)
+        if reset is None:
+            return JSONResponse(
+                {"status": "error", "error": "engine does not support reset"},
+                status_code=501,
+            )
+        try:
+            await asyncio.to_thread(reset)
+        except Exception as exc:
+            return JSONResponse(
+                {"status": "error", "error": str(exc)}, status_code=500
+            )
+        return {"status": "ok", "reset": True}
 
     @app.get("/metrics")
     async def metrics():

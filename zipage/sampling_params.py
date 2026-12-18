@@ -7,6 +7,7 @@ class SamplingParams:
     max_tokens: int = 64
     ignore_eos: bool = False
     stop_token_ids: list[int] | None = None
+    priority: int = 0  # higher value is more urgent
 
     def __post_init__(self):
         assert self.temperature > 1e-10, "greedy sampling is not permitted"

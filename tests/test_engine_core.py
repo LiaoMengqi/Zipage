@@ -256,6 +256,38 @@ def test_incremental_detokenizer_stop_token_id():
     assert detok.finish() == ""
 
 
+def test_incremental_detokenizer_bounded_decode_work():
+    class CountingTokenizer:
+        def __init__(self):
+            self.decoded_tokens = 0
+            self.calls = 0
+
+        def decode(
+            self,
+            token_ids,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        ):
+            self.calls += 1
+            self.decoded_tokens += len(token_ids)
+            return "".join(chr(65 + (int(t) % 26)) for t in token_ids)
+
+    tok = CountingTokenizer()
+    detok = IncrementalDetokenizer(tok)
+    detok._decode_window = 16
+    pieces = []
+    for i in range(200):
+        piece, hit = detok.add_token(i)
+        assert not hit
+        pieces.append(piece)
+    expected = "".join(chr(65 + (i % 26)) for i in range(200))
+    assert "".join(pieces) == expected
+    assert detok._decoded == expected
+    # Windowed decoding should use far fewer token decodes than full-history
+    # decoding at every step (200*201/2 = 20100).
+    assert tok.decoded_tokens < 200 * 200 // 2
+
+
 def test_request_handle_stream_and_abort():
     class FakeEngine:
         def __init__(self):

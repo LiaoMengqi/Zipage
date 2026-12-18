@@ -4,5 +4,5 @@ import os
 # (FP fusion enabled) and silence the startup warning.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
-from zipage.llm import ZipLLM, NanoLLM
+from zipage.llm import ZipLLM
 from zipage.sampling_params import SamplingParams

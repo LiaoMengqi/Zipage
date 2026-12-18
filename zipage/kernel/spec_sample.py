@@ -74,6 +74,7 @@ def _spec_ratio_kernel(
     draft_local_tokens_ptr,
     ratio_ptr,
     T,
+    B,
     k,
     max_batch,
     max_T,
@@ -95,7 +96,7 @@ def _spec_ratio_kernel(
     lp = tl.load(t_logits_ptr + p_row * V + tok).to(tl.float32) / tl.maximum(pt, 1e-8)
     lp = lp - tl.load(p_lse_ptr + p_row)
     lq = tl.load(d_logits_ptr + q_row * W + local).to(tl.float32) / tl.maximum(qt, 1e-8)
-    lq = lq - tl.load(q_lse_ptr + q_row)
+    lq = lq - tl.load(q_lse_ptr + j * B + i)
     tl.store(ratio_ptr + i * k + j, lp - lq)
 
 
@@ -111,6 +112,7 @@ def _resid_partial_kernel(
     part_val_ptr,
     part_idx_ptr,
     T,
+    B,
     k,
     max_batch,
     V,
@@ -130,7 +132,7 @@ def _resid_partial_kernel(
     inv_tp = 1.0 / tl.maximum(pt, 1e-8)
     inv_tq = 1.0 / tl.maximum(qt, 1e-8)
     lse_p = tl.load(p_lse_ptr + p_row)
-    lse_q = tl.load(q_lse_ptr + q_row)
+    lse_q = tl.load(q_lse_ptr + j * B + i)
     offs = blk * BLOCK + tl.arange(0, BLOCK)
     mask = offs < V
     if USE_MAP:
@@ -219,7 +221,7 @@ def spec_verify_sample(
     V = target_logits.shape[1]
     W = draft_logits.shape[1]
     rows_t = B * T
-    rows_d = k * max_batch
+    rows_d = B * k
     max_T = draft_logits.shape[0] // max_batch
     _lse_rows(
         target_logits[:rows_t],
@@ -229,9 +231,21 @@ def spec_verify_sample(
         ws["p_part_sum"],
         rows_t,
     )
+    if B == max_batch:
+        active_draft_logits = draft_logits[:rows_d]
+        active_draft_temps = ws["draft_temps_full"][:rows_d]
+    else:
+        device = draft_logits.device
+        step_idx = torch.arange(k, device=device, dtype=torch.int64)
+        batch_idx = torch.arange(B, device=device, dtype=torch.int64)
+        active_rows = (
+            step_idx[:, None] * max_batch + batch_idx[None, :]
+        ).reshape(-1)
+        active_draft_logits = draft_logits.index_select(0, active_rows)
+        active_draft_temps = ws["draft_temps_full"].index_select(0, active_rows)
     _lse_rows(
-        draft_logits,
-        ws["draft_temps_full"][:rows_d],
+        active_draft_logits,
+        active_draft_temps,
         ws["q_lse"],
         ws["q_part_max"],
         ws["q_part_sum"],
@@ -250,6 +264,7 @@ def spec_verify_sample(
         draft_local_tokens if use_map else draft_tokens,
         ratio,
         T,
+        B,
         k,
         max_batch,
         max_T,
@@ -273,6 +288,7 @@ def spec_verify_sample(
         r_val,
         r_idx,
         T,
+        B,
         k,
         max_batch,
         V,

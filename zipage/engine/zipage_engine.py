@@ -11,12 +11,19 @@ import threading
 from zipage.config import Config
 from zipage.sampling_params import SamplingParams
 from zipage.engine.sequence import Sequence, SequenceStatus
+from zipage.engine.block_manager import BlockPrefixIndex
 from zipage.engine.scheduler import Scheduler
 from zipage.engine.model_runner import ModelRunner
 from zipage.engine.request import RequestHandle, StreamEvent
 
 from collections import defaultdict, deque
 from itertools import count
+
+
+class AdmissionError(RuntimeError):
+    """The request cannot be admitted because engine capacity is exhausted."""
+
+    status_code = 429
 
 
 class LLMEngine:
@@ -59,6 +66,20 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         config.pad = self.tokenizer.pad_token_id
         self.scheduler = Scheduler(config)
+        self.memory_manager = getattr(self.model_runner, "memory_manager", None)
+        self._block_prefix_index = BlockPrefixIndex(
+            block_size=self.scheduler.block_manager.block_size,
+            max_prompts=int(getattr(config, "prefix_index_prompts", 32) or 32),
+            window_tokens=int(getattr(config, "prefix_index_window", 32768) or 32768),
+        )
+        replay_manager = getattr(self.model_runner, "_replay_manager", None)
+        if replay_manager is not None:
+            self.max_sessions = max(
+                1, min(int(replay_manager.max_active), int(self.scheduler.max_num_seqs))
+            )
+        else:
+            self.max_sessions = max(1, int(self.scheduler.max_num_seqs))
+        self._base_scheduler_max_num_seqs = int(self.scheduler.max_num_seqs)
         self.speculative_tokens = int(getattr(config, "speculative_tokens", 0))
         self.speculative_enabled = (
             self.speculative_tokens >= 2
@@ -92,6 +113,7 @@ class LLMEngine:
         self.logger = defaultdict(list)
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.compress_future = None
+        self._compress_task_seqs: list[Sequence] | None = None
         self.run_future = None
         self.enable_async_compress = config.enable_async_compress
         self.enable_hybrid_engine = config.enable_hybrid_engine
@@ -113,6 +135,9 @@ class LLMEngine:
         self._serve_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._serve_error: Exception | None = None
+        self._reset_callbacks: list = []
+        self._session_evict_callbacks: list = []
+        self._session_last_used: dict[str, float] = {}
 
         atexit.register(self.exit)
 
@@ -153,6 +178,7 @@ class LLMEngine:
         with self._condition:
             if stream and request_id in self._request_handles:
                 raise ValueError(f"duplicate request_id: {request_id}")
+            replay_manager = getattr(self.model_runner, "_replay_manager", None)
             if session_id is not None:
                 if session_id in self._sessions:
                     seq = self._sessions[session_id]
@@ -162,6 +188,10 @@ class LLMEngine:
                         )
                     seq.time_arrived = time.time()
                     seq._metrics_recorded = False
+                    last_used = getattr(self, "_session_last_used", None)
+                    if last_used is None:
+                        self._session_last_used = last_used = {}
+                    last_used[session_id] = time.time()
                     handle = RequestHandle(request_id, seq, self)
                     self._request_handles[request_id] = handle
                     self._seq_handles[seq.request_id] = handle
@@ -171,10 +201,39 @@ class LLMEngine:
                     )
                     self._condition.notify_all()
                     return handle
+                max_sessions = getattr(self, "max_sessions", None)
+                if max_sessions is not None and len(self._sessions) >= max_sessions:
+                    if not self._evict_idle_session():
+                        raise AdmissionError(
+                            "session capacity exhausted; close an idle session or "
+                            "increase --max-num-seqs/concurrency"
+                        )
+                    if len(self._sessions) >= max_sessions:
+                        raise AdmissionError(
+                            "session capacity exhausted; close an idle session or "
+                            "increase --max-num-seqs/concurrency"
+                        )
+                if (
+                    replay_manager is not None
+                    and len(replay_manager.rid_to_slot)
+                    >= replay_manager.max_active
+                ):
+                    if not self._evict_idle_session(
+                        replay_manager=replay_manager, require_slot=True
+                    ):
+                        raise AdmissionError(
+                            "recurrent-state slots are full; close idle sessions "
+                            "or wait for active requests to finish"
+                        )
                 seq = Sequence(token_ids, sampling_params)
                 seq.time_arrived = time.time()
                 seq.session_id = session_id
                 seq.persistent = True
+                last_used = getattr(self, "_session_last_used", None)
+                if last_used is None:
+                    self._session_last_used = last_used = {}
+                last_used[session_id] = time.time()
+                self._assign_auto_prefix_boundary(seq)
                 self._sessions[session_id] = seq
                 self._session_active[session_id] = request_id
                 handle = RequestHandle(request_id, seq, self)
@@ -183,8 +242,20 @@ class LLMEngine:
                 self._pending_commands.append(("add", seq))
                 self._condition.notify_all()
                 return handle
+            if (
+                replay_manager is not None
+                and len(replay_manager.rid_to_slot) >= replay_manager.max_active
+            ):
+                if not self._evict_idle_session(
+                    replay_manager=replay_manager, require_slot=True
+                ):
+                    raise AdmissionError(
+                        "recurrent-state slots are full; close idle sessions or "
+                        "wait for active requests to finish"
+                    )
             seq = Sequence(token_ids, sampling_params)
             seq.time_arrived = time.time()
+            self._assign_auto_prefix_boundary(seq)
             handle = RequestHandle(request_id, seq, self) if stream else None
             if stream:
                 self._request_handles[request_id] = handle
@@ -192,6 +263,186 @@ class LLMEngine:
             self._pending_commands.append(("add", seq))
             self._condition.notify_all()
         return handle
+
+    def add_session_evict_callback(self, callback) -> None:
+        self._session_evict_callbacks.append(callback)
+
+    def _refresh_scheduler_limit(self) -> None:
+        """Reserve ReplaySSM slots held by idle persistent sessions.
+
+        Active sequences are bounded by scheduler.max_num_seqs.  Idle
+        sessions are no longer in scheduler queues but still own recurrent
+        state slots, so subtract them from the scheduler's active budget.
+        """
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            return
+        base = getattr(self, "_base_scheduler_max_num_seqs", None)
+        if base is None:
+            base = int(getattr(scheduler, "max_num_seqs", 1) or 1)
+            self._base_scheduler_max_num_seqs = base
+        replay = getattr(
+            getattr(self, "model_runner", None), "_replay_manager", None
+        )
+        if replay is None:
+            scheduler.max_num_seqs = base
+            return
+        sessions = getattr(self, "_sessions", {}) or {}
+        active = getattr(self, "_session_active", {}) or {}
+        idle_sessions = sum(1 for sid in sessions if active.get(sid) is None)
+        scheduler.max_num_seqs = min(
+            base, max(1, int(replay.max_active) - idle_sessions)
+        )
+
+    def _evict_idle_session(
+        self, replay_manager=None, require_slot: bool = False
+    ):
+        """Evict the least-recently-used idle session to make room.
+
+        Returns True when a session was queued for closing.  Closing commands
+        are queued before the new request's add command, so the serve thread
+        releases the old recurrent slot before prefilling the new request.
+        """
+        with self._condition:
+            candidates = []
+            last_used = getattr(self, "_session_last_used", {}) or {}
+            for sid, seq in self._sessions.items():
+                if self._session_active.get(sid) is not None:
+                    continue
+                if require_slot and (
+                    replay_manager is None
+                    or seq.request_id not in replay_manager.rid_to_slot
+                ):
+                    continue
+                candidates.append(
+                    (last_used.get(sid, 0.0), sid)
+                )
+            if not candidates:
+                return False
+            _, sid = min(candidates)
+        return self.close_session(sid, reason="evicted")
+
+    def _assign_auto_prefix_boundary(self, seq) -> None:
+        """Pick an automatic snapshot boundary from shared prompt prefixes.
+
+        Common prefixes are discovered from per-block hash chains (the same
+        hashing scheme used by ``BlockManager``), independent of chat
+        templates or system/tools semantics.  Boundaries are block-aligned.
+        """
+        if not self._hybrid_prefix_enabled():
+            return
+        chain: list[int] = []
+        try:
+            chain = self._block_prefix_index.chain_hashes(seq.token_ids)
+            common = self._block_prefix_index.common_prefix_tokens_from_hashes(
+                chain
+            )
+        except Exception:
+            common = 0
+        try:
+            # Also probe the snapshot cache directly by block-chain hash.
+            # This keeps a cached snapshot usable even after its original
+            # prompt hash chain has been evicted from the recent-prompt index.
+            lookup = getattr(self.model_runner, "lookup_hybrid_prefix", None)
+            cached = lookup(chain) if lookup is not None else None
+            if cached is not None:
+                common = max(common, int(cached.get("prefix_len", 0) or 0))
+        except Exception:
+            pass
+        try:
+            self._block_prefix_index.add_hashes(chain)
+        except Exception:
+            pass
+        block_size = self._block_prefix_index.block_size
+        # Leave at least one token so the boundary can still be restored for
+        # an identical-length prompt.
+        common = min(
+            common,
+            max(0, (len(seq.token_ids) - 1) // block_size) * block_size,
+        )
+        min_match = int(getattr(self._block_prefix_index, "block_size", 1))
+        if (
+            common >= min_match
+            and common < len(seq.token_ids)
+        ):
+            seq.prefix_cache_len = int(common)
+            n_blocks = common // block_size
+            seq._prefix_block_hashes = chain[:n_blocks]
+            seq._prefix_cache_key = chain[n_blocks - 1]
+            seq._prefix_cache_pending = True
+
+    def _hybrid_prefix_enabled(self) -> bool:
+        config = getattr(self.model_runner, "config", None)
+        return bool(
+            config is not None
+            and getattr(config, "is_hybrid", False)
+            and getattr(config, "enable_prefix_cache", False)
+        )
+
+    def _try_restore_hybrid_prefix(self, seq) -> bool:
+        """Attach a cached hybrid KV/GDN/MTP state for a new session prompt."""
+        if not self._hybrid_prefix_enabled():
+            return False
+        prefix_len = int(getattr(seq, "prefix_cache_len", 0) or 0)
+        if prefix_len <= 0 or prefix_len > len(seq.token_ids):
+            return False
+        hashes = getattr(seq, "_prefix_block_hashes", None)
+        if hashes is None:
+            hashes = self._block_prefix_index.chain_hashes(seq.token_ids)
+        n_blocks = prefix_len // self._block_prefix_index.block_size
+        if n_blocks <= 0:
+            return False
+        entry = self.model_runner.lookup_hybrid_prefix(
+            list(hashes[:n_blocks])
+        )
+        if entry is None:
+            self.time_record["prefix_cache_misses"] += 1
+            return False
+        block_manager = self.scheduler.block_manager
+        if not block_manager.ensure_prefill_blocks(seq, entry["kv_len"]):
+            self.time_record["prefix_cache_misses"] += 1
+            return False
+        if not self.model_runner.restore_hybrid_prefix(seq, entry):
+            block_manager.deallocate(seq)
+            self.time_record["prefix_cache_misses"] += 1
+            return False
+        seq.prefill_pos = int(entry["prefix_len"])
+        seq.kv_len = int(entry["kv_len"])
+        seq.num_cached_tokens = seq.kv_len
+        seq.compressed = bool(entry["compressed"])
+        # If this is a shorter cached boundary than the newly discovered
+        # common prefix, continue prefilling up to the new boundary and
+        # capture a longer snapshot there.
+        seq._prefix_cache_pending = bool(
+            int(getattr(seq, "prefix_cache_len", 0) or 0) > seq.prefill_pos
+        )
+        seq._prefix_cache_hit = True
+        self.time_record["prefix_cache_hits"] += 1
+        return True
+
+    def _maybe_capture_hybrid_prefix(self, seqs) -> None:
+        """Snapshot the hybrid state when a new session reaches its prefix end."""
+        if not self._hybrid_prefix_enabled():
+            return
+        for seq in seqs:
+            if not getattr(seq, "_prefix_cache_pending", False):
+                continue
+            prefix_len = int(getattr(seq, "prefix_cache_len", 0) or 0)
+            if prefix_len <= 0 or seq.prefill_pos < prefix_len:
+                continue
+            seq._prefix_cache_pending = False
+            key = getattr(seq, "_prefix_cache_key", None)
+            if key is None:
+                key = self._block_prefix_index.hash_prefix(
+                    seq.token_ids, prefix_len
+                )
+            if (
+                seq.prefill_pos == prefix_len
+                and self.model_runner.capture_hybrid_prefix(
+                    seq, prefix_len, key=key
+                )
+            ):
+                self.time_record["prefix_cache_captures"] += 1
 
     def abort(self, request_id: str, reason: str = "abort") -> bool:
         with self._condition:
@@ -208,17 +459,45 @@ class LLMEngine:
             if seq is None:
                 return False
             active_turn = self._session_active.pop(session_id, None)
+            self._session_last_used.pop(session_id, None)
             self._pending_commands.append(
                 ("close_session", seq, active_turn, reason)
             )
             self._condition.notify_all()
+        for callback in list(getattr(self, "_session_evict_callbacks", [])):
+            try:
+                callback(session_id)
+            except Exception:
+                pass
+        return True
+
+    def _drain_compress_future(self, wait: bool = True) -> bool:
+        """Apply a completed background compression on the serve thread.
+
+        The worker only performs GPU compression; all scheduler/sequence
+        state transitions (``scheduler.postprocess``) happen here, on the
+        single owner of scheduler state.  Returns True if a job was drained.
+        """
+        future = self.compress_future
+        if future is None:
+            return False
+        if not future.done():
+            if not wait:
+                return False
+            future.result()
+        elapsed = future.result()
+        seqs = self._compress_task_seqs or []
+        self.compress_future = None
+        self._compress_task_seqs = None
+        if seqs:
+            self.scheduler.postprocess(seqs)
+        self.time_record["compress"] = elapsed
+        self.time_record["compress_sum"] += elapsed
+        self.compress_task_event.clear()
         return True
 
     def _wait_compress_future(self):
-        if self.compress_future is not None and not self.compress_future.done():
-            self.compress_future.result()
-            self.compress_future = None
-            self.compress_task_event.clear()
+        self._drain_compress_future(wait=True)
 
     def _pop_handle(self, handle: RequestHandle):
         with self._condition:
@@ -232,8 +511,16 @@ class LLMEngine:
             commands = list(self._pending_commands)
             self._pending_commands.clear()
         for command in commands:
+            if command[0] == "reset":
+                done = command[1]
+                self._drain_compress_future(wait=True)
+                self._reset_internal()
+                done.set()
+                return
             if command[0] == "add":
-                self.scheduler.add(command[1])
+                seq = command[1]
+                self._try_restore_hybrid_prefix(seq)
+                self.scheduler.add(seq)
                 continue
             if command[0] == "add_turn":
                 _, session_id, token_ids, sampling_params = command
@@ -245,6 +532,7 @@ class LLMEngine:
                 seq.max_tokens = sampling_params.max_tokens
                 seq.ignore_eos = sampling_params.ignore_eos
                 seq.stop_token_ids = set(sampling_params.stop_token_ids or [])
+                seq.priority = int(getattr(sampling_params, "priority", 0) or 0)
                 seq.status = SequenceStatus.WAITING
                 self.scheduler.add(seq)
                 continue
@@ -309,6 +597,96 @@ class LLMEngine:
                 )
             )
             self._pop_handle(handle)
+
+    def add_reset_callback(self, callback) -> None:
+        """Register a hook called on the serving thread after an engine reset."""
+        self._reset_callbacks.append(callback)
+
+    def reset(self, timeout: float = 30.0) -> bool:
+        """Clear requests, sessions, caches and metrics.
+
+        The state transition runs on the serving thread (via the command
+        queue) so it cannot race with scheduling or GPU execution.
+        """
+        thread = getattr(self, "_serve_thread", None)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            done = threading.Event()
+            with self._condition:
+                self._pending_commands.append(("reset", done))
+                self._condition.notify_all()
+            if not done.wait(timeout):
+                raise TimeoutError("engine reset timed out")
+            self._serve_error = None
+            return True
+        self._drain_compress_future(wait=True)
+        self._reset_internal()
+        self._serve_error = None
+        if (
+            thread is not None
+            and not thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            # Explicit reset is also the operator recovery path for a dead
+            # serve thread: state was just cleared, so starting a fresh loop
+            # is safe.  The automatic serve loop itself never restarts in
+            # place after an exception.
+            self.start()
+        return True
+
+    def _reset_internal(self) -> None:
+        """Drop all in-flight work and reset owned caches on the serve thread."""
+        with self._condition:
+            handles = list(self._request_handles.values())
+        for handle in handles:
+            if not handle.finished:
+                try:
+                    handle.put(
+                        StreamEvent(
+                            request_id=handle.request_id,
+                            token_ids=[],
+                            finished=True,
+                            finish_reason="reset",
+                            error="engine reset",
+                        )
+                    )
+                except Exception:
+                    pass
+        with self._condition:
+            self._request_handles.clear()
+            self._seq_handles.clear()
+            self._sessions.clear()
+            self._session_active.clear()
+            last_used = getattr(self, "_session_last_used", None)
+            if last_used is not None:
+                last_used.clear()
+            self._pending_commands.clear()
+        if hasattr(self.model_runner, "reset_state"):
+            self.model_runner.reset_state()
+        self.scheduler.reset()
+        base_limit = getattr(self, "_base_scheduler_max_num_seqs", None)
+        if base_limit is not None and hasattr(self.scheduler, "max_num_seqs"):
+            self.scheduler.max_num_seqs = base_limit
+        try:
+            self._block_prefix_index.clear()
+        except Exception:
+            pass
+        self._spec_serial_rr = 0
+        self._monitor_state = self._new_monitor_state()
+        self.time_record = defaultdict(int)
+        self.compress_future = None
+        self._compress_task_seqs = None
+        self.compress_task_event.clear()
+        self.run_future = None
+        self._request_counter = count()
+        for callback in list(getattr(self, "_reset_callbacks", [])):
+            try:
+                callback()
+            except Exception:
+                pass
 
     def _dispatch_events(self, events: list[tuple[Sequence, int]]):
         if not events:
@@ -413,16 +791,16 @@ class LLMEngine:
                     )
 
     def _compress_task(self, compress_seqs: list[Sequence]):
+        """GPU-only background job; scheduler postprocess is done by serve thread."""
         start_time = perf_counter()
         self.model_runner.call("compress", compress_seqs)
         end_time = perf_counter()
-        self.time_record["compress"] = end_time - start_time
-        self.time_record["compress_sum"] += end_time - start_time
-        self.scheduler.postprocess(compress_seqs)
-        self.compress_task_event.clear()
+        return end_time - start_time
 
     def _run_task(self, run_seqs: list[Sequence], is_prefill: bool):
         token_ids = self.model_runner.call("run", run_seqs, is_prefill)
+        if is_prefill:
+            self._maybe_capture_hybrid_prefix(run_seqs)
         return self.scheduler.postprocess(run_seqs, token_ids)
 
     def _maybe_limit_spec_batch(
@@ -499,6 +877,7 @@ class LLMEngine:
         stats = getattr(self.model_runner, "_last_spec_stats", None) or {}
         self.time_record["spec_calls"] += 1
         self.time_record["spec_tokens"] += spec_count
+        self.time_record["spec_accepted"] += int(stats.get("accepted", 0))
         self.time_record["spec_draft"] += int(
             stats.get("draft", self.speculative_tokens)
         )
@@ -507,6 +886,7 @@ class LLMEngine:
 
     def step(self):
         self._apply_pending_commands()
+        self._refresh_scheduler_limit()
         if self.scheduler.is_finished():
             return [], 0
         seqs, is_prefill = self.scheduler.schedule()
@@ -536,6 +916,8 @@ class LLMEngine:
                 events, spec_count = spec_out
         if events is None:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
+            if is_prefill:
+                self._maybe_capture_hybrid_prefix(seqs)
             events = self.scheduler.postprocess(seqs, token_ids)
         end_time = perf_counter()
         if is_prefill:
@@ -567,6 +949,10 @@ class LLMEngine:
 
     def async_step(self):
         self._apply_pending_commands()
+        self._refresh_scheduler_limit()
+        # Apply any background compression whose GPU work has finished before
+        # scheduling again.  State transitions stay on this serve thread.
+        self._drain_compress_future(wait=False)
         if self.scheduler.is_finished():
             return [], 0
         compress_task_completed = not self.compress_task_event.is_set()
@@ -574,10 +960,7 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         if not seqs:
             # A background compression may still be finishing.
-            if self.compress_future is not None and not self.compress_future.done():
-                self.compress_future.result()
-                self.compress_future = None
-                self.compress_task_event.clear()
+            self._drain_compress_future(wait=True)
             return [], 0
         compress_seqs: list[Sequence] = []
         run_seqs: list[Sequence] = []
@@ -589,10 +972,7 @@ class LLMEngine:
                 if seq.require_compress:
                     compress_seqs.append(seq)
             if compress_seqs:
-                if self.compress_future is not None:
-                    self.compress_future.result()
-                    self.compress_future = None
-                    self.compress_task_event.clear()
+                self._drain_compress_future(wait=True)
                 start_time = perf_counter()
                 self.model_runner.call("compress", compress_seqs)
                 end_time = perf_counter()
@@ -614,7 +994,11 @@ class LLMEngine:
             if compress_seqs and compress_task_completed:
                 self.compress_task_event.set()
                 compress_concurrency = max(self.max_compress_blocks//max_compress_blocks, 1)
-                self.compress_future = self.executor.submit(self._compress_task, compress_seqs[:compress_concurrency])
+                pending = compress_seqs[:compress_concurrency]
+                self._compress_task_seqs = pending
+                self.compress_future = self.executor.submit(
+                    self._compress_task, pending
+                )
 
         if not is_prefill:
             run_seqs = self._maybe_limit_spec_batch(run_seqs, False)
@@ -690,6 +1074,8 @@ class LLMEngine:
             "duration_sum": 0.0,
             "duration_buckets": [0] * len(self._DURATION_BUCKETS),
             "prompt_tokens": 0,
+            "prefill_tokens_total": 0,
+            "reused_prompt_tokens_total": 0,
             "generation_tokens": 0,
         }
 
@@ -709,6 +1095,10 @@ class LLMEngine:
         finish = float(getattr(seq, "time_finished", 0.0) or 0.0) or time.time()
         prompt_tokens = int(getattr(seq, "num_prompt_tokens", 0) or 0)
         output_tokens = int(getattr(seq, "num_completion_tokens", 0) or 0)
+        prefill_tokens = int(
+            getattr(seq, "_turn_prefill_tokens", 0) or 0
+        )
+        reused_tokens = max(0, prompt_tokens - prefill_tokens)
         ttft = (
             max(0.0, first - arrival)
             if arrival > 0.0 and first > 0.0
@@ -727,6 +1117,8 @@ class LLMEngine:
             "time": time.strftime("%H:%M:%S", time.localtime(finish)),
             "finished_at": finish,
             "prompt_tokens": prompt_tokens,
+            "prefill_tokens": prefill_tokens,
+            "reused_prompt_tokens": reused_tokens,
             "output_tokens": output_tokens,
             "ttft_ms": round(ttft * 1000.0, 3) if ttft is not None else None,
             "tpot_ms": round(tpot * 1000.0, 3) if tpot is not None else None,
@@ -739,6 +1131,8 @@ class LLMEngine:
             state["recent"].append(entry)
             state["completed"] += 1
             state["prompt_tokens"] += prompt_tokens
+            state["prefill_tokens_total"] += prefill_tokens
+            state["reused_prompt_tokens_total"] += reused_tokens
             state["generation_tokens"] += output_tokens
             if ttft is not None:
                 state["ttft_count"] += 1
@@ -784,6 +1178,8 @@ class LLMEngine:
             duration_sum = state["duration_sum"]
             duration_buckets = list(state["duration_buckets"])
             prompt_tokens = state["prompt_tokens"]
+            prefill_tokens_total = state["prefill_tokens_total"]
+            reused_prompt_tokens_total = state["reused_prompt_tokens_total"]
             generation_tokens = state["generation_tokens"]
         ttft_vals = sorted(
             e["ttft_ms"] for e in recent if e.get("ttft_ms") is not None
@@ -797,6 +1193,8 @@ class LLMEngine:
         return {
             "completed_requests": completed,
             "prompt_tokens_total": prompt_tokens,
+            "prefill_tokens_total": prefill_tokens_total,
+            "reused_prompt_tokens_total": reused_prompt_tokens_total,
             "generation_tokens_total": generation_tokens,
             "ttft": {
                 "count": ttft_count,

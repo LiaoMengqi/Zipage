@@ -1,0 +1,235 @@
+import threading
+from collections import OrderedDict
+from types import SimpleNamespace
+
+from zipage.engine.block_manager import BlockPrefixIndex
+from zipage.engine.memory_manager import MemoryManager
+from zipage.engine.model_runner import ModelRunner
+from zipage.engine.spec_mtp import MtpRunner
+from zipage.engine.zipage_engine import LLMEngine
+from zipage.engine.sequence import Sequence
+from zipage.sampling_params import SamplingParams
+
+
+def test_block_prefix_index_uses_chained_block_hashes():
+    index = BlockPrefixIndex(block_size=4, max_prompts=4, window_tokens=1024)
+    assert index.common_prefix_tokens([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) == 0
+    index.add([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    # Two full blocks match; trailing tokens are ignored at block granularity.
+    assert index.common_prefix_tokens([1, 2, 3, 4, 5, 6, 7, 8, 11, 12]) == 8
+    # Only the first block matches (the block hash chain breaks after it).
+    assert index.common_prefix_tokens([1, 2, 3, 4, 99, 99, 99, 99]) == 4
+    assert index.common_prefix_tokens([8, 8, 8, 8]) == 0
+
+
+def test_block_prefix_index_bounds_window_prompt_count_and_supports_clear():
+    index = BlockPrefixIndex(block_size=4, max_prompts=2, window_tokens=8)
+    index.add([1, 2, 3, 4, 5, 6, 7, 8])
+    index.add([8, 8, 8, 8, 8, 8, 8, 8])
+    index.add([9, 9, 9, 9, 9, 9, 9, 9])
+    # Only the last two prompts remain; the window keeps two full blocks.
+    assert index.common_prefix_tokens([9, 9, 9, 9, 9, 9, 9, 9, 9]) == 8
+    assert index.common_prefix_tokens([1, 2, 3, 4]) == 0
+    index.clear()
+    assert index.common_prefix_tokens([9, 9, 9, 9]) == 0
+
+
+def test_engine_assigns_auto_prefix_boundary_from_shared_prefix():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.model_runner = SimpleNamespace(
+        config=SimpleNamespace(is_hybrid=True, enable_prefix_cache=True)
+    )
+    engine._block_prefix_index = BlockPrefixIndex(
+        block_size=4, max_prompts=4, window_tokens=1024
+    )
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    first = Sequence(list(range(10)), sp)
+    engine._assign_auto_prefix_boundary(first)
+    assert first.prefix_cache_len == 0
+    second = Sequence(list(range(8)) + [99, 98], sp)
+    engine._assign_auto_prefix_boundary(second)
+    assert second.prefix_cache_len == 8
+    assert second._prefix_cache_pending is True
+    third = Sequence([0, 1, 2, 3, 4, 77], sp)
+    engine._assign_auto_prefix_boundary(third)
+    assert third.prefix_cache_len == 4
+
+
+def test_engine_probes_cached_block_hash_even_without_recent_prompt_chain():
+    """Cached snapshots stay reachable after the prompt index forgets them."""
+    index = BlockPrefixIndex(block_size=4, max_prompts=4, window_tokens=1024)
+    first_block = [0, 1, 2, 3]
+    second_block = [4, 5, 6, 7]
+    tokens = first_block + second_block
+    chain = index.chain_hashes(tokens)
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.is_hybrid = True
+    runner.memory_manager = MemoryManager(
+        cpu_budget_bytes=1024 * 1024, gpu_transient_budget_bytes=0
+    )
+    assert runner.memory_manager.put(
+        chain[1], {"prefix_len": 8, "k": None}, 0
+    )
+    runner.config = SimpleNamespace(is_hybrid=True, enable_prefix_cache=True)
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.model_runner = runner
+    # Deliberately empty: the original prompt has been evicted from the index.
+    engine._block_prefix_index = BlockPrefixIndex(
+        block_size=4, max_prompts=4, window_tokens=1024
+    )
+    seq = Sequence(tokens + [99, 98], SamplingParams(temperature=1.0, max_tokens=4))
+    engine._assign_auto_prefix_boundary(seq)
+    assert seq.prefix_cache_len == 8
+    assert seq._prefix_cache_key == chain[1]
+
+
+def _runner_with_entries(tokens, lengths):
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.is_hybrid = True
+    runner.memory_manager = MemoryManager(
+        cpu_budget_bytes=1024 * 1024, gpu_transient_budget_bytes=0
+    )
+    index = BlockPrefixIndex(block_size=4, window_tokens=1024)
+    chain = index.chain_hashes(tokens)
+    for plen in lengths:
+        key = chain[plen // 4 - 1]
+        assert runner.memory_manager.put(
+            key, {"prefix_len": plen, "k": None}, 0
+        )
+    return runner
+
+
+def test_lookup_hybrid_prefix_by_block_hash_chain_picks_longest_match():
+    first = list(range(4))
+    second = list(range(100, 104))
+    third = list(range(200, 204))
+    runner = _runner_with_entries(first + second + third, [4, 8, 12])
+    index = BlockPrefixIndex(block_size=4, window_tokens=1024)
+    chosen = runner.lookup_hybrid_prefix(
+        index.chain_hashes(first + second + third)
+    )
+    assert chosen["prefix_len"] == 12
+    # A differing later block falls back to the longest matching boundary.
+    chosen = runner.lookup_hybrid_prefix(
+        index.chain_hashes(first + second + [999, 999, 999, 999])
+    )
+    assert chosen["prefix_len"] == 8
+    chosen = runner.lookup_hybrid_prefix(
+        index.chain_hashes(first + [777, 777, 777, 777])
+    )
+    assert chosen["prefix_len"] == 4
+    assert runner.lookup_hybrid_prefix(
+        index.chain_hashes([999, 999, 999, 999])
+    ) is None
+
+
+class _FakeHFTokenizer:
+    def __init__(self, length=100):
+        self.length = length
+
+    def __len__(self):
+        return self.length
+
+    def batch_decode(self, ids, skip_special_tokens=False):
+        out = []
+        for item in ids:
+            i = item[0]
+            # Token ids 50..53 represent CJK tokens; the rest are ASCII-ish.
+            out.append("中" if 50 <= i < 54 else "x")
+        return out
+
+
+def test_build_static_candidate_ids_plain_prefix():
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.vocab_size = 100
+    runner.model_path = "unused"
+    ids = runner._build_static_candidate_ids(base=8, cjk_count=0)
+    assert ids == list(range(8))
+
+
+def test_build_static_candidate_ids_reserves_cjk_slots(monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *args, **kwargs: _FakeHFTokenizer()),
+    )
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.vocab_size = 100
+    runner.model_path = "unused"
+    ids = runner._build_static_candidate_ids(base=8, cjk_count=3)
+    assert ids == [0, 1, 2, 3, 4, 50, 51, 52]
+    assert len(ids) == len(set(ids)) == 8
+
+
+def test_monitor_metrics_track_actual_prefill_vs_reused_tokens():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._monitor_state = engine._new_monitor_state()
+    seq = SimpleNamespace(
+        num_prompt_tokens=100,
+        num_completion_tokens=4,
+        _turn_prefill_tokens=40,
+        time_arrived=1.0,
+        time_prefilled=1.5,
+        time_finished=2.0,
+        finish_reason="stop",
+        session_id=None,
+        _metrics_recorded=False,
+    )
+    engine._record_finished_metrics(seq, "req-1")
+    metrics = engine.get_monitor_metrics()
+    assert metrics["prompt_tokens_total"] == 100
+    assert metrics["prefill_tokens_total"] == 40
+    assert metrics["reused_prompt_tokens_total"] == 60
+    assert metrics["recent"][0]["prefill_tokens"] == 40
+    assert metrics["recent"][0]["reused_prompt_tokens"] == 60
+
+
+def test_shared_prefix_compression_keeps_an_unshared_active_page():
+    """A full shared prefix must not leave may_compress() with zero unshared pages."""
+    from zipage.engine.scheduler import Scheduler
+    from zipage.engine.sequence import Sequence
+    from zipage.sampling_params import SamplingParams
+
+    cfg = SimpleNamespace(
+        max_num_seqs=8,
+        max_num_batched_tokens=12,
+        eos=-999,
+        num_kvcache_blocks=100,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=True,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=3,
+        max_concurrency=16,
+        enable_hybrid_engine=False,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    tokens = list(range(20))
+    first = Sequence(tokens, SamplingParams(temperature=1.0, max_tokens=2))
+    sch.add(first)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and first.prefill_chunk_len == 12
+    for seq in batch:
+        seq.prefill_pos += seq.prefill_chunk_len
+        seq.kv_len += seq.prefill_chunk_len
+        seq.num_cached_tokens = seq.kv_len
+    sch.postprocess(batch, [None] * len(batch))
+
+    second = Sequence(tokens, SamplingParams(temperature=1.0, max_tokens=2))
+    sch.add(second)
+    # Bring the matching prefix request to the front of the waiting queue.
+    # This test exercises block sharing independently of cache-aware ordering.
+    sch.cache_aware_waiting = False
+    sch.waiting.rotate(-1)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and second in batch
+    # At most limit-1 blocks may be shared; the active page is freshly
+    # allocated, so the shared prefix never occupies all ``limit`` pages.
+    assert len(second.block_table) == 3
+    assert second.prefill_chunk_len == 4
+    bm = sch.block_manager
+    assert all(bm.blocks[bid].ref_count > 1 for bid in second.block_table[:2])
+    assert bm.blocks[second.block_table[-1]].ref_count == 1

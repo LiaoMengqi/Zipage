@@ -11,7 +11,7 @@ from fastapi.routing import APIRoute
 from zipage import ZipLLM
 from zipage.servers.anthropic import build_app as build_anthropic_app
 from zipage.servers.openai import build_app as build_openai_app
-from zipage.servers.monitoring import register_monitoring_routes
+from zipage.servers.monitoring import engine_health, register_monitoring_routes
 
 
 def build_app(
@@ -49,7 +49,9 @@ def build_app(
 
     @app.get("/health")
     async def health():
-        return {"status": "ok"}
+        snapshot = engine_health(llm)
+        status_code = 200 if snapshot["status"] == "ok" else 503
+        return JSONResponse(snapshot, status_code=status_code)
 
     def _model_payload() -> dict:
         return {
@@ -94,6 +96,8 @@ def build_app(
         "/stats",
         "/monitor",
         "/metrics",
+        "/reset",
+        "/admin/reset",
     }
     for sub_app in (anthropic_app, openai_app):
         for route in sub_app.routes:

@@ -8,12 +8,13 @@ from multiprocessing.shared_memory import SharedMemory
 import threading
 
 from time import perf_counter
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 
 
 from zipage.layers.sampler import Sampler
 from zipage.config import Config
 from zipage.engine.sequence import Sequence
+from zipage.engine.memory_manager import MemoryManager, tensor_nbytes
 from zipage.models import AutoModelForCausalLM
 from zipage.utils.context import set_context, get_context, reset_context
 from zipage.utils.loader import load_model
@@ -114,6 +115,24 @@ class ModelRunner:
         self._slot_commit_dst_cache = {}
         self._slot_commit_src_cache = {}
         self._slot_synced_rids = None
+        # CPU snapshots of hybrid (KV + GDN + MTP) states at a common
+        # system/tools prefix boundary, keyed by a hash of that prefix.
+        self.memory_manager = MemoryManager(
+            cpu_budget_bytes=int(
+                getattr(config, "prefix_cache_cpu_mb", 2048)
+            )
+            * 1024
+            * 1024,
+            gpu_transient_budget_bytes=int(
+                getattr(config, "prefix_cache_gpu_mb", 512)
+            )
+            * 1024
+            * 1024,
+        )
+        self._hybrid_prefix_lock = threading.Lock()
+        self._hybrid_prefix_pending: set[bytes] = set()
+        self._prefix_cache_epoch = 0
+        self._hybrid_gdn_modules = None
         self._spec_surv = None
         self._spec_last_k = 0
         self._spec_steps = 0
@@ -722,6 +741,245 @@ class ModelRunner:
             for rid in request_ids:
                 self._replay_manager.release(rid)
 
+    @torch.inference_mode()
+    def reset_state(self) -> None:
+        """Clear all per-request state, pages, caches and offloaded snapshots."""
+        torch.cuda.synchronize()
+        gdn_modules = [m for m in self.model.modules() if hasattr(m, "snapshot_gdn_state")]
+        rids = set()
+        for module in gdn_modules:
+            rids.update(getattr(module, "_states", {}).keys())
+        if rids and hasattr(self.model, "model") and hasattr(
+            self.model.model, "clear_request_states"
+        ):
+            self.model.model.clear_request_states(list(rids))
+        if self._replay_manager is not None:
+            self._replay_manager.reset()
+        if self.mtp_runner is not None:
+            self.mtp_runner.reset()
+        if self.draft_runner is not None and hasattr(self.draft_runner, "reset"):
+            try:
+                self.draft_runner.reset()
+            except Exception:
+                pass
+        if hasattr(self, "attn_score_cache") and self.attn_score_cache.numel():
+            self.attn_score_cache.zero_()
+        if self.score_cache is not None and self.score_cache.numel():
+            self.score_cache.zero_()
+        self._state_refs_cache.clear()
+        self._real_linear_order_cache.clear()
+        self._commit_src_cache.clear()
+        self._slot_commit_dst_cache.clear()
+        self._slot_commit_src_cache.clear()
+        if self._slot_synced_rids is not None:
+            self._slot_synced_rids[:] = [None] * len(self._slot_synced_rids)
+        self._last_prefill_meta = None
+        self._last_decode_meta = None
+        self._spec_surv = None
+        self._spec_last_k = 0
+        self._spec_steps = 0
+        with self._hybrid_prefix_lock:
+            self._prefix_cache_epoch += 1
+            self._hybrid_prefix_pending.clear()
+        self.memory_manager.clear_cpu()
+        self.time_record = defaultdict(int)
+        torch.cuda.synchronize()
+
+    # ------------------------------------------------------------------
+    # Hybrid block-hash prefix state cache
+    # ------------------------------------------------------------------
+    def lookup_hybrid_prefix(self, block_hashes):
+        """Return the longest cached snapshot matching a block-hash chain.
+
+        ``block_hashes`` contains the chain hashes of full blocks in logical
+        order, so checking them from the end finds the longest cached,
+        block-aligned prefix without re-hashing prompt tokens or scanning
+        unrelated cache entries.
+        """
+        if not self.is_hybrid:
+            return None
+        for key in reversed(list(block_hashes)):
+            entry = self.memory_manager.get(key)
+            if entry is not None:
+                return entry
+        return None
+
+    def _gdn_state_modules(self):
+        if self._hybrid_gdn_modules is None:
+            self._hybrid_gdn_modules = [
+                module
+                for module in self.model.modules()
+                if hasattr(module, "snapshot_gdn_state")
+            ]
+        return self._hybrid_gdn_modules
+
+    @torch.inference_mode()
+    def capture_hybrid_prefix(self, seq, prefix_len: int, key=None) -> bool:
+        """Snapshot the hybrid state after prefilling ``prefix_len`` tokens.
+
+        Large KV/score page tensors are cloned on GPU and copied to CPU by a
+        background thread, so the request that creates the snapshot does not
+        block on the D2H transfer.  GDN/MTP per-request state is small and is
+        snapshotted synchronously before the next prefill step can modify it.
+        """
+        if not self.is_hybrid or prefix_len <= 0:
+            return False
+        if prefix_len > len(seq.token_ids):
+            return False
+        if key is None:
+            from zipage.engine.block_manager import BlockManager
+
+            if prefix_len % self.block_size != 0:
+                return False
+            key = -1
+            for start in range(0, prefix_len, self.block_size):
+                block = list(
+                    seq.token_ids[start : start + self.block_size]
+                )
+                key = BlockManager.compute_hash(block, key)
+        with self._hybrid_prefix_lock:
+            if self.memory_manager.contains(key) or key in self._hybrid_prefix_pending:
+                return True
+            self._hybrid_prefix_pending.add(key)
+        n_pages = (int(seq.kv_len) + self.block_size - 1) // self.block_size
+        if n_pages <= 0 or n_pages > len(seq.block_table):
+            with self._hybrid_prefix_lock:
+                self._hybrid_prefix_pending.discard(key)
+            return False
+        pages = list(seq.block_table[:n_pages])
+        staging_bytes = 0
+        try:
+            torch.cuda.synchronize()
+            k = self.kv_cache[0][:, pages].detach()
+            v = self.kv_cache[1][:, pages].detach()
+            scores = self.attn_score_cache[:, pages].detach()
+            global_scores = None
+            if self.score_cache is not None:
+                global_scores = self.score_cache[:, pages].detach()
+            staging_bytes = (
+                tensor_nbytes(k)
+                + tensor_nbytes(v)
+                + tensor_nbytes(scores)
+                + tensor_nbytes(global_scores)
+            )
+            if not self.memory_manager.reserve_gpu(staging_bytes):
+                raise RuntimeError(
+                    "GPU transient budget exhausted for prefix snapshot"
+                )
+            gdn = {}
+            for module in self._gdn_state_modules():
+                snap = module.snapshot_gdn_state(seq.request_id)
+                if snap is None:
+                    raise RuntimeError("missing GDN state for prefix snapshot")
+                gdn[module.layer_idx] = snap
+            mtp = None
+            if self.mtp_runner is not None:
+                mtp = self.mtp_runner.snapshot_prefix_state(seq.request_id)
+            entry = {
+                "key": key,
+                "prefix_len": int(prefix_len),
+                "kv_len": int(seq.kv_len),
+                "compressed": bool(seq.compressed),
+                "k": k,
+                "v": v,
+                "scores": scores,
+                "global_scores": global_scores,
+                "gdn": gdn,
+                "mtp": mtp,
+            }
+            epoch = self._prefix_cache_epoch
+            thread = threading.Thread(
+                target=self._finish_hybrid_prefix_capture,
+                args=(key, entry, staging_bytes, epoch),
+                name="zipage-prefix-cache",
+                daemon=True,
+            )
+            thread.start()
+            return True
+        except Exception as exc:
+            if staging_bytes:
+                self.memory_manager.release_gpu(staging_bytes)
+            with self._hybrid_prefix_lock:
+                self._hybrid_prefix_pending.discard(key)
+            print(
+                f"[zipage] hybrid prefix cache capture failed: {exc}",
+                flush=True,
+            )
+            return False
+
+    def _finish_hybrid_prefix_capture(
+        self, key, entry, staging_bytes=0, epoch=0
+    ) -> None:
+        """Background D2H copy for a GPU-cloned hybrid prefix snapshot."""
+        try:
+            for name in ("k", "v", "scores", "global_scores"):
+                value = entry.get(name)
+                if value is not None:
+                    entry[name] = value.to("cpu", copy=True)
+            if epoch != self._prefix_cache_epoch:
+                return
+            nbytes = tensor_nbytes(entry)
+            if not self.memory_manager.put(key, entry, nbytes):
+                print(
+                    "[zipage] hybrid prefix cache entry rejected: "
+                    f"{nbytes / 2**20:.1f} MiB exceeds CPU budget",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(
+                f"[zipage] hybrid prefix cache D2H copy failed: {exc}",
+                flush=True,
+            )
+        finally:
+            if staging_bytes:
+                self.memory_manager.release_gpu(staging_bytes)
+            with self._hybrid_prefix_lock:
+                self._hybrid_prefix_pending.discard(key)
+
+    @torch.inference_mode()
+    def restore_hybrid_prefix(self, seq, entry) -> bool:
+        """Restore a cached hybrid prefix into a freshly allocated sequence."""
+        if not self.is_hybrid:
+            return False
+        k = entry["k"]
+        n_pages = int(k.shape[1])
+        if n_pages > len(seq.block_table):
+            return False
+        pages = list(seq.block_table[:n_pages])
+        try:
+            torch.cuda.synchronize()
+            for i, page in enumerate(pages):
+                self.kv_cache[0][:, page].copy_(k[:, i])
+                self.kv_cache[1][:, page].copy_(entry["v"][:, i])
+                self.attn_score_cache[:, page].copy_(entry["scores"][:, i])
+                if (
+                    entry.get("global_scores") is not None
+                    and self.score_cache is not None
+                ):
+                    self.score_cache[:, page].copy_(
+                        entry["global_scores"][:, i]
+                    )
+            gdn = entry["gdn"]
+            for module in self._gdn_state_modules():
+                snap = gdn.get(module.layer_idx)
+                if snap is None:
+                    return False
+                module.restore_gdn_state(seq.request_id, snap)
+            mtp_snap = entry.get("mtp")
+            if self.mtp_runner is not None and mtp_snap is not None:
+                if not self.mtp_runner.restore_prefix_state(
+                    seq.request_id, mtp_snap
+                ):
+                    self.mtp_runner.free_requests([seq.request_id])
+            torch.cuda.synchronize()
+            return True
+        except Exception as exc:
+            print(
+                f"[zipage] hybrid prefix cache restore failed: {exc}",
+                flush=True,
+            )
+            return False
+
     def max_pages_for(self, seq: Sequence) -> int:
         if self.dynamic_cache_ratio > 0:
             dynamic_pages = (
@@ -761,6 +1019,9 @@ class ModelRunner:
             chunk_len = seq.prefill_chunk_len
             if chunk_len <= 0:
                 chunk_len = len(seq) - seq.prefill_pos
+            seq._turn_prefill_tokens = int(
+                getattr(seq, "_turn_prefill_tokens", 0) or 0
+            ) + int(chunk_len)
             start_pos = seq.prefill_pos
             end_pos = start_pos + chunk_len
             kv_start = seq.kv_len
@@ -1405,7 +1666,10 @@ class ModelRunner:
             logits = gv["logits"][:bs]
         else:
             logits = self.model.compute_logits(gv["outputs"][:bs])
-        return self.sampler(logits, gv["temperatures"][:bs], None).tolist()
+        greedy = all(float(seq.temperature) <= 1e-8 for seq in seqs)
+        return self.sampler(
+            logits, gv["temperatures"][:bs], None, greedy=greedy
+        ).tolist()
 
     @torch.inference_mode()
     def run_model(
@@ -1514,6 +1778,9 @@ class ModelRunner:
                         logits,
                         temperatures,
                         recent_token_ids,
+                        greedy=all(
+                            float(seq.temperature) <= 1e-8 for seq in seqs
+                        ),
                     ).tolist()
                 else:
                     token_ids = [None] * len(seqs)
@@ -1529,6 +1796,10 @@ class ModelRunner:
                             sel_logits,
                             sel_temps,
                             sel_recent,
+                            greedy=all(
+                                float(seqs[i].temperature) <= 1e-8
+                                for i in complete_indices
+                            ),
                         ).tolist()
                         for idx, tok in zip(complete_indices, sampled):
                             token_ids[idx] = tok
@@ -2305,7 +2576,10 @@ class ModelRunner:
             ws["ratio_host"][: B * k].copy_(ratio_g, non_blocking=True)
             ws["resid_host"][: B * k].copy_(resid_g, non_blocking=True)
         y_flat = self.sampler(
-            vv["logits"][:rows], vv["temperatures"][:rows], None
+            vv["logits"][:rows],
+            vv["temperatures"][:rows],
+            None,
+            greedy=all(float(seq.temperature) <= 1e-8 for seq in seqs),
         ).tolist()
         if draft_host is not None:
             draft_tokens_batch = [

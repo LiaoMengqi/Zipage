@@ -45,10 +45,19 @@ class Sequence:
         self.finish_reason: str | None = None
         self.session_id: str | None = None
         self.persistent = False
+        # Optional hybrid prefix-cache boundary (token count) for a new
+        # conversation. 0 disables prefix-state caching for this sequence.
+        self.prefix_cache_len = 0
+        self._prefix_cache_pending = False
+        # Actual prefill query tokens processed in the current turn.  Kept
+        # separate from num_prompt_tokens because session reuse/cached
+        # prefixes mean the full prompt is not recomputed every turn.
+        self._turn_prefill_tokens = 0
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
         self.stop_token_ids = set(sampling_params.stop_token_ids or [])
+        self.priority = int(getattr(sampling_params, "priority", 0) or 0)
 
     def __len__(self):
         return self.num_tokens
@@ -112,6 +121,9 @@ class Sequence:
         self.time_prefilled = 0
         self.time_finished = 0
         self._metrics_recorded = False
+        self.prefix_cache_len = 0
+        self._prefix_cache_pending = False
+        self._turn_prefill_tokens = 0
 
     def __getstate__(self):
         return (
