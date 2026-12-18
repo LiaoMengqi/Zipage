@@ -484,11 +484,14 @@ class ModelRunner:
         assert hf_config.num_attention_heads % self.world_size == 0
         num_q_heads = hf_config.num_attention_heads // self.world_size
         num_kv_layers = self.num_kv_layers
+        head_dim = getattr(hf_config, "head_dim", None) or (
+            hf_config.hidden_size // hf_config.num_attention_heads
+        )
 
         # Per KV token bytes: K + V (+ optional global score cache) plus the
         # fp32 forward-time attention score accumulator.
         slot_bytes = (
-            (2 * hf_config.head_dim + self.use_global_score)
+            (2 * head_dim + self.use_global_score)
             * hf_config.dtype.itemsize
             + 4
         )
@@ -576,7 +579,7 @@ class ModelRunner:
             config.num_kvcache_blocks,
             self.block_size,
             num_kv_heads,
-            hf_config.head_dim,
+            head_dim,
         )
         self.attn_score_cache = torch.zeros(
             (
