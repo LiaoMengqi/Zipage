@@ -385,10 +385,10 @@ def test_scheduler_preemption_prefers_lowest_priority_and_skips_higher():
     equal = Sequence([3], sp(2))
     current = Sequence([4], sp(2))
     sch.running = deque([low, high, equal])
-    assert sch._select_preemption_victim(current) == 0
+    assert sch._select_preemption_victim(current) == ("running", 0)
     low.require_compress = True
     # The high-priority request is never preempted for a lower/equal one.
-    assert sch._select_preemption_victim(current) == 2
+    assert sch._select_preemption_victim(current) == ("running", 2)
     high.priority = 0
     current.priority = -1
     # All remaining preemptible requests are higher priority than current.
@@ -396,6 +396,53 @@ def test_scheduler_preemption_prefers_lowest_priority_and_skips_higher():
     high.priority = 5
     equal.priority = 5
     assert sch._select_preemption_victim(current) is None
+
+
+def test_scheduler_reclaims_partial_prefill_when_no_page_is_free():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=3,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=8)
+    a = Sequence([1, 2, 3], sp)
+    b = Sequence(list(range(12)), sp)
+    sch.add(a)
+    sch.add(b)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and set(batch) == {a, b}
+    for seq in batch:
+        seq.prefill_pos += seq.prefill_chunk_len
+        seq.kv_len += seq.prefill_chunk_len
+        seq.num_cached_tokens = seq.kv_len
+    sch.postprocess(batch, [None] * len(batch))
+    assert not sch.block_manager.free_block_ids
+    assert a.kv_len == 3 and b.kv_len == 8
+
+    # Decode A fills its first page; B is a waiting partial prefill holding
+    # the other two pages and neither request has reached compression.
+    batch, is_prefill = sch.schedule()
+    assert not is_prefill and batch == [a]
+    a.kv_len += 1
+    a.prefill_pos = len(a)
+    sch.postprocess(batch, [123])
+    assert a.kv_len == 4
+
+    # The old scheduler returned an empty batch forever here.  B must now be
+    # treated as a preemption victim so A can obtain a fresh page.
+    batch, is_prefill = sch.schedule()
+    assert batch and not is_prefill and a in batch
+    assert sch.preempt_count == 1
+    assert b in sch.waiting and not b.block_table and b.kv_len == 0
 
 
 def test_scheduler_preempts_running_for_higher_priority_waiting():

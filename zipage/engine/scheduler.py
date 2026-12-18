@@ -89,6 +89,15 @@ class Scheduler:
     def _preempt_for_priority_waiting(self, active_count: int) -> int:
         return self.policy.preempt_for_priority_waiting(active_count)
 
+    def _reclaim_partial_prefill(self) -> bool:
+        idx = self.policy.select_waiting_partial_victim()
+        if idx is None:
+            return False
+        seq = self.waiting[idx]
+        del self.waiting[idx]
+        self.preempt(seq)
+        return True
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         self.last_mixed_decode_count = 0
         # prefill (chunked)
@@ -222,14 +231,19 @@ class Scheduler:
         # decode
         running_seqs = []
         decoding_and_compressing_seqs = []
+        preempted_current = False
         while self.running and len(decoding_and_compressing_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
             rejoining_seqs = []
             while not self.block_manager.can_append_or_compress(seq):
                 victim_idx = self._select_preemption_victim(seq)
                 if victim_idx is not None:
-                    victim = self.running[victim_idx]
-                    del self.running[victim_idx]
+                    source, victim_idx = victim_idx
+                    queue = (
+                        self.running if source == "running" else self.waiting
+                    )
+                    victim = queue[victim_idx]
+                    del queue[victim_idx]
                     self.preempt(victim)
                 elif any(s.require_compress for s in self.running):
                     for idx in range(len(self.running) - 1, -1, -1):
@@ -237,10 +251,16 @@ class Scheduler:
                             rejoining_seqs.append(self.running[idx])
                             del self.running[idx]
                             break
-                else:
-                    # No other sequence available to preempt; suspend for
-                    # this step (a pending compression may free memory).
+                elif any(s.require_compress for s in self.waiting):
+                    # A pending compression owns pages needed by this decode.
                     running_seqs.append(seq)
+                    break
+                else:
+                    # No priority-eligible victim exists.  Reclaim the current
+                    # request's own pages rather than spinning forever; it is
+                    # requeued and can prefill again once memory is free.
+                    self.preempt(seq)
+                    preempted_current = True
                     break
             else:
                 self.block_manager.may_append(seq)
@@ -259,6 +279,16 @@ class Scheduler:
                 decoding_and_compressing_seqs.append(seq)
             self.running.extend(reversed(rejoining_seqs))
         self.running.extendleft(reversed(running_seqs))
+        if (
+            not decoding_and_compressing_seqs
+            and not preempted_current
+            and not self.is_finished()
+            and not any(s.require_compress for s in self.running)
+            and not any(s.require_compress for s in self.waiting)
+        ):
+            # Last-resort progress guarantee when every page is held by
+            # partial prefills and no decode could run.
+            self._reclaim_partial_prefill()
         return decoding_and_compressing_seqs, False
 
     def _append_mixed_decode_seqs(

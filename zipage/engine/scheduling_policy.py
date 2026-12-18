@@ -92,12 +92,24 @@ class SchedulingPolicy:
         return reserve
 
     def select_preemption_victim(self, current):
-        """Pick the lowest-priority (then youngest) preemptible running seq."""
+        """Pick the lowest-priority preemptible running or partial prefill."""
         scheduler = self.scheduler
         current_priority = self.priority(current)
-        best_idx = None
+        best = None
         best_key = None
-        for idx, candidate in enumerate(scheduler.running):
+        order = 0
+        candidates = [
+            ("running", idx, seq) for idx, seq in enumerate(scheduler.running)
+        ]
+        # Waiting partial prefills own physical pages too.  They must be
+        # valid preemption candidates or a decode page request can deadlock
+        # when every free page is held by an unfinished prefill.
+        candidates += [
+            ("waiting", idx, seq)
+            for idx, seq in enumerate(scheduler.waiting)
+            if seq.block_table
+        ]
+        for source, idx, candidate in candidates:
             if candidate.require_compress:
                 continue
             priority = self.priority(candidate)
@@ -109,11 +121,26 @@ class SchedulingPolicy:
                 >= scheduler.max_preemptions_per_request
             ):
                 continue
-            key = (priority, -idx)
+            key = (priority, -order)
             if best_key is None or key < best_key:
                 best_key = key
-                best_idx = idx
-        return best_idx
+                best = (source, idx)
+            order += 1
+        return best
+
+    def select_waiting_partial_victim(self):
+        """Lowest-priority waiting request that owns pages (deadlock fallback)."""
+        scheduler = self.scheduler
+        best = None
+        best_key = None
+        for idx, seq in enumerate(scheduler.waiting):
+            if not seq.block_table or seq.require_compress:
+                continue
+            key = (self.priority(seq), -idx)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = idx
+        return best
 
     def preempt_for_priority_waiting(self, active_count: int) -> int:
         """Admit higher-priority waiting work by evicting lower-priority running."""
