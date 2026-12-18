@@ -385,7 +385,15 @@ class LLMEngine:
     def abort(self, request_id: str, reason: str = "abort") -> bool:
         with self._condition:
             handle = self._request_handles.get(request_id)
+        if handle is None:
+            return False
+        return self.abort_handle(handle, reason)
+
+    def abort_handle(self, handle: RequestHandle, reason: str = "abort") -> bool:
+        with self._condition:
             if handle is None or handle.finished:
+                return False
+            if self._request_handles.get(handle.request_id) is not handle:
                 return False
             self._pending_commands.append(("abort", handle, reason))
             self._condition.notify_all()
@@ -638,6 +646,8 @@ class LLMEngine:
             seq = handle.seq
             # Do not free KV blocks while a background compression may use them.
             self._wait_compress_future()
+            if handle.finished or seq.is_finished:
+                continue
             evicted_session = None
             if seq.session_id is not None:
                 evicted_session = self._detach_session_if_current(seq)

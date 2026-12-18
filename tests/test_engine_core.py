@@ -1,4 +1,5 @@
 import math
+import queue
 from types import SimpleNamespace
 
 import pytest
@@ -292,8 +293,8 @@ def test_request_handle_stream_and_abort():
         def __init__(self):
             self.aborted = []
 
-        def abort(self, request_id, reason="abort"):
-            self.aborted.append((request_id, reason))
+        def abort_handle(self, handle, reason="abort"):
+            self.aborted.append((handle.request_id, reason))
             return True
 
     engine = FakeEngine()
@@ -304,8 +305,60 @@ def test_request_handle_stream_and_abort():
     assert [e.token_ids for e in events] == [[1], [2]]
     assert events[-1].finished and events[-1].finish_reason == "length"
     assert handle.finished and handle.finish_reason == "length"
-    assert handle.abort("test_reason")
-    assert engine.aborted == [("req", "test_reason")]
+    assert handle.abort("test_reason") is False
+    assert engine.aborted == []
+    active = RequestHandle("req2", seq=object(), engine=engine)
+    assert active.abort("test_reason")
+    assert engine.aborted == [("req2", "test_reason")]
+
+
+def test_request_handle_terminal_event_is_committed_once():
+    handle = RequestHandle("r", seq=object())
+    assert handle.put(
+        StreamEvent(
+            "r", finished=True, finish_reason="error", error="compression failed"
+        )
+    )
+    assert handle.put(
+        StreamEvent("r", finished=True, finish_reason="abort")
+    ) is False
+    event = handle.get(timeout=0.1)
+    assert event.finish_reason == "error"
+    assert handle.finish_reason == "error"
+    assert handle.error == "compression failed"
+    assert handle.engine is None
+    with pytest.raises(queue.Empty):
+        handle.get(timeout=0.01)
+
+
+def test_request_handle_backpressure_cancels_without_blocking():
+    class FakeEngine:
+        def __init__(self):
+            self.aborts = []
+
+        def abort_handle(self, handle, reason="abort"):
+            self.aborts.append((handle.request_id, reason))
+            return True
+
+    engine = FakeEngine()
+    handle = RequestHandle(
+        "r",
+        seq=object(),
+        engine=engine,
+        max_pending_events=2,
+        max_pending_tokens=100,
+    )
+    assert handle.put(StreamEvent("r", [1]))
+    assert handle.put(StreamEvent("r", [2]))
+    assert handle.put(StreamEvent("r", [3])) is False
+    assert engine.aborts == [("r", "backpressure")]
+    assert handle.put(StreamEvent("r", [4])) is False
+    assert handle.put(
+        StreamEvent("r", finished=True, finish_reason="backpressure")
+    )
+    events = list(handle)
+    assert [e.token_ids for e in events] == [[1], [2], []]
+    assert events[-1].finish_reason == "backpressure"
 
 
 def test_round_robin_chunked_prefill_batches_concurrent_prompts():

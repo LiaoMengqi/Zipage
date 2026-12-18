@@ -168,6 +168,55 @@ def test_online_add_abort_and_session_commands(bare_engine):
     assert eng.scheduler.is_finished()
 
 
+def test_finished_handle_cannot_abort_recreated_request(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    old = eng.add_request([1], sp, request_id="same")
+    eng._apply_pending_commands()
+    assert eng.abort("same")
+    eng._apply_pending_commands()
+    old_event = old.get(timeout=0.1)
+    assert old_event.finished and old.engine is None
+
+    new = eng.add_request([2], sp, request_id="same")
+    eng._apply_pending_commands()
+    assert old.abort() is False
+    eng._apply_pending_commands()
+    assert not new.finished
+    assert new.seq in eng.scheduler.waiting
+
+
+def test_abort_after_compression_failure_has_single_terminal_event(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    handle = eng.add_request([1], sp, request_id="r")
+    eng._apply_pending_commands()
+    assert eng.abort("r")
+
+    def fail_compression():
+        handle.seq.status = SequenceStatus.FINISHED
+        handle.seq.finish_reason = "error"
+        handle.put(
+            StreamEvent(
+                request_id="r",
+                token_ids=[],
+                finished=True,
+                finish_reason="error",
+                error="compression failed: test",
+            )
+        )
+
+    eng._wait_compress_future = fail_compression
+    eng._apply_pending_commands()
+    event = handle.get(timeout=0.1)
+    assert event.finished and event.finish_reason == "error"
+    assert event.error == "compression failed: test"
+    with pytest.raises(Exception):
+        handle.get(timeout=0.01)
+    assert handle.finish_reason == "error"
+    assert handle.error == "compression failed: test"
+
+
 def test_add_turn_command_does_not_cross_session_recreation(bare_engine):
     eng = bare_engine
     sp = SamplingParams(temperature=1.0, max_tokens=4)
