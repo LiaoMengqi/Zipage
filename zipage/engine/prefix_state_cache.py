@@ -18,6 +18,15 @@ class PrefixStateCoordinator:
         if self.record_event is not None:
             self.record_event(name)
 
+    def _snapshot_budget(self, seq):
+        max_pages_for = getattr(self.block_manager, "max_pages_for", None)
+        if max_pages_for is None:
+            return None
+        try:
+            return int(max_pages_for(seq))
+        except Exception:
+            return None
+
     def enabled(self) -> bool:
         config = getattr(self.model_runner, "config", None)
         if config is None or not getattr(config, "enable_prefix_cache", False):
@@ -41,7 +50,11 @@ class PrefixStateCoordinator:
             common = 0
         try:
             lookup = getattr(self.model_runner, "lookup_state_prefix", None)
-            cached = lookup(chain) if lookup is not None else None
+            cached = (
+                lookup(chain, self._snapshot_budget(seq))
+                if lookup is not None
+                else None
+            )
             if cached is not None:
                 common = max(common, int(cached.get("prefix_len", 0) or 0))
         except Exception:
@@ -87,7 +100,9 @@ class PrefixStateCoordinator:
         n_blocks = prefix_len // self.block_prefix_index.block_size
         if n_blocks <= 0:
             return False
-        entry = self.model_runner.lookup_state_prefix(list(hashes[:n_blocks]))
+        entry = self.model_runner.lookup_state_prefix(
+            list(hashes[:n_blocks]), self._snapshot_budget(seq)
+        )
         if entry is None:
             self._record("prefix_cache_misses")
             return False
@@ -137,6 +152,9 @@ class PrefixStateCoordinator:
                 key = self.block_prefix_index.hash_prefix(
                     seq.token_ids, prefix_len
                 )
+            budget = self._snapshot_budget(seq)
+            if budget is not None:
+                key = (key, budget)
             if (
                 seq.prefill_pos == prefix_len
                 and self.model_runner.capture_state_prefix(

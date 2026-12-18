@@ -814,14 +814,16 @@ class ModelRunner:
         with self._state_prefix_lock:
             self._prefix_cache_epoch += 1
             self._state_prefix_pending.clear()
-        self.memory_manager.clear_cpu()
+            # Keep epoch invalidation and the CPU cache clear atomic with
+            # respect to the snapshot writer's check-and-put section.
+            self.memory_manager.clear_cpu()
         self.time_record = defaultdict(int)
         torch.cuda.synchronize()
 
     # ------------------------------------------------------------------
     # Block-hash prefix state snapshot cache
     # ------------------------------------------------------------------
-    def lookup_state_prefix(self, block_hashes):
+    def lookup_state_prefix(self, block_hashes, budget=None):
         """Return the longest cached snapshot matching a block-hash chain.
 
         ``block_hashes`` contains the chain hashes of full blocks in logical
@@ -829,7 +831,12 @@ class ModelRunner:
         block-aligned prefix without re-hashing prompt tokens or scanning
         unrelated cache entries.
         """
-        for key in reversed(list(block_hashes)):
+        for block_hash in reversed(list(block_hashes)):
+            key = (
+                (block_hash, int(budget))
+                if budget is not None
+                else block_hash
+            )
             entry = self.memory_manager.get(key)
             if entry is not None:
                 return entry
@@ -870,22 +877,49 @@ class ModelRunner:
                     seq.token_ids[start : start + self.block_size]
                 )
                 key = BlockManager.compute_hash(block, key)
+            # Direct callers get the same budget-qualified key as the
+            # coordinator so snapshots never cross dynamic-budget regimes.
+            key = (key, int(self.max_pages_for(seq)))
         with self._state_prefix_lock:
             if self.memory_manager.contains(key) or key in self._state_prefix_pending:
                 return True
             self._state_prefix_pending.add(key)
+            epoch = self._prefix_cache_epoch
         n_pages = (int(seq.kv_len) + self.block_size - 1) // self.block_size
         if n_pages <= 0 or n_pages > len(seq.block_table):
             with self._state_prefix_lock:
-                self._state_prefix_pending.discard(key)
+                if epoch == self._prefix_cache_epoch:
+                    self._state_prefix_pending.discard(key)
             return False
         pages = list(seq.block_table[:n_pages])
         score_table = getattr(seq, "score_block_table", None)
         if not score_table:
             score_table = seq.block_table
         score_pages = list(score_table[:n_pages])
-        staging_bytes = 0
+        def page_bytes(tensor, count):
+            return (
+                int(tensor.shape[0])
+                * int(count)
+                * math.prod(int(v) for v in tensor.shape[2:])
+                * int(tensor.element_size())
+            )
+
+        staging_bytes = (
+            page_bytes(self.kv_cache[0], n_pages)
+            + page_bytes(self.kv_cache[1], n_pages)
+            + page_bytes(self.attn_score_cache, n_pages)
+        )
+        if self.score_cache is not None:
+            staging_bytes += page_bytes(self.score_cache, n_pages)
+        reserved_bytes = 0
         try:
+            # Reserve before any advanced-indexing clone allocates staging
+            # tensors; a failed reservation owns no GPU memory.
+            if not self.memory_manager.reserve_gpu(staging_bytes):
+                raise RuntimeError(
+                    "GPU transient budget exhausted for prefix snapshot"
+                )
+            reserved_bytes = staging_bytes
             torch.cuda.synchronize()
             k = self.kv_cache[0][:, pages].detach()
             v = self.kv_cache[1][:, pages].detach()
@@ -893,16 +927,6 @@ class ModelRunner:
             global_scores = None
             if self.score_cache is not None:
                 global_scores = self.score_cache[:, score_pages].detach()
-            staging_bytes = (
-                tensor_nbytes(k)
-                + tensor_nbytes(v)
-                + tensor_nbytes(scores)
-                + tensor_nbytes(global_scores)
-            )
-            if not self.memory_manager.reserve_gpu(staging_bytes):
-                raise RuntimeError(
-                    "GPU transient budget exhausted for prefix snapshot"
-                )
             gdn = {}
             for module in self._gdn_state_modules():
                 snap = module.snapshot_gdn_state(seq.request_id)
@@ -924,20 +948,20 @@ class ModelRunner:
                 "gdn": gdn,
                 "mtp": mtp,
             }
-            epoch = self._prefix_cache_epoch
             thread = threading.Thread(
                 target=self._finish_state_prefix_capture,
-                args=(key, entry, staging_bytes, epoch),
+                args=(key, entry, reserved_bytes, epoch),
                 name="zipage-prefix-cache",
                 daemon=True,
             )
             thread.start()
             return True
         except Exception as exc:
-            if staging_bytes:
-                self.memory_manager.release_gpu(staging_bytes)
+            if reserved_bytes:
+                self.memory_manager.release_gpu(reserved_bytes)
             with self._state_prefix_lock:
-                self._state_prefix_pending.discard(key)
+                if epoch == self._prefix_cache_epoch:
+                    self._state_prefix_pending.discard(key)
             print(
                 f"[zipage] state prefix cache capture failed: {exc}",
                 flush=True,
@@ -953,10 +977,17 @@ class ModelRunner:
                 value = entry.get(name)
                 if value is not None:
                     entry[name] = value.to("cpu", copy=True)
-            if epoch != self._prefix_cache_epoch:
-                return
             nbytes = tensor_nbytes(entry)
-            if not self.memory_manager.put(key, entry, nbytes):
+            accepted = False
+            with self._state_prefix_lock:
+                # Check and publish under the same lock as reset_state(), so
+                # an old-epoch entry can never be inserted after cache clear.
+                if epoch == self._prefix_cache_epoch:
+                    accepted = self.memory_manager.put(key, entry, nbytes)
+                    rejected = not accepted and epoch == self._prefix_cache_epoch
+                else:
+                    rejected = False
+            if rejected:
                 print(
                     "[zipage] state prefix cache entry rejected: "
                     f"{nbytes / 2**20:.1f} MiB exceeds CPU budget",
@@ -971,7 +1002,8 @@ class ModelRunner:
             if staging_bytes:
                 self.memory_manager.release_gpu(staging_bytes)
             with self._state_prefix_lock:
-                self._state_prefix_pending.discard(key)
+                if epoch == self._prefix_cache_epoch:
+                    self._state_prefix_pending.discard(key)
 
     @torch.inference_mode()
     def restore_state_prefix(self, seq, entry) -> bool:

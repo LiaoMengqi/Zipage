@@ -119,7 +119,7 @@ def test_state_restore_sets_compressed_before_block_allocation():
             enable_prefix_cache=True,
             enable_compressed_prefix_cache=True,
         ),
-        lookup_state_prefix=lambda hashes: entry,
+        lookup_state_prefix=lambda hashes, budget=None: entry,
         restore_state_prefix=lambda seq, e: calls.append(("restore", seq.compressed)) or True,
     )
     engine._block_prefix_index = BlockPrefixIndex(
@@ -543,6 +543,116 @@ def test_prefix_restore_hook_runs_only_for_admitted_request():
     # not been restored and no GPU pages were reserved for it.
     assert admitted == [first]
     assert second in sch.waiting and not second.block_table
+
+
+def test_snapshot_reservation_failure_does_not_release_other_budget():
+    import math
+    import threading
+    import torch
+    from zipage.engine.model_runner import ModelRunner
+
+    class FakeMM:
+        def __init__(self):
+            self.reserved = []
+            self.released = []
+            self.puts = []
+
+        def contains(self, key):
+            return False
+
+        def reserve_gpu(self, nbytes):
+            self.reserved.append(nbytes)
+            return False
+
+        def release_gpu(self, nbytes):
+            self.released.append(nbytes)
+
+        def put(self, key, entry, nbytes):
+            self.puts.append((key, nbytes))
+            return True
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.is_hybrid = True
+    runner.block_size = 4
+    runner.memory_manager = FakeMM()
+    runner.kv_cache = torch.zeros(2, 2, 4, 4, 2, 3)
+    runner.attn_score_cache = torch.zeros(2, 8, 4, 2)
+    runner.score_cache = None
+    runner._state_prefix_lock = threading.Lock()
+    runner._prefix_cache_epoch = 0
+    runner._state_prefix_pending = set()
+    seq = Sequence(
+        list(range(8)), SamplingParams(temperature=1.0, max_tokens=4)
+    )
+    seq.kv_len = 8
+    seq.block_table = [0, 1]
+    seq.score_block_table = [0, 1]
+    assert not runner.capture_state_prefix(seq, 8, key=(123, 2))
+    assert len(runner.memory_manager.reserved) == 1
+    assert runner.memory_manager.released == []
+
+    def page_bytes(tensor, count):
+        return (
+            tensor.shape[0]
+            * count
+            * math.prod(tensor.shape[2:])
+            * tensor.element_size()
+        )
+
+    expected = (
+        page_bytes(runner.kv_cache[0], 2)
+        + page_bytes(runner.kv_cache[1], 2)
+        + page_bytes(runner.attn_score_cache, 2)
+    )
+    assert runner.memory_manager.reserved == [expected]
+    assert runner._state_prefix_pending == set()
+
+
+def test_old_snapshot_epoch_does_not_publish_or_discard_new_pending():
+    import threading
+    from zipage.engine.model_runner import ModelRunner
+
+    class FakeMM:
+        def __init__(self):
+            self.puts = []
+            self.released = []
+
+        def put(self, key, entry, nbytes):
+            self.puts.append((key, nbytes))
+            return True
+
+        def release_gpu(self, nbytes):
+            self.released.append(nbytes)
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._state_prefix_lock = threading.Lock()
+    runner._prefix_cache_epoch = 1
+    runner._state_prefix_pending = {("old", 2)}
+    runner.memory_manager = FakeMM()
+    runner._finish_state_prefix_capture(
+        ("old", 2), {}, staging_bytes=30, epoch=0
+    )
+    assert runner.memory_manager.puts == []
+    assert runner.memory_manager.released == [30]
+    # The same key may already be a new-epoch pending task; the old worker
+    # must not remove it.
+    assert ("old", 2) in runner._state_prefix_pending
+
+
+def test_state_prefix_lookup_is_budget_qualified():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.memory_manager = MemoryManager(
+        cpu_budget_bytes=1024 * 1024, gpu_transient_budget_bytes=0
+    )
+    entry2 = {"prefix_len": 4, "budget": 2}
+    entry4 = {"prefix_len": 4, "budget": 4}
+    assert runner.memory_manager.put((123, 2), entry2, 0)
+    assert runner.memory_manager.put((123, 4), entry4, 0)
+    assert runner.lookup_state_prefix([123], 2) is entry2
+    assert runner.lookup_state_prefix([123], 4) is entry4
+    assert runner.lookup_state_prefix([123], 3) is None
 
 
 def test_reused_page_cannot_match_stale_parent_hash():
