@@ -143,6 +143,38 @@ class Scheduler:
                 best_idx = idx
         return best_idx
 
+    def _preempt_for_priority_waiting(self, active_count: int) -> int:
+        """Admit higher-priority waiting work by evicting lower-priority running."""
+        while active_count >= self.max_num_seqs:
+            candidate = None
+            for seq in self.waiting:
+                if self._is_active_waiting(seq) or seq.require_compress:
+                    continue
+                if candidate is None or self._priority(seq) > self._priority(candidate):
+                    candidate = seq
+            if candidate is None:
+                break
+            candidate_priority = self._priority(candidate)
+            victim_idx = None
+            victim_key = None
+            for idx, seq in enumerate(self.running):
+                if seq.require_compress:
+                    continue
+                priority = self._priority(seq)
+                if priority >= candidate_priority:
+                    continue
+                key = (priority, -idx)
+                if victim_key is None or key < victim_key:
+                    victim_key = key
+                    victim_idx = idx
+            if victim_idx is None:
+                break
+            victim = self.running[victim_idx]
+            del self.running[victim_idx]
+            self.preempt(victim)
+            active_count -= 1
+        return active_count
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         self.last_mixed_decode_count = 0
         # prefill (chunked)
@@ -163,6 +195,8 @@ class Scheduler:
             for seq in self.waiting
             if seq.block_table or seq.prefill_pos > 0 or seq.kv_len > 0
         )
+        if allow_prefill and active_count >= self.max_num_seqs:
+            active_count = self._preempt_for_priority_waiting(active_count)
         while allow_prefill and self.waiting and len(prefilling_seqs) < self.max_num_seqs:
             picked = self._pick_waiting_for_prefill(
                 scheduled_ids, active_count

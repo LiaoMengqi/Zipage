@@ -343,6 +343,39 @@ def test_scheduler_preemption_prefers_lowest_priority_and_skips_higher():
     assert sch._select_preemption_victim(current) is None
 
 
+def test_scheduler_preempts_running_for_higher_priority_waiting():
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+    )
+    sch = Scheduler(cfg)
+    sp0 = SamplingParams(temperature=1.0, max_tokens=8, priority=0)
+    sp5 = SamplingParams(temperature=1.0, max_tokens=8, priority=5)
+    low = Sequence(list(range(8)), sp0)
+    assert sch.block_manager.ensure_prefill_blocks(low, 4)
+    low.prefill_pos = 4
+    low.kv_len = 4
+    low.status = SequenceStatus.RUNNING
+    sch.running.append(low)
+    high = Sequence([100, 101, 102, 103], sp5)
+    sch.add(high)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and high in batch
+    assert low in sch.waiting
+    assert sch.preempt_count == 1
+    assert low.preemptions == 1
+
+
 def test_engine_scheduler_limit_reserves_replay_slots_for_idle_sessions():
     eng = LLMEngine.__new__(LLMEngine)
     eng._base_scheduler_max_num_seqs = 8
