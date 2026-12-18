@@ -10,7 +10,7 @@ draft tokens for speculative decoding without loading a separate draft model.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 import glob
 from itertools import zip_longest
@@ -215,6 +215,7 @@ class MtpRunner:
         self._dyn_sig = None
         self._inv_dirty = True
         self._static_id_set: set[int] = set()
+        self._dyn_window_cache: dict[int, dict] = {}
         if self.candidate_mode:
             static_ids = self._build_static_candidate_ids(
                 self.base_prefix,
@@ -551,7 +552,10 @@ class MtpRunner:
         return state
 
     def free_requests(self, request_ids):
+        window_cache = getattr(self, "_dyn_window_cache", None)
         for rid in request_ids:
+            if window_cache is not None:
+                window_cache.pop(rid, None)
             state = self.states.pop(rid, None)
             if state is None:
                 continue
@@ -569,6 +573,9 @@ class MtpRunner:
         self.used_pages.clear()
         self._state_tick = 0
         self._dyn_sig = None
+        cache = getattr(self, "_dyn_window_cache", None)
+        if cache is not None:
+            cache.clear()
         self._inv_dirty = True
 
     def snapshot_prefix_state(self, request_id: int):
@@ -1166,6 +1173,58 @@ class MtpRunner:
                 state.ctx_len = new_ctx
                 state.last_hidden.copy_(hidden_row.to(self.dtype))
 
+    def _get_request_dynamic_window(self, seq, window: int):
+        cache = getattr(self, "_dyn_window_cache", None)
+        if cache is None:
+            cache = {}
+            self._dyn_window_cache = cache
+        rid = getattr(seq, "request_id", id(seq))
+        tokens = seq.token_ids
+        entry = cache.get(rid)
+        if (
+            entry is None
+            or entry["last_len"] > len(tokens)
+            or entry["limit"] != window
+        ):
+            entry = {
+                "last_len": 0,
+                "limit": window,
+                "window": deque(),
+                "counts": Counter(),
+                "recent": OrderedDict(),
+            }
+            cache[rid] = entry
+            start = max(0, len(tokens) - window)
+        else:
+            start = entry["last_len"]
+        new_tokens = tokens[start:]
+        entry["last_len"] = len(tokens)
+        if not new_tokens:
+            return entry["recent"]
+        window_tokens = entry["window"]
+        counts = entry["counts"]
+        recent = entry["recent"]
+        static_ids = self._static_id_set
+        for raw in new_tokens:
+            token = int(raw)
+            if len(window_tokens) >= window:
+                old = window_tokens.popleft()
+                if old not in static_ids:
+                    remaining = counts.get(old, 0) - 1
+                    if remaining > 0:
+                        counts[old] = remaining
+                    else:
+                        counts.pop(old, None)
+                        recent.pop(old, None)
+            window_tokens.append(token)
+            if token not in static_ids:
+                counts[token] = counts.get(token, 0) + 1
+                if token in recent:
+                    recent.move_to_end(token)
+                else:
+                    recent[token] = None
+        return recent
+
     def _update_draft_candidates(self, seqs, need_inverse: bool):
         if not self.candidate_mode:
             return
@@ -1179,9 +1238,8 @@ class MtpRunner:
         dyn = []
         streams = []
         for seq in seqs:
-            toks = seq.token_ids
-            start = max(0, len(toks) - window)
-            streams.append(reversed(toks[start:]))
+            recent = self._get_request_dynamic_window(seq, window)
+            streams.append(reversed(recent))
         for group in zip_longest(*streams, fillvalue=None):
             for raw_token in group:
                 if raw_token is None:

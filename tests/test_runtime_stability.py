@@ -1655,3 +1655,41 @@ def test_mtp_static_candidates_do_not_use_hardcoded_vocab_limit():
     assert len(ids) == 249000
     assert ids[-1] == 248999
     assert len(set(ids)) == 249000
+
+
+def test_mtp_dynamic_candidate_scan_only_reads_new_tokens():
+    from zipage.engine.spec_mtp import MtpRunner
+
+    class CountingList(list):
+        def __init__(self, values):
+            super().__init__(values)
+            self.slice_starts = []
+
+        def __getitem__(self, item):
+            if isinstance(item, slice):
+                self.slice_starts.append(item.start)
+            return super().__getitem__(item)
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.candidate_mode = True
+    runner.draft_vocab_size = 6
+    runner.base_prefix = 0
+    runner.dyn_capacity = 6
+    runner.target_config = SimpleNamespace(speculative_draft_window=4)
+    runner.vocab_size = 100
+    runner._static_id_set = {0, 1, 2}
+    runner._dyn_sig = None
+    runner._host_dyn = torch.zeros(6, dtype=torch.int64)
+    runner._draft_id_map = torch.zeros(6, dtype=torch.int64)
+    runner._inv_dirty = False
+    tokens = CountingList(range(10, 20))
+    seq = SimpleNamespace(request_id=7, token_ids=tokens)
+    runner._update_draft_candidates([seq], False)
+    assert tokens.slice_starts[-1] == 6
+    assert runner._host_dyn.tolist()[:4] == [19, 18, 17, 16]
+    tokens.append(25)
+    runner._update_draft_candidates([seq], False)
+    assert tokens.slice_starts[-1] == 10
+    assert runner._host_dyn.tolist()[:4] == [25, 19, 18, 17]
+    runner._get_request_dynamic_window(seq, 4)
+    assert tokens.slice_starts[-1] == 11
