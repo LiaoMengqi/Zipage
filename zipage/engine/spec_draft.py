@@ -370,10 +370,11 @@ class DraftRunner:
         if not token_ids or k < 1:
             return None
         target_prefix_len = len(token_ids) - 1
-        self._sync_context(seq, target_prefix_len, k)
+        self._sync_context(seq, target_prefix_len, k + 1)
         if (
             self._processed_len != target_prefix_len
-            or self._draft_kv_len + k > self.max_pages * self.block_size
+            or self._draft_kv_len + k + 1
+            > self.max_pages * self.block_size
         ):
             return None
         prefix_kv = self._draft_kv_len
@@ -425,6 +426,8 @@ class DraftRunner:
         """Advance the draft context by one already-accepted token (no sync)."""
         if token_id is None:
             return
+        if self._draft_kv_len >= self.max_pages * self.block_size:
+            raise RuntimeError("Draft KV cache capacity exceeded")
         abs_pos = self._processed_len
         kv_pos = self._draft_kv_len
         if 1 in self._draft_graphs:

@@ -259,6 +259,10 @@ class Config:
             if self.speculative_tokens == 0:
                 self.speculative_tokens = 4
         assert 0 <= self.speculative_tokens <= 16
+        if self.speculative_tokens == 1:
+            raise ValueError(
+                "speculative_tokens must be 0 or between 2 and 16"
+            )
         assert 1 <= self.speculative_max_batch <= 8
         assert 0 <= self.speculative_draft_vocab
         assert 1 <= self.replayssm_buffer_len <= 64

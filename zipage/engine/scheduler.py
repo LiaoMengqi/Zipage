@@ -282,7 +282,7 @@ class Scheduler:
                     break
             else:
                 self.block_manager.may_append(seq)
-                if self.speculative_tokens > 0:
+                if self.speculative_tokens >= 2:
                     # Pre-allocate the active page(s) needed to verify the
                     # next speculative batch so page boundaries do not
                     # truncate speculation early.

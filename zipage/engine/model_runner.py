@@ -249,8 +249,7 @@ class ModelRunner:
                         flush=True,
                     )
                     self.draft_runner = None
-                    config.speculative_tokens = 0
-                    torch.cuda.empty_cache()
+                    self._disable_speculation()
             elif (
                 getattr(config, "use_mtp", True)
                 and hf_config.model_type in ("qwen3_5_text", "qwen3_5")
@@ -305,7 +304,7 @@ class ModelRunner:
                     f"(verify graph setup failed: {exc})",
                     flush=True,
                 )
-                config.speculative_tokens = 0
+                self._disable_speculation()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -346,6 +345,26 @@ class ModelRunner:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
         dist.destroy_process_group()
+
+    def _disable_speculation(self):
+        """Drop all speculative resources and switch speculation off."""
+        self.config.speculative_tokens = 0
+        self.draft_runner = None
+        self.mtp_runner = None
+        self._verify_graphs = {}
+        self._verify_vars = None
+        self._verify_buffers = None
+        self._verify_host = None
+        self._verify_slot_ids = None
+        self._slot_synced_rids = None
+        self._spec_ws = None
+        self._spec_surv = None
+        self._spec_last_k = 0
+        self._spec_steps = 0
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def run_loop(self):
         torch.cuda.set_device(self.rank)
@@ -2532,8 +2551,9 @@ class ModelRunner:
                     cand = tokens[pos + n : pos + n + k]
                     if len(cand) >= 2:
                         return list(cand)
-                    # try extending? no more known tokens after match
-                    break
+                    # This match is too short; keep looking for an earlier
+                    # occurrence with a complete candidate.
+                    continue
         return None
 
     @torch.inference_mode()

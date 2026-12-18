@@ -1374,3 +1374,79 @@ def test_score_block_bytes_accounts_for_global_score_cache():
         ModelRunner._score_block_bytes(32, 256, 8, True, dtype)
         == base + 32 * 256 * 8 * 2
     )
+
+
+def test_ngram_draft_continues_search_after_short_candidate():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    seq = Sequence(
+        [1, 2, 1, 1], SamplingParams(temperature=1.0, max_tokens=4)
+    )
+    assert runner._ngram_draft(seq, 2) == [2, 1]
+
+
+def test_draft_reserves_capacity_for_bonus_token():
+    from types import SimpleNamespace
+    from zipage.engine.spec_draft import DraftRunner
+
+    draft = DraftRunner.__new__(DraftRunner)
+    draft.max_pages = 2
+    draft.block_size = 4
+    draft.max_T = 4
+    draft._processed_len = 10
+    draft._draft_kv_len = 4
+    extras = []
+
+    def sync(seq, target_prefix_len, extra_tokens):
+        extras.append(extra_tokens)
+
+    draft._sync_context = sync
+    seq = SimpleNamespace(
+        request_id=1,
+        token_ids=list(range(11)),
+    )
+    assert draft.draft(seq, 4) is None
+    assert extras == [5]
+
+
+def test_draft_advance_one_rejects_kv_capacity_overflow():
+    from zipage.engine.spec_draft import DraftRunner
+
+    draft = DraftRunner.__new__(DraftRunner)
+    draft.max_pages = 2
+    draft.block_size = 4
+    draft._draft_kv_len = 8
+    with pytest.raises(RuntimeError, match="capacity exceeded"):
+        draft.advance_one(1)
+
+
+def test_disable_speculation_releases_verify_and_draft_resources():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.config = SimpleNamespace(speculative_tokens=4)
+    runner.draft_runner = object()
+    runner.mtp_runner = object()
+    runner._verify_graphs = {"g": object()}
+    runner._verify_vars = {"x": object()}
+    runner._verify_buffers = {"rec": object()}
+    runner._verify_host = {"x": object()}
+    runner._verify_slot_ids = [1]
+    runner._slot_synced_rids = [1]
+    runner._spec_ws = {"x": object()}
+    runner._spec_surv = object()
+    runner._spec_last_k = 3
+    runner._spec_steps = 2
+    runner._disable_speculation()
+    assert runner.config.speculative_tokens == 0
+    assert runner.draft_runner is None
+    assert runner.mtp_runner is None
+    assert runner._verify_graphs == {}
+    assert runner._verify_vars is None
+    assert runner._verify_buffers is None
+    assert runner._verify_host is None
+    assert runner._verify_slot_ids is None
+    assert runner._slot_synced_rids is None
+    assert runner._spec_ws is None
+    assert runner._spec_surv is None
