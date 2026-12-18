@@ -11,6 +11,7 @@ class Config:
     max_num_seqs: int = 512
     cache_aware_waiting: bool = True
     cache_aware_window: int = 8
+    enable_mixed_chunk: bool = False
     fp8_weights: bool = False
     max_concurrency:int = -1
     max_compress_blocks:int = 600

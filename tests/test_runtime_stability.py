@@ -431,6 +431,41 @@ def test_explicit_reset_restarts_dead_serve_thread():
     assert eng._serve_error is None
 
 
+def test_scheduler_mixes_running_decode_with_prefill_when_enabled():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        enable_hybrid_engine=True,
+        query_cache_len=2,
+        enable_mixed_chunk=True,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=8)
+    running = Sequence(list(range(8)), sp)
+    assert sch.block_manager.ensure_prefill_blocks(running, 4)
+    running.prefill_pos = 4
+    running.kv_len = 4
+    running.status = SequenceStatus.RUNNING
+    sch.running.append(running)
+    waiting = Sequence([100, 101, 102, 103], sp)
+    sch.add(waiting)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill
+    assert waiting in batch and running in batch
+    assert waiting.prefill_chunk_len == 4
+    assert running.prefill_chunk_len == 1
+    assert running._mixed_decode is True
+    assert sch.last_mixed_decode_count == 1
+
+
 def test_engine_reset_clears_requests_sessions_metrics_and_calls_callbacks():
     eng = LLMEngine.__new__(LLMEngine)
     eng._command_lock = threading.RLock()

@@ -40,6 +40,10 @@ class Scheduler:
             1, int(getattr(config, "cache_aware_window", 8) or 8)
         )
         self.preempt_count = 0
+        self.enable_mixed_chunk = bool(
+            getattr(config, "enable_mixed_chunk", False)
+        )
+        self.last_mixed_decode_count = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -140,6 +144,7 @@ class Scheduler:
         return best_idx
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        self.last_mixed_decode_count = 0
         # prefill (chunked)
         prefilling_seqs = []
         num_batched_tokens = 0
@@ -183,6 +188,17 @@ class Scheduler:
             decode_reserve = self._decode_page_reserve()
 
             budget = self.max_num_batched_tokens - num_batched_tokens
+            if self.enable_mixed_chunk and self.running:
+                prefilling_ids = {id(s) for s in prefilling_seqs}
+                running_decodes = sum(
+                    1
+                    for s in self.running
+                    if id(s) not in prefilling_ids
+                    and not s.require_compress
+                )
+                # Keep one token of budget per running decode for the mixed
+                # part of this batch, like a unified prefill/decode budget.
+                budget -= min(running_decodes, max(0, budget - 1))
             if budget <= 0:
                 break
 
@@ -240,6 +256,10 @@ class Scheduler:
             if is_new:
                 active_count += 1
         if prefilling_seqs:
+            if self.enable_mixed_chunk and self.running:
+                self._append_mixed_decode_seqs(
+                    prefilling_seqs, num_batched_tokens
+                )
             self._last_was_prefill = True
             return prefilling_seqs, True
         self._last_was_prefill = False
@@ -285,6 +305,35 @@ class Scheduler:
             self.running.extend(reversed(rejoining_seqs))
         self.running.extendleft(reversed(running_seqs))
         return decoding_and_compressing_seqs, False
+
+    def _append_mixed_decode_seqs(
+        self, prefilling_seqs: list[Sequence], num_batched_tokens: int
+    ) -> None:
+        remaining = self.max_num_batched_tokens - num_batched_tokens
+        slots = self.max_num_seqs - len(prefilling_seqs)
+        limit = min(max(0, remaining), max(0, slots))
+        if limit <= 0:
+            return
+        prefilling_ids = {id(s) for s in prefilling_seqs}
+        added = 0
+        for seq in list(self.running):
+            if added >= limit:
+                break
+            if id(seq) in prefilling_ids or seq.require_compress:
+                continue
+            if not self.block_manager.can_append_or_compress(seq):
+                continue
+            if seq.require_compress:
+                continue
+            self.block_manager.may_append(seq)
+            seq.prefill_chunk_len = 1
+            seq._mixed_decode = True
+            # A mixed decode runs through the prefill path as a 1-token query
+            # at the last sampled token.
+            seq.prefill_pos = len(seq) - 1
+            prefilling_seqs.append(seq)
+            added += 1
+        self.last_mixed_decode_count = added
 
     def preempt(self, seq: Sequence):
         assert seq.require_compress == False

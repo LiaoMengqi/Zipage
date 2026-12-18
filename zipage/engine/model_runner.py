@@ -1019,9 +1019,12 @@ class ModelRunner:
             chunk_len = seq.prefill_chunk_len
             if chunk_len <= 0:
                 chunk_len = len(seq) - seq.prefill_pos
-            seq._turn_prefill_tokens = int(
-                getattr(seq, "_turn_prefill_tokens", 0) or 0
-            ) + int(chunk_len)
+            if getattr(seq, "_mixed_decode", False):
+                seq._mixed_decode = False
+            else:
+                seq._turn_prefill_tokens = int(
+                    getattr(seq, "_turn_prefill_tokens", 0) or 0
+                ) + int(chunk_len)
             start_pos = seq.prefill_pos
             end_pos = start_pos + chunk_len
             kv_start = seq.kv_len

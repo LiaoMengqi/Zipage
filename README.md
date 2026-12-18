@@ -376,6 +376,15 @@ claude
   GPU staging buffers used while copying snapshots. `/stats.memory` and the
   Prometheus `zipage_cpu_offload_*` / `zipage_gpu_transient_bytes` metrics
   report usage, budgets, peaks, evictions and rejections.
+- `--enable-mixed-chunk`: opt-in mixed prefill/decode batches. Running decode
+  requests take one token from the prefill token budget and run as 1-token
+  queries in the same eager forward as chunked prefills; speculative decoding
+  still runs on decode-only steps. `/stats.timings` reports `mixed_steps` and
+  `mixed_tokens`.
+- OpenAI and Anthropic request bodies accept an optional integer `priority`
+  (higher is more urgent). The scheduler prefers higher priority, continues
+  active partial prefills and cache-friendly requests within equal priority,
+  and preempts lower-priority running requests before higher-priority ones.
 - For long agent prompts, `--min-pages 64 --max-num-batched-tokens 16384`
   avoids repeated 256-token prefill/compress cycles (measured 12.8k-token
   prompt TTFT 2.63s -> 1.78s), at the cost of a smaller max concurrency

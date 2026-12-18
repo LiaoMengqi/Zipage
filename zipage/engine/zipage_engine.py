@@ -892,6 +892,12 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         if not seqs:
             return [], 0
+        mixed_count = int(
+            getattr(self.scheduler, "last_mixed_decode_count", 0) or 0
+        )
+        if is_prefill and mixed_count:
+            self.time_record["mixed_steps"] += 1
+            self.time_record["mixed_tokens"] += mixed_count
         compress_seqs: list[Sequence] = []
         for seq in seqs:
             if seq.require_compress:
@@ -962,6 +968,12 @@ class LLMEngine:
             # A background compression may still be finishing.
             self._drain_compress_future(wait=True)
             return [], 0
+        mixed_count = int(
+            getattr(self.scheduler, "last_mixed_decode_count", 0) or 0
+        )
+        if is_prefill and mixed_count:
+            self.time_record["mixed_steps"] += 1
+            self.time_record["mixed_tokens"] += mixed_count
         compress_seqs: list[Sequence] = []
         run_seqs: list[Sequence] = []
         max_compress_blocks = 1
