@@ -435,6 +435,53 @@ def test_prepare_prefill_slot_and_score_row_mapping():
     reset_context()
 
 
+def test_prepare_prefill_mixed_decode_worker_uses_last_token():
+    from zipage.engine.model_runner import ModelRunner
+    from zipage.engine.sequence import Sequence
+    from zipage.utils.context import get_context, reset_context
+
+    runner = object.__new__(ModelRunner)
+    runner.block_size = 64
+    runner.is_hybrid = False
+    runner.score_window_tokens = 8
+
+    seq = Sequence(list(range(10)))
+    # This is what a prefilled TP worker receives after unpickling.
+    seq.token_ids = []
+    seq.prefilled = True
+    seq.last_token = 9
+    seq.block_table = [2]
+    seq.score_block_table = [4]
+    seq.prefill_pos = 9
+    seq.kv_len = 9
+    seq.prefill_chunk_len = 1
+    seq._mixed_decode = True
+    input_ids, positions = runner.prepare_prefill([seq])
+    assert input_ids.tolist() == [9]
+    assert positions.tolist() == [9]
+    ctx = get_context()
+    assert ctx.slot_mapping.tolist() == [2 * 64 + 9]
+    assert seq._mixed_decode is False
+    assert seq.prefill_pos == 10 and seq.kv_len == 10
+    reset_context()
+
+
+@pytest.mark.skipif(not cuda_available, reason="CUDA required")
+def test_prepare_score_block_tables_falls_back_before_padding():
+    from zipage.engine.model_runner import ModelRunner
+    from zipage.engine.sequence import Sequence
+
+    runner = object.__new__(ModelRunner)
+    a = Sequence([1, 2])
+    a.block_table = [1, 2]
+    a.score_block_table = []
+    b = Sequence([3, 4])
+    b.block_table = [5]
+    b.score_block_table = [9]
+    tables = runner.prepare_score_block_tables([a, b])
+    assert tables.tolist() == [[1, 2], [9, -1]]
+
+
 @pytest.mark.skipif(not cuda_available, reason="CUDA required")
 def test_fla_fused_gate_recurrent_matches_reference():
     import torch.nn.functional as F

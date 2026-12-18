@@ -129,38 +129,18 @@ class Sequence:
         self._turn_prefill_tokens = 0
 
     def __getstate__(self):
-        return (
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.kv_len,
-            self.prefill_pos,
-            self.prefill_chunk_len,
-            self.block_table,
-            self.block_hashes,
-            self.prefilled,
-            self.new_block_table,
-            self.compressed,
-            self.compress_pages,
-            self.last_token if self.prefilled else self.token_ids,
-        )
+        # Keep the full sequence contract (request_id, score slots, mixed
+        # decode flag, session/temperature state, ...) in sync automatically.
+        # A prefilled worker sequence cannot be re-prefilled from full tokens;
+        # mixed-decode uses last_token explicitly in ModelRunner.
+        state = self.__dict__.copy()
+        if self.prefilled:
+            state["token_ids"] = None
+        return state
 
     def __setstate__(self, state):
-        (
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.kv_len,
-            self.prefill_pos,
-            self.prefill_chunk_len,
-            self.block_table,
-            self.block_hashes,
-            self.prefilled,
-            self.new_block_table,
-            self.compressed,
-            self.compress_pages,
-        ) = state[:-1]
-        if self.prefilled:
-            self.last_token = state[-1]
-        else:
-            self.token_ids = state[-1]
+        self.__dict__.update(state)
+        if self.token_ids is None:
+            # Worker-side prefilled sequences intentionally omit the prompt
+            # token list to avoid shipping it over shared memory every step.
+            self.token_ids = []

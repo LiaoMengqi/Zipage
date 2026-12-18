@@ -1,4 +1,5 @@
 import concurrent.futures
+import pickle
 import threading
 from collections import defaultdict, deque
 from itertools import count
@@ -801,3 +802,40 @@ def test_failed_async_compression_clears_future_and_fails_sequence():
     assert events and events[0].finished and events[0].error
     assert "compression failed" in events[0].error
     assert not eng._seq_handles and not eng._request_handles
+
+
+def test_sequence_pickle_roundtrip_preserves_worker_fields():
+    seq = Sequence(
+        list(range(20)),
+        SamplingParams(temperature=0.3, max_tokens=17, priority=5),
+    )
+    seq.request_id = 777
+    seq.score_block_table = [101, 102]
+    seq._mixed_decode = True
+    seq.block_to_release = [9]
+    seq.require_compress = True
+    seq.compressed = True
+    seq.prefilled = True
+    seq.last_token = 99
+    seq.prefill_pos = 19
+    seq.kv_len = 18
+    seq.prefill_chunk_len = 1
+    seq.session_id = "session-x"
+
+    clone = pickle.loads(pickle.dumps(seq))
+    assert clone.request_id == 777
+    assert clone.score_block_table == [101, 102]
+    assert clone._mixed_decode is True
+    assert clone.block_to_release == [9]
+    assert clone.require_compress is True and clone.compressed is True
+    assert clone.session_id == "session-x"
+    assert clone.temperature == 0.3 and clone.max_tokens == 17
+    assert clone.priority == 5
+    assert clone.last_token == 99
+    assert clone.token_ids == []  # deliberately omitted for prefilled worker
+
+    fresh = Sequence(list(range(100)), SamplingParams(temperature=0.7))
+    fresh_clone = pickle.loads(pickle.dumps(fresh))
+    assert fresh_clone.request_id == fresh.request_id
+    assert fresh_clone.token_ids == fresh.token_ids
+    assert fresh_clone.score_block_table == []

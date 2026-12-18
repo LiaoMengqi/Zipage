@@ -1038,17 +1038,17 @@ class ModelRunner:
         return block_tables
 
     def prepare_score_block_tables(self, seqs: list[Sequence]):
-        max_len = max(
-            max(len(getattr(seq, "score_block_table", ())) for seq in seqs),
-            1,
-        )
-        score_tables = []
+        raw_tables = []
         for seq in seqs:
             table = getattr(seq, "score_block_table", None)
             if not table:
                 table = seq.block_table
-            rows = list(table) + [-1] * (max_len - len(table))
-            score_tables.append(rows)
+            raw_tables.append(list(table))
+        max_len = max((len(table) for table in raw_tables), default=0)
+        max_len = max(max_len, 1)
+        score_tables = [
+            table + [-1] * (max_len - len(table)) for table in raw_tables
+        ]
         return torch.tensor(
             score_tables, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
@@ -1074,7 +1074,8 @@ class ModelRunner:
             chunk_len = seq.prefill_chunk_len
             if chunk_len <= 0:
                 chunk_len = len(seq) - seq.prefill_pos
-            if getattr(seq, "_mixed_decode", False):
+            mixed_decode = bool(getattr(seq, "_mixed_decode", False))
+            if mixed_decode:
                 seq._mixed_decode = False
             else:
                 seq._turn_prefill_tokens = int(
@@ -1086,14 +1087,18 @@ class ModelRunner:
             seqlen_q = chunk_len
             seqlen_k = kv_start + chunk_len
 
-            input_ids.extend(seq.token_ids[start_pos:end_pos])
+            if mixed_decode:
+                query_tokens = [seq.last_token]
+            else:
+                query_tokens = seq.token_ids[start_pos:end_pos]
+            input_ids.extend(query_tokens)
             positions.extend(range(start_pos, end_pos))
             q_base = cu_seqlens_q[-1]
             if prefill_meta is not None:
                 prefill_meta.append(
                     {
                         "seq": seq,
-                        "tokens": list(seq.token_ids[start_pos:end_pos]),
+                        "tokens": list(query_tokens),
                         "start_pos": start_pos,
                         "row_start": q_base,
                         "row_len": seqlen_q,
