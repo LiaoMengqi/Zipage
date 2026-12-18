@@ -1289,3 +1289,65 @@ def test_preemption_queues_model_state_release_before_next_forward():
     eng._release_preempted_model_states()
     assert freed == [[seq.request_id]]
     assert sch.preempted_request_ids == []
+
+
+def test_replay_prefill_finish_keeps_shared_cursor_for_all_layers():
+    import torch
+    from zipage.models.qwen3_5 import (
+        Qwen3_5GatedDeltaNet,
+        ReplayStateManager,
+    )
+
+    manager = ReplayStateManager(max_active=1, max_spec_len=5, buffer_len=16)
+    rid = 42
+    manager.acquire(rid)
+    manager.commit(rid, 3)
+    slot = manager.slot(rid)
+    assert manager.write_pos[slot] == 3
+    new_state = torch.ones(2, 3, 4)
+    for _ in range(3):
+        layer = Qwen3_5GatedDeltaNet.__new__(Qwen3_5GatedDeltaNet)
+        layer.replayssm_enabled = True
+        layer._replay_manager = manager
+        layer._replay_checkpoint = torch.zeros(
+            manager.total_slots, 2, 4, 3
+        )
+        layer._states = {}
+        layer._replay_prefill_finish(rid, new_state)
+        assert manager.write_pos[slot] == 3
+    manager.reset_cursor(rid)
+    assert manager.write_pos[slot] == 0
+
+
+def test_replay_snapshot_materializes_nonzero_cursor():
+    import torch
+    from zipage.models.qwen3_5 import (
+        Qwen3_5GatedDeltaNet,
+        ReplayStateManager,
+    )
+
+    manager = ReplayStateManager(max_active=1, max_spec_len=5, buffer_len=16)
+    rid = 7
+    manager.acquire(rid)
+    manager.commit(rid, 3)
+    slot = manager.slot(rid)
+    layer = Qwen3_5GatedDeltaNet.__new__(Qwen3_5GatedDeltaNet)
+    layer.replayssm_enabled = True
+    layer._replay_manager = manager
+    layer._states = {rid: {"conv": torch.zeros(4)}}
+    layer.num_v_heads = 2
+    layer.num_k_heads = 1
+    layer.head_k_dim = 3
+    layer.head_v_dim = 4
+    ring = manager.ring_len
+    slots = manager.total_slots
+    layer._replay_checkpoint = torch.zeros(slots, 2, 4, 3)
+    layer._replay_d = torch.ones(slots, 2, ring, 4)
+    layer._replay_k = torch.ones(slots, 1, ring, 3)
+    layer._replay_g = torch.zeros(slots, 2, ring)
+    snap = layer.snapshot_gdn_state(rid)
+    assert snap["write_pos"] == 0
+    assert snap["cache_base"] == 0
+    assert snap["is_flush"] == 0
+    expected = layer._replay_materialize(slot).transpose(-1, -2)
+    assert torch.allclose(snap["checkpoint"], expected)

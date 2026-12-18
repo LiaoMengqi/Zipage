@@ -458,7 +458,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self._replay_checkpoint[slot].copy_(
                 new_state.to(torch.float32).transpose(-1, -2)
             )
-            self._replay_manager.reset_cursor(rid)
+            # Cursor reset is model-wide (all GDN layers share one ring
+            # cursor) and happens in ModelRunner after the full forward.
         else:
             self._states[rid]["recurrent"].copy_(new_state)
 
@@ -518,13 +519,34 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             slot = mgr.rid_to_slot.get(request_id)
             if slot is None:
                 return None
+            write_pos = int(mgr.write_pos[slot])
+            cache_base = int(mgr.cache_base[slot])
+            is_flush = int(mgr.is_flush[slot])
+            if write_pos > 0:
+                # A raw checkpoint alone is insufficient when the shared ring
+                # cursor is nonzero.  Materialize the full state and store it
+                # as a normalized checkpoint with a zero cursor.
+                checkpoint = (
+                    self._replay_materialize(slot)
+                    .detach()
+                    .to("cpu", copy=True)
+                    .transpose(-1, -2)
+                    .contiguous()
+                )
+                write_pos = 0
+                cache_base = 0
+                is_flush = 0
+            else:
+                checkpoint = (
+                    self._replay_checkpoint[slot]
+                    .detach()
+                    .to("cpu", copy=True)
+                )
             snap.update(
-                checkpoint=self._replay_checkpoint[slot]
-                .detach()
-                .to("cpu", copy=True),
-                write_pos=int(mgr.write_pos[slot]),
-                cache_base=int(mgr.cache_base[slot]),
-                is_flush=int(mgr.is_flush[slot]),
+                checkpoint=checkpoint,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
             )
         else:
             rec = state.get("recurrent")

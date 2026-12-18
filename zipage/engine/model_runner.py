@@ -2013,9 +2013,16 @@ class ModelRunner:
                 else (None, None, None)
             )
             logits = self.run_model(input_ids, positions, is_prefill)
-            if not is_prefill and self._replay_manager is not None:
-                for seq in seqs:
-                    self._replay_manager.commit(seq.request_id, 1)
+            if self._replay_manager is not None:
+                if is_prefill:
+                    # All GDN layers share one ring cursor.  A layer-local
+                    # reset would hide the unmerged decode tail from later
+                    # layers, so reset only after the whole model forward.
+                    for seq in seqs:
+                        self._replay_manager.reset_cursor(seq.request_id)
+                else:
+                    for seq in seqs:
+                        self._replay_manager.commit(seq.request_id, 1)
             if self.rank == 0:
                 if is_prefill:
                     complete_indices = [
