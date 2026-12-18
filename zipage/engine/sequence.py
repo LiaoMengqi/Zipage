@@ -105,10 +105,10 @@ class Sequence:
         return self.token_ids[i * self.block_size : (i + 1) * self.block_size]
 
     def last_n_completion_tokens(self, n: int):
-        if n >= self.num_completion_tokens:
-            return self.token_ids[-n:]
-        else:
-            return self.token_ids[self.num_prompt_tokens :]
+        if n <= 0:
+            return []
+        start = max(self.num_prompt_tokens, self.num_tokens - n)
+        return self.token_ids[start:]
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)

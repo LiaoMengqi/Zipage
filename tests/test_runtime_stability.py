@@ -961,3 +961,69 @@ def test_spec_verify_score_rows_only_keep_latest_window(monkeypatch):
     # Last accepted token is logical slot 5 in block 1; the page-crossing
     # logical slot 3 from the old window must not be accumulated.
     assert captured == {"rows": [1, 2], "slots": [4, 5]}
+
+
+def test_sampling_params_rejects_nonpositive_max_tokens_and_allows_greedy():
+    with pytest.raises(ValueError, match="max_tokens"):
+        SamplingParams(max_tokens=0)
+    with pytest.raises(ValueError, match="max_tokens"):
+        SamplingParams(max_tokens=-1)
+    with pytest.raises(ValueError, match="temperature"):
+        SamplingParams(temperature=-0.1)
+    assert SamplingParams(temperature=0.0).temperature == 0.0
+
+
+def test_last_n_completion_tokens_is_a_bounded_completion_window():
+    seq = Sequence(
+        [1, 2, 3], SamplingParams(temperature=1.0, max_tokens=100)
+    )
+    assert seq.last_n_completion_tokens(4) == []
+    seq.append_token(100)
+    assert seq.last_n_completion_tokens(4) == [100]
+    for token in range(101, 137):
+        seq.append_token(token)
+    assert seq.last_n_completion_tokens(32) == seq.token_ids[-32:]
+    assert len(seq.last_n_completion_tokens(32)) == 32
+    assert seq.last_n_completion_tokens(0) == []
+
+
+def test_scheduler_stops_at_max_tokens_even_if_count_overshoots():
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_concurrency=4,
+        max_num_batched_tokens=8,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=2,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+    )
+    sch = Scheduler(cfg)
+    sp = SamplingParams(temperature=1.0, max_tokens=1)
+    seq = Sequence([1, 2, 3], sp)
+    seq.status = SequenceStatus.RUNNING
+    sch.running.append(seq)
+    sch.postprocess([seq], [100])
+    assert seq.is_finished and seq.finish_reason == "length"
+    assert seq.num_completion_tokens == 1
+
+    spec_seq = Sequence([1, 2, 3], sp)
+    sch.running.append(spec_seq)
+    sch.postprocess_spec(spec_seq, [101])
+    assert spec_seq.is_finished and spec_seq.finish_reason == "length"
+
+
+def test_sampler_mixed_temperature_keeps_greedy_row_exact():
+    from zipage.layers.sampler import Sampler
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    sampler = Sampler()
+    logits = torch.tensor(
+        [[0.0, 3.0, 2.0], [0.0, 3.0, 2.0]], device=device
+    )
+    temperatures = torch.tensor([0.0, 1.0], device=device)
+    out = sampler(logits, temperatures, None, greedy=False)
+    assert out[0].item() == 1

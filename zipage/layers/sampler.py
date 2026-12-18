@@ -40,6 +40,7 @@ class Sampler(nn.Module):
         temperatures: torch.Tensor,
         past_tokens: torch.Tensor = None,
         greedy: bool = False,
+        past_token_lengths: torch.Tensor = None,
     ):
         """
         logits: [batch, vocab_size]
@@ -48,7 +49,19 @@ class Sampler(nn.Module):
         """
         if past_tokens is not None and self.repetition_penalty_processor is not None:
             if past_tokens.numel() > 0:
-                logits = self.repetition_penalty_processor(past_tokens, logits)
+                if past_token_lengths is None:
+                    logits = self.repetition_penalty_processor(past_tokens, logits)
+                else:
+                    valid_rows = past_token_lengths > 0
+                    if bool(valid_rows.all()):
+                        logits = self.repetition_penalty_processor(
+                            past_tokens, logits
+                        )
+                    elif bool(valid_rows.any()):
+                        logits = logits.clone()
+                        logits[valid_rows] = self.repetition_penalty_processor(
+                            past_tokens[valid_rows], logits[valid_rows]
+                        )
         if greedy:
             return logits.argmax(dim=-1)
         if logits.is_cuda:
@@ -81,6 +94,12 @@ class Sampler(nn.Module):
                 part_val=part_val,
                 part_idx=part_idx,
             )
-        probs = self.calculate_probs(logits, temperatures)
+        temperatures_safe = temperatures.clamp_min(1e-8)
+        probs = self.calculate_probs(logits, temperatures_safe)
         sample_tokens = self.sample(probs)
+        greedy_rows = temperatures <= 1e-8
+        if bool(greedy_rows.any()):
+            sample_tokens = torch.where(
+                greedy_rows, logits.argmax(dim=-1), sample_tokens
+            )
         return sample_tokens

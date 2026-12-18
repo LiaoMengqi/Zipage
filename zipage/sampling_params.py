@@ -10,4 +10,7 @@ class SamplingParams:
     priority: int = 0  # higher value is more urgent
 
     def __post_init__(self):
-        assert self.temperature > 1e-10, "greedy sampling is not permitted"
+        if self.max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        if self.temperature < 0:
+            raise ValueError("temperature must be non-negative")

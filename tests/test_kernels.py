@@ -497,6 +497,53 @@ def test_window_mask_supports_non_power_of_two_window(window):
     assert torch.isfinite(out[..., :-window]).all()
 
 
+def test_prepare_sample_uses_valid_tokens_for_repetition_padding():
+    from types import SimpleNamespace
+    from zipage.engine.model_runner import ModelRunner
+    from zipage.engine.sequence import Sequence
+
+    runner = object.__new__(ModelRunner)
+    runner.sampler = SimpleNamespace(repetition_penalty_processor=object())
+    runner.config = SimpleNamespace(pad=None)
+    empty = Sequence([1, 2, 3])
+    history = Sequence([1, 2])
+    for token in (10, 11, 12):
+        history.append_token(token)
+    token_ids, _, lengths = runner.prepare_sample([empty, history])
+    assert lengths.tolist() == [0, 3]
+    assert token_ids.shape == (2, 3)
+    assert token_ids[0].tolist() == [0, 0, 0]
+    assert token_ids[1].tolist() == [10, 11, 12]
+
+
+def test_sampler_repetition_penalty_skips_empty_history_rows():
+    from zipage.layers.sampler import Sampler
+
+    sampler = Sampler()
+    calls = []
+
+    class Recorder:
+        def __call__(self, tokens, logits):
+            calls.append(tokens.clone())
+            return logits
+
+    sampler.repetition_penalty_processor = Recorder()
+    logits = torch.zeros(2, 8, device="cuda")
+    temperatures = torch.ones(2, device="cuda")
+    past = torch.tensor([[0, 0, 0], [5, 6, 7]], device="cuda")
+    lengths = torch.tensor([0, 3], device="cuda")
+    out = sampler(
+        logits,
+        temperatures,
+        past,
+        greedy=True,
+        past_token_lengths=lengths,
+    )
+    assert out.tolist() == [0, 0]
+    assert len(calls) == 1
+    assert calls[0].tolist() == [[5, 6, 7]]
+
+
 @pytest.mark.skipif(not cuda_available, reason="CUDA required")
 def test_fla_fused_gate_recurrent_matches_reference():
     import torch.nn.functional as F

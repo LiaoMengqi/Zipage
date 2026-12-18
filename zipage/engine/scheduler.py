@@ -401,7 +401,7 @@ class Scheduler:
                     seq.append_token(token_id)
                     hit_eos = not seq.ignore_eos and token_id == self.eos
                     hit_stop = token_id in getattr(seq, "stop_token_ids", ())
-                    hit_len = seq.num_completion_tokens == seq.max_tokens
+                    hit_len = seq.num_completion_tokens >= seq.max_tokens
                     if hit_eos or hit_stop or hit_len:
                         seq.finish_reason = (
                             "stop" if (hit_eos or hit_stop) else "length"
@@ -426,7 +426,7 @@ class Scheduler:
             self.block_manager.commit_prefix_hashes(seq)
             hit_eos = not seq.ignore_eos and token_id == self.eos
             hit_stop = token_id in getattr(seq, "stop_token_ids", ())
-            hit_len = seq.num_completion_tokens == seq.max_tokens
+            hit_len = seq.num_completion_tokens >= seq.max_tokens
             if hit_eos or hit_stop or hit_len:
                 seq.finish_reason = "stop" if (hit_eos or hit_stop) else "length"
                 seq.time_finished = time.time()

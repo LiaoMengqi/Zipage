@@ -1553,19 +1553,33 @@ class ModelRunner:
 
     def prepare_sample(self, seqs: list[Sequence], recent_token_len: int = 32):
         token_ids = None
+        token_lengths = None
         if self.sampler.repetition_penalty_processor is not None:
-            token_ids = []
-            max_len = 0
-            for seq in seqs:
-                token_ids.append(seq.last_n_completion_tokens(recent_token_len))
-                max_len = max(max_len, len(token_ids[-1]))
-            for i in range(len(token_ids)):
-                token_ids[i] = token_ids[i] + [self.config.pad] * (
-                    max_len - len(token_ids[i])
-                )
-            token_ids = torch.tensor(
-                token_ids, dtype=torch.int64, pin_memory=True
-            ).cuda(non_blocking=True)
+            histories = [
+                seq.last_n_completion_tokens(recent_token_len)
+                for seq in seqs
+            ]
+            lengths = [len(history) for history in histories]
+            max_len = max(lengths, default=0)
+            if max_len > 0:
+                padded = []
+                for history, length in zip(histories, lengths):
+                    if length > 0:
+                        # Repeating a valid token from this row keeps the set
+                        # of penalized tokens unchanged and avoids config.pad
+                        # (which may be None or the EOS token).
+                        fill = history[-1]
+                        padded.append(history + [fill] * (max_len - length))
+                    else:
+                        # Empty-history rows are skipped by Sampler using the
+                        # lengths tensor below.
+                        padded.append([0] * max_len)
+                token_ids = torch.tensor(
+                    padded, dtype=torch.int64, pin_memory=True
+                ).cuda(non_blocking=True)
+                token_lengths = torch.tensor(
+                    lengths, dtype=torch.int32, pin_memory=True
+                ).cuda(non_blocking=True)
         temperatures = []
         for seq in seqs:
             temperatures.append(seq.temperature)
@@ -1574,7 +1588,7 @@ class ModelRunner:
         ).cuda(non_blocking=True)
         if token_ids is not None:
             assert token_ids.shape[0] == temperatures.shape[0]
-        return token_ids, temperatures
+        return token_ids, temperatures, token_lengths
 
     def _get_state_refs(self, rid):
         refs = self._state_refs_cache.get(rid)
@@ -1893,8 +1907,10 @@ class ModelRunner:
                     seqs, fixed_query_mapping=self.graph_vars is not None
                 )
             )
-            recent_token_ids, temperatures = (
-                self.prepare_sample(seqs) if self.rank == 0 else (None, None)
+            recent_token_ids, temperatures, recent_token_lengths = (
+                self.prepare_sample(seqs)
+                if self.rank == 0
+                else (None, None, None)
             )
             logits = self.run_model(input_ids, positions, is_prefill)
             if not is_prefill and self._replay_manager is not None:
@@ -1912,6 +1928,7 @@ class ModelRunner:
                         logits,
                         temperatures,
                         recent_token_ids,
+                        past_token_lengths=recent_token_lengths,
                         greedy=all(
                             float(seq.temperature) <= 1e-8 for seq in seqs
                         ),
@@ -1926,10 +1943,16 @@ class ModelRunner:
                             if recent_token_ids is not None
                             else None
                         )
+                        sel_lengths = (
+                            recent_token_lengths[complete_indices]
+                            if recent_token_lengths is not None
+                            else None
+                        )
                         sampled = self.sampler(
                             sel_logits,
                             sel_temps,
                             sel_recent,
+                            past_token_lengths=sel_lengths,
                             greedy=all(
                                 float(seqs[i].temperature) <= 1e-8
                                 for i in complete_indices
