@@ -386,20 +386,86 @@ class LLMEngine:
         future = self.compress_future
         if future is None:
             return False
-        if not future.done():
-            if not wait:
-                return False
-            future.result()
-        elapsed = future.result()
+        if not future.done() and not wait:
+            return False
         seqs = self._compress_task_seqs or []
         self.compress_future = None
         self._compress_task_seqs = None
-        if seqs:
-            self.scheduler.postprocess(seqs)
-        self.time_record["compress"] = elapsed
-        self.time_record["compress_sum"] += elapsed
-        self.compress_task_event.clear()
-        return True
+        try:
+            elapsed = future.result()
+            if seqs:
+                self.scheduler.postprocess(seqs)
+            self.time_record["compress"] = elapsed
+            self.time_record["compress_sum"] += elapsed
+            return True
+        except Exception as exc:
+            self.time_record["compress_errors"] += 1
+            self._fail_compressed_sequences(seqs, exc)
+            return True
+        finally:
+            # Even a failed compression must release the event and future;
+            # otherwise require_compress sequences can never be retried and
+            # future calls would wait forever.
+            self.compress_task_event.clear()
+
+    def _fail_compressed_sequences(self, seqs, exc: Exception) -> None:
+        error = f"compression failed: {exc}"
+        callbacks = []
+        for seq in list(seqs):
+            if seq.is_finished:
+                continue
+            self.scheduler.release(seq)
+            seq.finish_reason = "error"
+            seq.status = SequenceStatus.FINISHED
+            seq.time_finished = time.time()
+            if seq.session_id is not None:
+                with self._condition:
+                    if self._sessions.get(seq.session_id) is seq:
+                        self._sessions.pop(seq.session_id, None)
+                        self._session_active.pop(seq.session_id, None)
+                        last_used = getattr(self, "_session_last_used", None)
+                        if last_used is not None:
+                            last_used.pop(seq.session_id, None)
+                        callbacks.append(
+                            (
+                                seq.session_id,
+                                list(
+                                    getattr(
+                                        self, "_session_evict_callbacks", []
+                                    )
+                                ),
+                            )
+                        )
+            if hasattr(self.model_runner, "free_request_states"):
+                self.model_runner.free_request_states([seq.request_id])
+            with self._condition:
+                handle = self._seq_handles.get(seq.request_id)
+            request_id = (
+                handle.request_id if handle is not None else str(seq.request_id)
+            )
+            if not getattr(seq, "_metrics_recorded", False):
+                self._record_finished_metrics(seq, request_id)
+            if handle is not None and not handle.finished:
+                try:
+                    handle.put(
+                        StreamEvent(
+                            request_id=handle.request_id,
+                            token_ids=[],
+                            finished=True,
+                            finish_reason="error",
+                            error=error,
+                        )
+                    )
+                finally:
+                    self._pop_handle(handle)
+        for session_id, session_callbacks in callbacks:
+            for callback in session_callbacks:
+                try:
+                    callback(session_id)
+                except Exception:
+                    pass
+        if callbacks:
+            self._refresh_scheduler_limit()
 
     def _wait_compress_future(self):
         self._drain_compress_future(wait=True)

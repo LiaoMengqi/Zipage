@@ -1,3 +1,4 @@
+import concurrent.futures
 import threading
 from collections import defaultdict, deque
 from itertools import count
@@ -715,3 +716,63 @@ def test_scheduler_skips_unallocatable_new_request_and_tries_next():
     # it must be skipped for this pass so the active continuation can run.
     assert is_prefill and batch == [active]
     assert blocked in sch.waiting
+
+
+def test_failed_async_compression_clears_future_and_fails_sequence():
+    eng = LLMEngine.__new__(LLMEngine)
+    eng._condition = threading.Condition(threading.RLock())
+    eng._sessions = {}
+    eng._session_active = {}
+    eng._session_last_used = {}
+    eng._session_evict_callbacks = []
+    eng._seq_handles = {}
+    eng._request_handles = {}
+    eng.time_record = defaultdict(int)
+    eng._record_finished_metrics = lambda seq, request_id: None
+    seq = Sequence([1, 2], SamplingParams(temperature=1.0, max_tokens=4))
+    seq.status = SequenceStatus.RUNNING
+    seq.session_id = "s"
+    eng._sessions["s"] = seq
+    eng._session_active["s"] = "rid"
+    callbacks = []
+    eng._session_evict_callbacks = [lambda sid: callbacks.append(sid)]
+    events = []
+
+    class Handle:
+        request_id = "rid"
+        finished = False
+
+        def put(self, event):
+            events.append(event)
+
+    handle = Handle()
+    handle.seq = seq
+    eng._seq_handles[seq.request_id] = handle
+    eng._request_handles[handle.request_id] = handle
+    released = []
+    eng.scheduler = SimpleNamespace(
+        release=lambda s: released.append(s),
+        postprocess=lambda seqs: (_ for _ in ()).throw(
+            AssertionError("postprocess must not run for failed compression")
+        ),
+    )
+    eng.model_runner = SimpleNamespace(
+        free_request_states=lambda ids: released.append(("free", list(ids)))
+    )
+    future = concurrent.futures.Future()
+    future.set_exception(RuntimeError("kernel exploded"))
+    eng.compress_future = future
+    eng._compress_task_seqs = [seq]
+    eng.compress_task_event = threading.Event()
+    eng.compress_task_event.set()
+    assert eng._drain_compress_future(wait=True) is True
+    assert eng.compress_future is None
+    assert eng._compress_task_seqs is None
+    assert not eng.compress_task_event.is_set()
+    assert eng.time_record["compress_errors"] == 1
+    assert seq.is_finished and seq.finish_reason == "error"
+    assert "s" not in eng._sessions and "s" not in eng._session_active
+    assert callbacks == ["s"]
+    assert events and events[0].finished and events[0].error
+    assert "compression failed" in events[0].error
+    assert not eng._seq_handles and not eng._request_handles
