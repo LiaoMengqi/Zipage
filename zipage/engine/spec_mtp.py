@@ -626,17 +626,28 @@ class MtpRunner:
             page = self._drop_state_oldest_page(state)
             self.free_pages.append(page)
 
-    def _evict_oldest_page(self, exclude_state: _MtpState | None = None):
+    def _evict_oldest_page(
+        self,
+        exclude_state: _MtpState | None = None,
+        protected_ids: set[int] | None = None,
+    ):
         """Recycle the oldest page of the least-recently-used MTP state.
 
         Dropping the oldest page turns that state's MTP context into a sliding
         window; ``pos_offset`` preserves absolute RoPE positions of the
         remaining cached keys.
         """
+        protected = set(protected_ids or ())
+        if exclude_state is not None:
+            protected.add(id(exclude_state))
         victim = None
         best_key = None
         for st in self.states.values():
-            if st is exclude_state or not st.valid or not st.block_table:
+            if (
+                id(st) in protected
+                or not st.valid
+                or not st.block_table
+            ):
                 continue
             key = (st.last_used,)
             if best_key is None or key < best_key:
@@ -646,7 +657,12 @@ class MtpRunner:
             return None
         return self._drop_state_oldest_page(victim)
 
-    def _ensure_pages(self, state: _MtpState, needed_slots: int) -> bool:
+    def _ensure_pages(
+        self,
+        state: _MtpState,
+        needed_slots: int,
+        protected_ids: set[int] | None = None,
+    ) -> bool:
         needed_pages = (needed_slots + self.block_size - 1) // self.block_size
         if needed_pages > self.max_pages_width:
             return False
@@ -654,7 +670,10 @@ class MtpRunner:
             if self.free_pages:
                 page = self.free_pages.popleft()
             else:
-                page = self._evict_oldest_page(exclude_state=state)
+                page = self._evict_oldest_page(
+                    exclude_state=state,
+                    protected_ids=protected_ids,
+                )
                 if page is None:
                     return False
             self.used_pages.add(page)
@@ -877,11 +896,22 @@ class MtpRunner:
         context_len_after) tuples using one captured graph replay."""
         if not entries:
             return True
+        if len(entries) <= self.max_batch:
+            return self._run_append_chunk(entries)
+        for start in range(0, len(entries), self.max_batch):
+            chunk = entries[start : start + self.max_batch]
+            if not self._run_append_chunk(chunk):
+                return False
+            if start + self.max_batch < len(entries):
+                # The next chunk reuses the pinned host staging buffers; wait
+                # until the previous non-blocking H2D copies consumed them.
+                torch.cuda.current_stream().synchronize()
+        return True
+
+    def _run_append_chunk(self, entries) -> bool:
         B = len(entries)
         if B > self.max_batch:
-            for e in entries:
-                self._run_append_entries([e])
-            return True
+            raise ValueError("append chunk exceeds MTP max batch")
         host = self._app_host
         for i, (state, hidden_prev, token_id, logical_slot, ctx_after) in enumerate(
             entries
@@ -958,6 +988,14 @@ class MtpRunner:
         """Populate/advance MTP KV context from target prefill hidden states."""
         if not meta:
             return
+        protected_ids = set()
+        for item in meta:
+            seq = item["seq"]
+            if int(item["row_len"]) <= 0 or int(item["start_pos"]) == 0:
+                continue
+            st = self.states.get(seq.request_id)
+            if st is not None and st.valid:
+                protected_ids.add(id(st))
         for item in meta:
             seq = item["seq"]
             rid = seq.request_id
@@ -987,12 +1025,18 @@ class MtpRunner:
                     [state.last_hidden.unsqueeze(0).to(self.dtype), h_new[:-1]],
                     dim=0,
                 )
+            protected_ids.add(id(state))
             count = len(pair_tokens)
             self._touch_state(state)
             if count > 0:
                 self._trim_state_for(state, count)
-                if not self._ensure_pages(state, state.ctx_len + count):
+                if not self._ensure_pages(
+                    state,
+                    state.ctx_len + count,
+                    protected_ids=protected_ids,
+                ):
                     state.valid = False
+                    protected_ids.discard(id(state))
                     continue
                 ids = torch.tensor(
                     pair_tokens, dtype=torch.int64, device=self.device
@@ -1070,17 +1114,25 @@ class MtpRunner:
         """Advance MTP context for tokens consumed by normal decode steps."""
         entries = []
         updates = []
+        candidates = []
+        protected_ids = set()
         for i, (rid, token) in enumerate(zip(request_ids, consumed_tokens)):
             state = self.states.get(rid)
             if state is None or not state.valid or state.last_hidden is None:
                 continue
-            if not state.valid:
-                continue
             self._touch_state(state)
             self._trim_state_for(state, 1)
+            candidates.append((i, state, token))
+            protected_ids.add(id(state))
+        for i, state, token in candidates:
             logical_slot = state.ctx_len
-            if not self._ensure_pages(state, logical_slot + 1):
+            if not self._ensure_pages(
+                state,
+                logical_slot + 1,
+                protected_ids=protected_ids,
+            ):
                 state.valid = False
+                protected_ids.discard(id(state))
                 continue
             entries.append(
                 (
@@ -1163,16 +1215,26 @@ class MtpRunner:
         k = min(int(k), self.max_T)
         if k < 1 or (B, k) not in self._draft_graphs:
             return None
-        states = []
+        batch_states = []
+        protected_ids = set()
         for seq in seqs:
             state = self.states.get(seq.request_id)
             if state is None or not state.valid:
                 return None
             self._touch_state(state)
             self._trim_state_for(state, k + 1)
+            batch_states.append(state)
+            protected_ids.add(id(state))
+        states = []
+        for state in batch_states:
             base = state.ctx_len
-            if not self._ensure_pages(state, base + k + 1):
+            if not self._ensure_pages(
+                state,
+                base + k + 1,
+                protected_ids=protected_ids,
+            ):
                 state.valid = False
+                protected_ids.discard(id(state))
                 return None
             states.append((state, base))
         host = self._host
@@ -1252,6 +1314,11 @@ class MtpRunner:
         host["slots"].fill_(-1)
         updates = []
         any_entries = False
+        protected_ids = set()
+        for seq in seqs:
+            st = self.states.get(seq.request_id)
+            if st is not None and st.valid:
+                protected_ids.add(id(st))
         for i, (seq, p, draft_tokens, hidden_rows) in enumerate(
             zip(seqs, ps, draft_tokens_batch, hidden_slices)
         ):
@@ -1265,8 +1332,13 @@ class MtpRunner:
                 new_ctx = base + p
                 new_hidden = hidden_rows[p - 1]
             elif p == k + 1:
-                if not self._ensure_pages(state, base + k + 1):
+                if not self._ensure_pages(
+                    state,
+                    base + k + 1,
+                    protected_ids=protected_ids,
+                ):
                     state.valid = False
+                    protected_ids.discard(id(state))
                     continue
                 n_ref = k
                 new_ctx = base + k + 1

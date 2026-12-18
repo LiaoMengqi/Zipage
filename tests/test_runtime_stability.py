@@ -1526,3 +1526,75 @@ def test_draft_snapshot_handles_empty_linear_state_lists():
     runner.slot_states = []
     runner._snapshot(0)
     runner._restore_snapshot(0)
+
+
+def test_mtp_normal_decode_protects_all_batch_page_tables():
+    from collections import deque
+    from zipage.engine.spec_mtp import MtpRunner, _MtpState
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.block_size = 2
+    runner.dtype = torch.float32
+    runner.max_pages_width = 6
+    runner.free_pages = deque()
+    runner.used_pages = set(range(1, 7))
+    runner._state_tick = 10
+    a = _MtpState(
+        block_table=[1, 2],
+        ctx_len=4,
+        last_hidden=torch.zeros(1),
+        last_used=1,
+    )
+    b = _MtpState(
+        block_table=[3, 4],
+        ctx_len=4,
+        last_hidden=torch.zeros(1),
+        last_used=2,
+    )
+    c = _MtpState(
+        block_table=[5, 6],
+        ctx_len=4,
+        last_hidden=torch.zeros(1),
+        last_used=3,
+    )
+    runner.states = {10: a, 20: b, 30: c}
+    entries = []
+
+    def fake_append(items):
+        for state, _hidden, _token, logical, _after in items:
+            runner._physical_slot(state, logical)
+        entries.extend(items)
+        return True
+
+    runner._run_append_entries = fake_append
+    runner.on_normal_decode(
+        [10, 20], [7, 8], torch.zeros(2, 1)
+    )
+    assert len(entries) == 2
+    assert [s for s, *_ in entries] == [a, b]
+    assert len(a.block_table) == 3 and a.ctx_len == 5
+    assert len(b.block_table) == 3 and b.ctx_len == 5
+    assert len(c.block_table) == 0 and c.ctx_len == 0
+
+
+def test_mtp_append_chunks_large_batch_and_syncs_host_reuse(monkeypatch):
+    from zipage.engine.spec_mtp import MtpRunner
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.max_batch = 2
+    chunks = []
+    syncs = []
+    runner._run_append_chunk = (
+        lambda chunk: chunks.append(len(chunk)) or True
+    )
+
+    class Stream:
+        def synchronize(self):
+            syncs.append(1)
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: Stream()
+    )
+    assert runner._run_append_entries([1, 2, 3, 4, 5])
+    assert chunks == [2, 2, 1]
+    assert len(syncs) == 2
