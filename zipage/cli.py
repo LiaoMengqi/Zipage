@@ -232,6 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum total KV pages per sequence when dynamic KV budget is enabled (default: max_cache_blocks + 1 = 20)",
     )
     parser.add_argument(
+        "--max-cache-pages",
+        type=int,
+        default=0,
+        help="Maximum KV pages per sequence for dynamic KV budget (0: physical capacity)",
+    )
+    parser.add_argument(
         "--max-model-len",
         type=int,
         default=None,
@@ -452,6 +458,7 @@ def main(argv=None):
         model_path,
         max_cache_blocks_per_seq=max_cache_blocks,
         dynamic_cache_ratio=args.kv_ratio,
+        max_cache_pages=args.max_cache_pages,
         min_cache_pages=min_pages,
         kvcache_block_size=args.block_size,
         max_model_len=args.max_model_len,

@@ -12,7 +12,11 @@ from collections import defaultdict, OrderedDict
 
 
 from zipage.layers.sampler import Sampler
-from zipage.config import Config, score_cache_extra_blocks
+from zipage.config import (
+    Config,
+    dynamic_kv_page_limit,
+    score_cache_extra_blocks,
+)
 from zipage.engine.sequence import Sequence
 from zipage.engine.memory_manager import MemoryManager, tensor_nbytes
 from zipage.models import AutoModelForCausalLM
@@ -588,6 +592,11 @@ class ModelRunner:
         kv_pages_per_seq = max(self.max_blocks_per_seq, self.min_cache_pages)
         if self.dynamic_cache_ratio > 0:
             kv_pages_per_seq = max(kv_pages_per_seq, self.min_cache_pages)
+            configured_max = int(
+                getattr(config, "max_cache_pages", 0) or 0
+            )
+            if configured_max > 0:
+                kv_pages_per_seq = max(kv_pages_per_seq, configured_max)
         max_concurrency = available_bytes // (
             block_bytes * kv_pages_per_seq + linear_state_bytes
         )
@@ -1141,10 +1150,25 @@ class ModelRunner:
 
     def max_pages_for(self, seq: Sequence) -> int:
         if self.dynamic_cache_ratio > 0:
-            dynamic_pages = (
-                int(seq.num_tokens * self.dynamic_cache_ratio) // self.block_size
+            configured_max = int(
+                getattr(self.config, "max_cache_pages", 0) or 0
             )
-            return max(self.min_cache_pages, dynamic_pages)
+            physical_max = int(
+                getattr(self.config, "num_kvcache_blocks", 0) or 0
+            )
+            if configured_max <= 0:
+                upper = physical_max or self.max_blocks_per_seq
+            elif physical_max > 0:
+                upper = min(configured_max, physical_max)
+            else:
+                upper = configured_max
+            return dynamic_kv_page_limit(
+                seq.num_tokens,
+                self.dynamic_cache_ratio,
+                self.block_size,
+                self.min_cache_pages,
+                upper,
+            )
         return self.max_blocks_per_seq
 
     def prepare_block_tables(self, seqs: list[Sequence]):

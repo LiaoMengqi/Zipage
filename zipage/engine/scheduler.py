@@ -32,6 +32,7 @@ class Scheduler:
             dynamic_ratio=config.dynamic_cache_ratio,
             min_cache_pages=config.min_cache_pages,
             num_score_blocks=num_score_blocks,
+            max_cache_pages=getattr(config, "max_cache_pages", 0),
         )
         self.enable_prefix_cache = config.enable_prefix_cache
         self.waiting: deque[Sequence] = deque()

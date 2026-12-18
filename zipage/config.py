@@ -84,6 +84,20 @@ def normalize_engine_kwargs(kwargs: dict, config_fields: set[str]) -> dict:
     }
 
 
+def dynamic_kv_page_limit(
+    num_tokens: int,
+    dynamic_ratio: float,
+    block_size: int,
+    min_cache_pages: int,
+    max_cache_pages: int,
+) -> int:
+    """Clamp the dynamic per-request KV budget to configured bounds."""
+    dynamic_pages = int(num_tokens * dynamic_ratio) // int(block_size)
+    lower = max(1, int(min_cache_pages))
+    upper = max(lower, int(max_cache_pages))
+    return max(lower, min(upper, dynamic_pages))
+
+
 def score_cache_extra_blocks(config) -> int:
     """Extra request-local score slots for shared prefix KV blocks.
 
@@ -158,6 +172,9 @@ class Config:
     # Set dynamic_cache_ratio=0 to use the fixed max_cache_blocks_per_seq+1 pages.
     dynamic_cache_ratio: float = 0.0
     min_cache_pages: int = 0
+    # Hard upper bound for dynamic per-request KV pages. 0 uses physical
+    # capacity; larger values are still clamped to physical capacity.
+    max_cache_pages: int = 0
     # engine config
     enable_async_compress: bool = False
     enable_prefix_cache: bool = False
@@ -271,5 +288,8 @@ class Config:
         if self.min_cache_pages <= 0:
             self.min_cache_pages = self.max_cache_blocks_per_seq + 1
         assert self.min_cache_pages >= 2
+        assert self.max_cache_pages >= 0
+        if self.max_cache_pages > 0:
+            assert self.max_cache_pages >= self.min_cache_pages
         assert self.compression.pooling_size % 2 == 1
         validate_forced_score_budget(self)

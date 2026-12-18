@@ -1795,3 +1795,40 @@ def test_mtp_snapshot_trims_preallocated_pages_and_restores():
     assert torch.equal(
         runner.k_cache[restored.block_table[0]], snap["k"][0]
     )
+
+
+def test_dynamic_kv_budget_is_clamped_to_physical_pages():
+    from zipage.engine.block_manager import BlockManager
+
+    bm = BlockManager(
+        8,
+        256,
+        max_blocks_per_seq=9,
+        dynamic_ratio=0.5,
+        min_cache_pages=4,
+    )
+    assert bm.max_pages_for(SimpleNamespace(num_tokens=4607)) == 8
+    # 4608 tokens would compute to 9 logical pages, but only 8 exist.
+    assert bm.max_pages_for(SimpleNamespace(num_tokens=4608)) == 8
+    assert bm.max_pages_for(SimpleNamespace(num_tokens=100000)) == 8
+    assert bm.max_pages_for(SimpleNamespace(num_tokens=100)) == 4
+    bm.max_cache_pages = 5
+    assert bm.max_pages_for(SimpleNamespace(num_tokens=100000)) == 5
+
+
+def test_model_runner_uses_same_dynamic_page_budget():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.dynamic_cache_ratio = 0.5
+    runner.block_size = 256
+    runner.min_cache_pages = 4
+    runner.max_blocks_per_seq = 9
+    runner.config = SimpleNamespace(
+        num_kvcache_blocks=8,
+        max_cache_pages=0,
+    )
+    seq = SimpleNamespace(num_tokens=4608)
+    assert runner.max_pages_for(seq) == 8
+    runner.config.max_cache_pages = 5
+    assert runner.max_pages_for(seq) == 5

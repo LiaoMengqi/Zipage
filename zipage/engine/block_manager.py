@@ -3,6 +3,7 @@ import threading
 import xxhash
 import numpy as np
 
+from zipage.config import dynamic_kv_page_limit
 from zipage.engine.sequence import Sequence
 
 
@@ -34,6 +35,7 @@ class BlockManager:
         dynamic_ratio: float = 0.0,
         min_cache_pages: int = 0,
         num_score_blocks: int | None = None,
+        max_cache_pages: int = 0,
     ):
         self.block_size = block_size
         self.num_kvcache_blocks = num_blocks
@@ -56,6 +58,12 @@ class BlockManager:
         self.max_blocks_per_seq = max_blocks_per_seq
         self.dynamic_ratio = float(dynamic_ratio)
         self.min_cache_pages = int(min_cache_pages)
+        configured_max = int(max_cache_pages or 0)
+        self.max_cache_pages = (
+            num_blocks
+            if configured_max <= 0
+            else min(num_blocks, configured_max)
+        )
         self.enable_prefix_cache = enable_prefix_cache
         # Re-entrant because atomic multi-page helpers call _allocate_block()
         # while holding the allocation lock.
@@ -71,8 +79,13 @@ class BlockManager:
 
     def max_pages_for(self, seq: Sequence) -> int:
         if self.dynamic_ratio > 0:
-            dynamic_pages = int(seq.num_tokens * self.dynamic_ratio) // self.block_size
-            return max(self.min_cache_pages, dynamic_pages)
+            return dynamic_kv_page_limit(
+                seq.num_tokens,
+                self.dynamic_ratio,
+                self.block_size,
+                self.min_cache_pages,
+                self.max_cache_pages,
+            )
         return self.max_blocks_per_seq
 
     @property
