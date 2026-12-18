@@ -1988,3 +1988,52 @@ def test_deallocate_resets_global_score_history_pages():
     bm.blocks[1].ref_count = 1
     bm.deallocate(seq)
     assert seq.history_pages == 0
+
+
+def test_mtp_kv_only_helper_does_not_call_full_decoder_layer(monkeypatch):
+    from zipage.engine import spec_mtp
+    from zipage.engine.spec_mtp import MtpRunner
+
+    stored = []
+    monkeypatch.setattr(
+        spec_mtp,
+        "partial_rotary",
+        lambda k, cos, sin: k,
+    )
+    monkeypatch.setattr(
+        spec_mtp,
+        "store_kvcache",
+        lambda k, v, k_cache, v_cache, slots: stored.append(
+            (k, v, slots)
+        ),
+    )
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.k_cache = object()
+    runner.v_cache = object()
+    runner.rotary = lambda positions, dtype: (
+        torch.ones(positions.shape[0], 2),
+        torch.zeros(positions.shape[0], 2),
+    )
+    attn = SimpleNamespace(
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=4,
+        qkv_proj=lambda h: torch.cat(
+            [torch.zeros(h.shape[0], 8), h, h], dim=-1
+        ),
+        k_norm=lambda k: k,
+    )
+    # A non-callable layer would fail if the helper invoked the full decoder.
+    runner.layer = SimpleNamespace(
+        input_layernorm=lambda x: x,
+        self_attn=attn,
+    )
+    x = torch.randn(3, 4)
+    positions = torch.arange(3)
+    slots = torch.tensor([1, 2, 3], dtype=torch.int32)
+    runner._write_kv_from_mtp_input(x, positions, slots)
+    assert len(stored) == 1
+    k, v, used_slots = stored[0]
+    assert k.shape == (3, 1, 4)
+    assert v.shape == (3, 1, 4)
+    assert torch.equal(used_slots, slots)

@@ -731,6 +731,21 @@ class MtpRunner:
         return state.block_table[page_idx] * self.block_size + off, page_idx
 
     # ----------------------------------------------------------------- graphs
+    def _write_kv_from_mtp_input(self, x, positions, slots):
+        """Write only the MTP layer's K/V; skip Q, attention, and MLP."""
+        attn = self.layer.self_attn
+        n = x.shape[0]
+        h = self.layer.input_layernorm(x)
+        qkv = attn.qkv_proj(h)
+        q_size = attn.num_heads * attn.head_dim * 2
+        kv_size = attn.num_kv_heads * attn.head_dim
+        _, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
+        k = attn.k_norm(k.reshape(n, attn.num_kv_heads, attn.head_dim))
+        v = v.reshape(n, attn.num_kv_heads, attn.head_dim)
+        cos, sin = self.rotary(positions, x.dtype)
+        k = partial_rotary(k, cos, sin)
+        store_kvcache(k, v, self.k_cache, self.v_cache, slots)
+
     @torch.inference_mode()
     def _capture_append_graph(self, bs: int):
         graph = torch.cuda.CUDAGraph()
@@ -787,8 +802,6 @@ class MtpRunner:
         self._ref_slots[:rows].fill_(-1)
 
         def ops():
-            attn = self.layer.self_attn
-            n = rows
             token = self._ref_token[:rows]
             hidden = self._ref_hidden[:rows]
             pos = self._ref_pos[:rows]
@@ -799,18 +812,7 @@ class MtpRunner:
                     [self.pre_emb(emb), self.pre_hid(hidden)], dim=-1
                 )
             )
-            h = self.layer.input_layernorm(x)
-            qkv = attn.qkv_proj(h)
-            q_size = attn.num_heads * attn.head_dim * 2
-            kv_size = attn.num_kv_heads * attn.head_dim
-            _, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
-            k = attn.k_norm(
-                k.reshape(n, attn.num_kv_heads, attn.head_dim)
-            )
-            v = v.reshape(n, attn.num_kv_heads, attn.head_dim)
-            cos, sin = self.rotary(pos, x.dtype)
-            k = partial_rotary(k, cos, sin)
-            store_kvcache(k, v, self.k_cache, self.v_cache, slots)
+            self._write_kv_from_mtp_input(x, pos, slots)
 
         torch.cuda.synchronize()
         stream.wait_stream(torch.cuda.current_stream())
@@ -1114,7 +1116,6 @@ class MtpRunner:
                     device=self.device,
                 )
                 positions = logical + state.pos_offset
-                rotary = self.rotary(positions, x.dtype)
                 page_idx = torch.div(
                     logical, self.block_size, rounding_mode="floor"
                 )
@@ -1154,7 +1155,7 @@ class MtpRunner:
                     seq_ids=[0],
                 )
                 try:
-                    self.layer(positions, x, None, rotary)
+                    self._write_kv_from_mtp_input(x, positions, slots)
                 finally:
                     reset_context()
                 state.ctx_len += count
