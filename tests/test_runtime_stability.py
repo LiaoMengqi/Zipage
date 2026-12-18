@@ -1619,3 +1619,39 @@ def test_mtp_dynamic_candidates_are_collected_round_robin():
     seq_b = SimpleNamespace(token_ids=[20, 21, 22, 23])
     runner._update_draft_candidates([seq_a, seq_b], False)
     assert runner._host_dyn.tolist() == [13, 23, 12, 22]
+
+
+def test_mtp_static_candidate_ids_skip_duplicate_cjk_tokens(monkeypatch):
+    from zipage.engine.spec_mtp import MtpRunner
+
+    class FakeTokenizer:
+        def __len__(self):
+            return 5
+
+        def batch_decode(self, token_batches, skip_special_tokens=False):
+            texts = ["x", "中", "x", "x", "文"]
+            return [texts[item[0]] for item in token_batches]
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: FakeTokenizer(),
+    )
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.vocab_size = 5
+    runner.model_path = "fake-tokenizer"
+    ids = runner._build_static_candidate_ids(base=4, cjk_count=1)
+    assert ids == [0, 1, 2, 4]
+    assert len(ids) == len(set(ids))
+
+
+def test_mtp_static_candidates_do_not_use_hardcoded_vocab_limit():
+    from zipage.engine.spec_mtp import MtpRunner
+
+    runner = MtpRunner.__new__(MtpRunner)
+    runner.vocab_size = 250000
+    ids = runner._build_static_candidate_ids(
+        base=249000, cjk_count=0
+    )
+    assert len(ids) == 249000
+    assert ids[-1] == 248999
+    assert len(set(ids)) == 249000

@@ -413,9 +413,10 @@ class MtpRunner:
         Qwen vocabularies live around ids 95k-147k and are otherwise never
         draftable in candidate mode.
         """
-        vocab_limit = min(self.vocab_size, 248320)
+        vocab_limit = max(0, int(self.vocab_size))
         prefix_count = max(0, base - max(0, cjk_count))
         ids = list(range(min(prefix_count, vocab_limit)))
+        seen = set(ids)
         if cjk_count > 0 and len(ids) < base:
             try:
                 import re
@@ -433,8 +434,11 @@ class MtpRunner:
                 need = base - len(ids)
                 picked = 0
                 for i, text in enumerate(decoded):
+                    if i in seen:
+                        continue
                     if pat.search(text):
                         ids.append(i)
+                        seen.add(i)
                         picked += 1
                         if picked >= need:
                             break
@@ -443,14 +447,23 @@ class MtpRunner:
                     f"[zipage] could not build CJK draft candidates: {exc}",
                     flush=True,
                 )
-        seen = set(ids)
         fill = 0
         while len(ids) < base and fill < vocab_limit:
             if fill not in seen:
                 ids.append(fill)
                 seen.add(fill)
             fill += 1
-        return ids[:base]
+        ids = ids[:base]
+        if len(ids) != base:
+            raise ValueError(
+                f"Could not build {base} static draft candidates from "
+                f"vocab_size={self.vocab_size}"
+            )
+        if len(set(ids)) != base:
+            raise ValueError("Static draft candidate ids contain duplicates")
+        if any(i < 0 or i >= self.vocab_size for i in ids):
+            raise ValueError("Static draft candidate id outside vocabulary")
+        return ids
 
     def _load_weights(self):
         weights = {}
