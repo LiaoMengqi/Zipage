@@ -2111,3 +2111,22 @@ def test_dynamic_kv_planning_clamps_configured_max_to_capacity():
     assert planning_dynamic_pages(80, 6000, 100, 1000) == 50
     assert planning_dynamic_pages(20, 6000, 100, 1000) == 20
     assert planning_dynamic_pages(0, 6000, 100, 1000) == 0
+
+
+def test_cpu_sampler_uses_fp64_exponential_without_tail_clamp(monkeypatch):
+    from zipage.layers import sampler as sampler_module
+
+    noise = torch.tensor([1.0, 4.0e-11], dtype=torch.float64)
+
+    class FixedNoise:
+        def exponential_(self, *args, **kwargs):
+            return noise
+
+    monkeypatch.setattr(
+        sampler_module.torch,
+        "empty_like",
+        lambda *args, **kwargs: FixedNoise(),
+    )
+    probs = torch.tensor([[1.0, 5.0e-11]], dtype=torch.float32)
+    # With the old clamp_min_(1e-10), token 1's score would be only 0.5.
+    assert sampler_module._sample_probs_cpu(probs).item() == 1

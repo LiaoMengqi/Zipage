@@ -5,6 +5,15 @@ from transformers.generation.logits_process import RepetitionPenaltyLogitsProces
 from zipage.kernel.sampling import sample_logits
 
 
+def _sample_probs_cpu(probs: torch.Tensor) -> torch.Tensor:
+    # Match the GPU Gumbel path: float64 exponential noise avoids the old
+    # 1e-10 clamp that truncated the upper tail and made rare tokens
+    # unreachable on the CPU path.
+    noise = torch.empty_like(probs, dtype=torch.float64).exponential_(1)
+    noise.clamp_min_(torch.finfo(torch.float64).tiny)
+    return probs.to(torch.float64).div(noise).argmax(dim=-1)
+
+
 class Sampler(nn.Module):
 
     def __init__(self, repetition_penalty: float = 1.0):
@@ -30,9 +39,7 @@ class Sampler(nn.Module):
 
     @torch.compile
     def sample(self, probs: torch.Tensor):
-        return probs.div_(
-            torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
-        ).argmax(dim=-1)
+        return _sample_probs_cpu(probs)
 
     def forward(
         self,
