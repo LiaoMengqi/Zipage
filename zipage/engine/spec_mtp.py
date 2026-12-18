@@ -784,9 +784,9 @@ class MtpRunner:
                     [self.pre_emb(emb), self.pre_hid(self._app_hidden[:bs])], dim=-1
                 )
             )
-            rotary = self.rotary(self._app_pos[:bs], x.dtype)
-            h = self.layer.input_layernorm(x)
-            self.layer.self_attn.forward_attention(self._app_pos[:bs], h, rotary)
+            self._write_kv_from_mtp_input(
+                x, self._app_pos[:bs], self._app_slot[:bs]
+            )
 
         torch.cuda.synchronize()
         stream.wait_stream(torch.cuda.current_stream())
