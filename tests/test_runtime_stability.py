@@ -1183,3 +1183,109 @@ def test_free_request_states_only_evicts_that_request_cache():
     assert set(runner._real_linear_order_cache) == {"b"}
     assert runner._slot_synced_rids == [None, "b"]
     assert (0, 1) in runner._commit_src_cache
+
+
+@pytest.mark.parametrize("cache_aware", [False, True])
+def test_priority_preemption_schedules_triggering_request_first(cache_aware):
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+        cache_aware_waiting=cache_aware,
+        cache_aware_window=1,
+    )
+    sch = Scheduler(cfg)
+    low = Sequence(
+        [1, 2, 3, 4],
+        SamplingParams(temperature=1.0, max_tokens=4, priority=0),
+    )
+    high = Sequence(
+        [5, 6, 7, 8],
+        SamplingParams(temperature=1.0, max_tokens=4, priority=1),
+    )
+    low.status = SequenceStatus.RUNNING
+    sch.running.append(low)
+    sch.add(high)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [high]
+    assert low in sch.waiting and low not in sch.running
+    assert sch.preempt_count == 1
+
+
+def test_priority_preemption_search_ignores_cache_aware_window_size():
+    cfg = SimpleNamespace(
+        max_num_seqs=1,
+        max_concurrency=1,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+        cache_aware_waiting=True,
+        cache_aware_window=8,
+    )
+    sch = Scheduler(cfg)
+    low = Sequence(
+        [1, 2, 3, 4],
+        SamplingParams(temperature=1.0, max_tokens=4, priority=0),
+    )
+    low.status = SequenceStatus.RUNNING
+    sch.running.append(low)
+    for i in range(10):
+        sch.add(
+            Sequence(
+                [10 + i],
+                SamplingParams(temperature=1.0, max_tokens=4, priority=0),
+            )
+        )
+    high = Sequence(
+        [99, 100, 101, 102],
+        SamplingParams(temperature=1.0, max_tokens=4, priority=5),
+    )
+    sch.add(high)
+    batch, is_prefill = sch.schedule()
+    assert is_prefill and batch == [high]
+
+
+def test_preemption_queues_model_state_release_before_next_forward():
+    cfg = SimpleNamespace(
+        max_num_seqs=4,
+        max_concurrency=4,
+        max_num_batched_tokens=16,
+        eos=-999,
+        num_kvcache_blocks=16,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=4,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+    )
+    sch = Scheduler(cfg)
+    seq = Sequence([1, 2, 3], SamplingParams(temperature=1.0, max_tokens=4))
+    seq.status = SequenceStatus.RUNNING
+    sch.running.append(seq)
+    sch.preempt(seq)
+    assert sch.preempted_request_ids == [seq.request_id]
+
+    freed = []
+    eng = LLMEngine.__new__(LLMEngine)
+    eng.scheduler = sch
+    eng.model_runner = SimpleNamespace(
+        free_request_states=lambda ids: freed.append(list(ids))
+    )
+    eng._release_preempted_model_states()
+    assert freed == [[seq.request_id]]
+    assert sch.preempted_request_ids == []

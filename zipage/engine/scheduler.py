@@ -53,6 +53,7 @@ class Scheduler:
             0, int(getattr(config, "max_preemptions_per_request", 0) or 0)
         )
         self.preempt_count = 0
+        self.preempted_request_ids: list[int] = []
         self.enable_mixed_chunk = bool(
             getattr(config, "enable_mixed_chunk", False)
         )
@@ -72,6 +73,7 @@ class Scheduler:
         self._last_was_prefill = False
         self.block_manager.reset()
         self.preempt_count = 0
+        self.preempted_request_ids.clear()
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
@@ -359,6 +361,7 @@ class Scheduler:
         seq.new_block_table = []
         seq.block_to_release = []
         self.block_manager.deallocate(seq)
+        self.preempted_request_ids.append(seq.request_id)
         seq._prefix_restore_attempted = False
         self.waiting.appendleft(seq)
 

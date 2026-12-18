@@ -866,6 +866,18 @@ class LLMEngine:
             self._maybe_capture_state_prefix(run_seqs)
         return self.scheduler.postprocess(run_seqs, token_ids)
 
+    def _release_preempted_model_states(self) -> None:
+        """Return GDN/ReplaySSM/MTP slots for requests preempted this step."""
+        scheduler = self.scheduler
+        ids = getattr(scheduler, "preempted_request_ids", None)
+        if not ids:
+            return
+        pending = list(ids)
+        ids.clear()
+        free = getattr(self.model_runner, "free_request_states", None)
+        if free is not None:
+            free(pending)
+
     def _maybe_limit_spec_batch(
         self, seqs: list[Sequence], is_prefill: bool
     ) -> list[Sequence]:
@@ -953,6 +965,7 @@ class LLMEngine:
         if self.scheduler.is_finished():
             return [], 0
         seqs, is_prefill = self.scheduler.schedule()
+        self._release_preempted_model_states()
         if not seqs:
             return [], 0
         mixed_count = int(
@@ -1027,6 +1040,7 @@ class LLMEngine:
         compress_task_completed = not self.compress_task_event.is_set()
 
         seqs, is_prefill = self.scheduler.schedule()
+        self._release_preempted_model_states()
         if not seqs:
             # A background compression may still be finishing.
             self._drain_compress_future(wait=True)

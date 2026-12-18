@@ -46,29 +46,45 @@ class SchedulingPolicy:
                 best_score = score
                 best_idx = idx
                 best_is_new = False
-        scan_limit = (
-            scheduler.cache_aware_window if scheduler.cache_aware_waiting else 1
-        )
-        for idx in range(min(scan_limit, len(scheduler.waiting))):
-            candidate = scheduler.waiting[idx]
-            if (
-                candidate.request_id in scheduled_ids
-                or candidate.require_compress
-            ):
-                continue
-            if self.is_active_waiting(candidate):
-                continue
-            if active_count >= scheduler.max_num_seqs:
-                continue
-            score = (
-                self.priority(candidate),
-                0,
-                self.cache_affinity(candidate),
-            )
-            if best_score is None or score > best_score:
-                best_score = score
-                best_idx = idx
-                best_is_new = True
+        if active_count < scheduler.max_num_seqs:
+            # Determine the highest admissible priority across the whole
+            # waiting queue first.  A priority-preempted victim is pushed to
+            # the front of waiting; restricting the search to a small window
+            # would otherwise immediately re-dispatch that victim instead of
+            # the higher-priority request that triggered preemption.
+            eligible = []
+            for idx, candidate in enumerate(scheduler.waiting):
+                if (
+                    candidate.request_id in scheduled_ids
+                    or candidate.require_compress
+                    or self.is_active_waiting(candidate)
+                ):
+                    continue
+                eligible.append((idx, candidate))
+            if eligible:
+                top_priority = max(
+                    self.priority(candidate) for _, candidate in eligible
+                )
+                same_priority = [
+                    (idx, candidate)
+                    for idx, candidate in eligible
+                    if self.priority(candidate) == top_priority
+                ]
+                scan_limit = (
+                    scheduler.cache_aware_window
+                    if scheduler.cache_aware_waiting
+                    else 1
+                )
+                for idx, candidate in same_priority[:scan_limit]:
+                    score = (
+                        top_priority,
+                        0,
+                        self.cache_affinity(candidate),
+                    )
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_idx = idx
+                        best_is_new = True
         if best_idx is None:
             return None
         return best_idx, best_is_new
