@@ -93,6 +93,53 @@ def test_spec_verify_sample_ratio_and_residual_distribution():
     assert 35 <= counts[1].item() <= 85
 
 
+def test_spec_verify_sample_is_stable_at_very_low_temperature():
+    import math
+
+    V = 2
+    B, k, T, max_T, max_batch = 1, 1, 2, 2, 2
+    target_logits = torch.full(
+        (B * T, V), 32.0, dtype=torch.float32, device="cuda"
+    )
+    draft_logits = torch.zeros(
+        (max_T * max_batch, V), dtype=torch.float32, device="cuda"
+    )
+    draft_logits[0] = torch.tensor(
+        [32.0, 0.0], dtype=torch.float32, device="cuda"
+    )
+    target_temps = torch.full(
+        (B * T,), 1e-6, dtype=torch.float32, device="cuda"
+    )
+    draft_temps = torch.full(
+        (max_batch,), 1e-6, dtype=torch.float32, device="cuda"
+    )
+    draft_tokens = torch.zeros(
+        (max_batch, max_T), dtype=torch.int64, device="cuda"
+    )
+    ws = _make_ws(V, B, max_T, max_batch)
+    ratio, _ = spec_verify_sample(
+        target_logits,
+        target_temps,
+        draft_logits,
+        draft_temps,
+        draft_tokens,
+        B,
+        k,
+        T,
+        max_batch,
+        ws,
+        seed=3,
+    )
+    # Target has p(0)=0.5 while Draft has q(0)=1.0.  The log ratio must
+    # remain log(0.5) instead of collapsing to 0 from FP32 lse cancellation.
+    expected = torch.tensor(
+        [math.log(0.5)], dtype=torch.float32, device="cuda"
+    )
+    torch.testing.assert_close(
+        ratio[0].float(), expected[0], atol=5e-3, rtol=1e-3
+    )
+
+
 def test_spec_verify_sample_with_candidate_mapping():
     torch.manual_seed(2)
     V, W = 64, 6

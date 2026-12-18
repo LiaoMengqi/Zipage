@@ -36,9 +36,8 @@ def _lse_partial_kernel(
     x = tl.load(
         logits_ptr + row * V + offs, mask=mask, other=-float("inf")
     ).to(tl.float32)
-    x = x * inv_t
     m = tl.max(x, axis=0)
-    s = tl.sum(tl.exp(x - m), axis=0)
+    s = tl.sum(tl.exp((x - m) * inv_t), axis=0)
     nblk = tl.num_programs(1)
     tl.store(part_max_ptr + row * nblk + blk, m)
     tl.store(part_sum_ptr + row * nblk + blk, s)
@@ -48,7 +47,9 @@ def _lse_partial_kernel(
 def _lse_reduce_kernel(
     part_max_ptr,
     part_sum_ptr,
-    out_lse_ptr,
+    temps_ptr,
+    out_max_ptr,
+    out_logsum_ptr,
     NUM_BLOCKS: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -58,16 +59,21 @@ def _lse_reduce_kernel(
     maxs = tl.load(part_max_ptr + row * NUM_BLOCKS + offs, mask=mask, other=-float("inf"))
     sums = tl.load(part_sum_ptr + row * NUM_BLOCKS + offs, mask=mask, other=0.0)
     m = tl.max(maxs, axis=0)
-    total = tl.sum(sums * tl.exp(maxs - m), axis=0)
-    tl.store(out_lse_ptr + row, m + tl.log(tl.maximum(total, 1e-30)))
+    temp = tl.load(temps_ptr + row).to(tl.float32)
+    inv_t = 1.0 / tl.maximum(temp, 1e-8)
+    total = tl.sum(sums * tl.exp((maxs - m) * inv_t), axis=0)
+    tl.store(out_max_ptr + row, m)
+    tl.store(out_logsum_ptr + row, tl.log(tl.maximum(total, 1e-30)))
 
 
 @triton.jit
 def _spec_ratio_kernel(
     t_logits_ptr,
     d_logits_ptr,
-    p_lse_ptr,
-    q_lse_ptr,
+    p_max_ptr,
+    p_logsum_ptr,
+    q_max_ptr,
+    q_logsum_ptr,
     p_temps_ptr,
     q_temps_ptr,
     draft_tokens_ptr,
@@ -93,10 +99,22 @@ def _spec_ratio_kernel(
     q_row = j * max_batch + i
     pt = tl.load(p_temps_ptr + p_row).to(tl.float32)
     qt = tl.load(q_temps_ptr + i).to(tl.float32)
-    lp = tl.load(t_logits_ptr + p_row * V + tok).to(tl.float32) / tl.maximum(pt, 1e-8)
-    lp = lp - tl.load(p_lse_ptr + p_row)
-    lq = tl.load(d_logits_ptr + q_row * W + local).to(tl.float32) / tl.maximum(qt, 1e-8)
-    lq = lq - tl.load(q_lse_ptr + j * B + i)
+    lp = (
+        (
+            tl.load(t_logits_ptr + p_row * V + tok).to(tl.float32)
+            - tl.load(p_max_ptr + p_row)
+        )
+        / tl.maximum(pt, 1e-8)
+        - tl.load(p_logsum_ptr + p_row)
+    )
+    lq = (
+        (
+            tl.load(d_logits_ptr + q_row * W + local).to(tl.float32)
+            - tl.load(q_max_ptr + j * B + i)
+        )
+        / tl.maximum(qt, 1e-8)
+        - tl.load(q_logsum_ptr + j * B + i)
+    )
     tl.store(ratio_ptr + i * k + j, lp - lq)
 
 
@@ -104,8 +122,10 @@ def _spec_ratio_kernel(
 def _resid_partial_kernel(
     t_logits_ptr,
     d_logits_ptr,
-    p_lse_ptr,
-    q_lse_ptr,
+    p_max_ptr,
+    p_logsum_ptr,
+    q_max_ptr,
+    q_logsum_ptr,
     p_temps_ptr,
     q_temps_ptr,
     inv_map_ptr,
@@ -131,8 +151,10 @@ def _resid_partial_kernel(
     qt = tl.load(q_temps_ptr + i).to(tl.float32)
     inv_tp = 1.0 / tl.maximum(pt, 1e-8)
     inv_tq = 1.0 / tl.maximum(qt, 1e-8)
-    lse_p = tl.load(p_lse_ptr + p_row)
-    lse_q = tl.load(q_lse_ptr + j * B + i)
+    max_p = tl.load(p_max_ptr + p_row)
+    logsum_p = tl.load(p_logsum_ptr + p_row)
+    max_q = tl.load(q_max_ptr + j * B + i)
+    logsum_q = tl.load(q_logsum_ptr + j * B + i)
     offs = blk * BLOCK + tl.arange(0, BLOCK)
     mask = offs < V
     if USE_MAP:
@@ -150,8 +172,10 @@ def _resid_partial_kernel(
         mask=qmask,
         other=-float("inf"),
     ).to(tl.float32)
-    p = tl.exp(pv * inv_tp - lse_p)
-    q = tl.where(qmask, tl.exp(qv * inv_tq - lse_q), 0.0)
+    p = tl.exp((pv - max_p) * inv_tp - logsum_p)
+    q = tl.where(
+        qmask, tl.exp((qv - max_q) * inv_tq - logsum_q), 0.0
+    )
     diff = p - q
     u = tl.rand(seed, row * V + offs)
     u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
@@ -169,7 +193,8 @@ def _resid_partial_kernel(
 def _lse_rows(
     logits: torch.Tensor,
     temps: torch.Tensor,
-    out_lse: torch.Tensor,
+    out_max: torch.Tensor,
+    out_logsum: torch.Tensor,
     part_max: torch.Tensor,
     part_sum: torch.Tensor,
     rows: int,
@@ -189,11 +214,25 @@ def _lse_rows(
     _lse_reduce_kernel[(rows,)](
         part_max,
         part_sum,
-        out_lse,
+        temps,
+        out_max,
+        out_logsum,
         NUM_BLOCKS=num_blocks,
         BLOCK_N=block_n,
         num_warps=4,
     )
+
+
+def _workspace_vector(ws, key, rows, device):
+    value = ws.get(key)
+    if (
+        value is None
+        or value.numel() < rows
+        or value.device != device
+    ):
+        value = torch.empty(rows, dtype=torch.float32, device=device)
+        ws[key] = value
+    return value
 
 
 def spec_verify_sample(
@@ -226,7 +265,8 @@ def spec_verify_sample(
     _lse_rows(
         target_logits[:rows_t],
         target_temps[:rows_t],
-        ws["p_lse"],
+        _workspace_vector(ws, "p_max", rows_t, target_logits.device),
+        _workspace_vector(ws, "p_logsum", rows_t, target_logits.device),
         ws["p_part_max"],
         ws["p_part_sum"],
         rows_t,
@@ -246,7 +286,8 @@ def spec_verify_sample(
     _lse_rows(
         active_draft_logits,
         active_draft_temps,
-        ws["q_lse"],
+        _workspace_vector(ws, "q_max", rows_d, draft_logits.device),
+        _workspace_vector(ws, "q_logsum", rows_d, draft_logits.device),
         ws["q_part_max"],
         ws["q_part_sum"],
         rows_d,
@@ -256,8 +297,10 @@ def spec_verify_sample(
     _spec_ratio_kernel[(B, k)](
         target_logits,
         draft_logits,
-        ws["p_lse"],
-        ws["q_lse"],
+        _workspace_vector(ws, "p_max", rows_t, target_logits.device),
+        _workspace_vector(ws, "p_logsum", rows_t, target_logits.device),
+        _workspace_vector(ws, "q_max", rows_d, target_logits.device),
+        _workspace_vector(ws, "q_logsum", rows_d, target_logits.device),
         target_temps,
         draft_temps,
         draft_tokens,
@@ -280,8 +323,10 @@ def spec_verify_sample(
     _resid_partial_kernel[(rows_r, num_blocks)](
         target_logits,
         draft_logits,
-        ws["p_lse"],
-        ws["q_lse"],
+        _workspace_vector(ws, "p_max", rows_t, target_logits.device),
+        _workspace_vector(ws, "p_logsum", rows_t, target_logits.device),
+        _workspace_vector(ws, "q_max", rows_d, target_logits.device),
+        _workspace_vector(ws, "q_logsum", rows_d, target_logits.device),
         target_temps,
         draft_temps,
         inv_map if use_map else ws["p_lse"],
