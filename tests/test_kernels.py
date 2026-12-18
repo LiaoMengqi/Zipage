@@ -466,6 +466,32 @@ def test_prepare_prefill_mixed_decode_worker_uses_last_token():
     reset_context()
 
 
+def test_prepare_prefill_worker_consumes_only_serialized_chunk_tokens():
+    from zipage.engine.model_runner import ModelRunner
+    from zipage.engine.sequence import Sequence
+    from zipage.utils.context import reset_context
+
+    runner = object.__new__(ModelRunner)
+    runner.block_size = 64
+    runner.is_hybrid = False
+    runner.score_window_tokens = 8
+
+    seq = Sequence(list(range(20)))
+    # Worker-side copy after chunk-only serialization.
+    seq.token_ids = []
+    seq.input_tokens = [10, 11, 12, 13]
+    seq.block_table = [2]
+    seq.score_block_table = [3]
+    seq.prefill_pos = 4
+    seq.prefill_chunk_len = 4
+    seq.kv_len = 4
+    input_ids, positions = runner.prepare_prefill([seq])
+    assert input_ids.tolist() == [10, 11, 12, 13]
+    assert positions.tolist() == [4, 5, 6, 7]
+    assert seq.prefill_pos == 8 and seq.kv_len == 8
+    reset_context()
+
+
 @pytest.mark.skipif(not cuda_available, reason="CUDA required")
 def test_prepare_score_block_tables_falls_back_before_padding():
     from zipage.engine.model_runner import ModelRunner

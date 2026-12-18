@@ -140,6 +140,25 @@ class ModelRunner:
         self._spec_rng = random.Random(20261217)
         self.world_size = config.tensor_parallel_size
         self.rank = rank
+        ipc_id = getattr(config, "tp_ipc_id", None) or str(port)
+        self.shm_name = f"zipage_{ipc_id}"
+        self.compress_shm_name = f"zipage_compress_{ipc_id}"
+        max_pages = max(
+            int(self.max_blocks_per_seq),
+            int(self.min_cache_pages),
+            (
+                int(config.max_model_len * self.dynamic_cache_ratio)
+                // self.block_size
+                if self.dynamic_cache_ratio > 0
+                else 0
+            ),
+        )
+        self.shm_size = max(
+            8 * 1024 * 1024,
+            1024 * 1024
+            + int(config.max_num_batched_tokens) * 32
+            + int(config.max_num_seqs) * (max_pages * 64 + 2048),
+        )
         self.event = event
         self.compress_event = compress_event
         self.compress_done_event = compress_done_event
@@ -293,15 +312,19 @@ class ModelRunner:
 
         if self.world_size > 1:
             if rank == 0:
-                self.shm = SharedMemory(name="zipage", create=True, size=2**20)
+                self.shm = SharedMemory(
+                    name=self.shm_name, create=True, size=self.shm_size
+                )
                 self.compress_shm = SharedMemory(
-                    name="compress", create=True, size=2**20
+                    name=self.compress_shm_name,
+                    create=True,
+                    size=self.shm_size,
                 )
                 dist.barrier()
             else:
                 dist.barrier()
-                self.shm = SharedMemory(name="zipage")
-                self.compress_shm = SharedMemory(name="compress")
+                self.shm = SharedMemory(name=self.shm_name)
+                self.compress_shm = SharedMemory(name=self.compress_shm_name)
                 self.loop()
 
     def exit(self):
@@ -361,27 +384,34 @@ class ModelRunner:
         assert self.world_size > 1 and self.rank == 0
         data = pickle.dumps([method_name, *args])
         n = len(data)
+        required = n + 4
+
+        def write_payload(shm):
+            if required > len(shm.buf):
+                raise RuntimeError(
+                    f"TP shared-memory message requires {required} bytes, "
+                    f"exceeds capacity {len(shm.buf)}"
+                )
+            shm.buf[0:4] = n.to_bytes(4, "little")
+            shm.buf[4 : n + 4] = data
+
         if method_name == "run":
-            self.shm.buf[0:4] = n.to_bytes(4, "little")
-            self.shm.buf[4 : n + 4] = data
+            write_payload(self.shm)
             for event in self.event:
                 event.set()
         elif method_name == "compress":
-            self.compress_shm.buf[0:4] = n.to_bytes(4, "little")
-            self.compress_shm.buf[4 : n + 4] = data
+            write_payload(self.compress_shm)
             for event in self.compress_event:
                 event.set()
         else:
             # exit
-            self.compress_shm.buf[0:4] = n.to_bytes(4, "little")
-            self.compress_shm.buf[4 : n + 4] = data
+            write_payload(self.compress_shm)
             for event in self.compress_event:
                 event.set()
             for event in self.compress_done_event:
                 event.wait()
                 event.clear()
-            self.shm.buf[0:4] = n.to_bytes(4, "little")
-            self.shm.buf[4 : n + 4] = data
+            write_payload(self.shm)
             for event in self.event:
                 event.set()
 
@@ -1121,8 +1151,13 @@ class ModelRunner:
 
             if mixed_decode:
                 query_tokens = [seq.last_token]
-            else:
+            elif getattr(seq, "token_ids", None):
                 query_tokens = seq.token_ids[start_pos:end_pos]
+            else:
+                # Worker-side Sequence only carries the current chunk tokens;
+                # the absolute logical positions remain in prefill_pos/
+                # prefill_chunk_len.
+                query_tokens = list(getattr(seq, "input_tokens", ()))
             input_ids.extend(query_tokens)
             positions.extend(range(start_pos, end_pos))
             q_base = cu_seqlens_q[-1]

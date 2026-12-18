@@ -881,12 +881,27 @@ def test_sequence_pickle_roundtrip_preserves_worker_fields():
     assert clone.priority == 5
     assert clone.last_token == 99
     assert clone.token_ids == []  # deliberately omitted for prefilled worker
+    assert clone.input_tokens == [99]
 
     fresh = Sequence(list(range(100)), SamplingParams(temperature=0.7))
     fresh_clone = pickle.loads(pickle.dumps(fresh))
     assert fresh_clone.request_id == fresh.request_id
-    assert fresh_clone.token_ids == fresh.token_ids
+    assert fresh_clone.token_ids == []
+    assert fresh_clone.input_tokens == fresh.token_ids
     assert fresh_clone.score_block_table == []
+
+
+def test_sequence_pickle_only_ships_current_prefill_chunk():
+    seq = Sequence(
+        list(range(100000)), SamplingParams(temperature=1.0, max_tokens=4)
+    )
+    seq.prefill_pos = 512
+    seq.prefill_chunk_len = 256
+    blob = pickle.dumps(seq)
+    clone = pickle.loads(blob)
+    assert clone.input_tokens == list(range(512, 768))
+    assert clone.token_ids == []
+    assert len(blob) < 50_000
 
 
 def test_concurrent_reset_commands_notify_all_and_reset_once():

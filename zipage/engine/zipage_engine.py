@@ -7,6 +7,7 @@ from transformers import AutoTokenizer
 import torch.multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
+import uuid
 
 from zipage.config import Config, normalize_engine_kwargs
 from zipage.sampling_params import SamplingParams
@@ -41,6 +42,10 @@ class LLMEngine:
         self.compress_done_events = []
         ctx = mp.get_context("spawn")
         port = kwargs.get("port", 2333)
+        if config.tensor_parallel_size > 1:
+            # Unique per-engine shared-memory names allow multiple TP engines
+            # in the same IPC namespace and avoid stale-name collisions.
+            config.tp_ipc_id = uuid.uuid4().hex
         for i in range(1, config.tensor_parallel_size):
             event = ctx.Event()
             compress_event = ctx.Event()

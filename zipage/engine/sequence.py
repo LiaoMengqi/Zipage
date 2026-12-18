@@ -56,6 +56,9 @@ class Sequence:
         self.prefix_cache_len = 0
         self._prefix_cache_pending = False
         self._prefix_restore_attempted = False
+        # Tokens for just the next prefill chunk, populated only in the
+        # worker-side serialized copy (never the full prompt).
+        self.input_tokens = []
         # Actual prefill query tokens processed in the current turn.  Kept
         # separate from num_prompt_tokens because session reuse/cached
         # prefixes mean the full prompt is not recomputed every turn.
@@ -141,6 +144,17 @@ class Sequence:
         state = self.__dict__.copy()
         if self.prefilled:
             state["token_ids"] = None
+            state["input_tokens"] = (
+                [self.last_token]
+                if getattr(self, "_mixed_decode", False)
+                else []
+            )
+        else:
+            start = int(self.prefill_pos)
+            chunk = int(self.prefill_chunk_len)
+            end = start + chunk if chunk > 0 else len(self.token_ids)
+            state["token_ids"] = None
+            state["input_tokens"] = list(self.token_ids[start:end])
         return state
 
     def __setstate__(self, state):
@@ -149,3 +163,5 @@ class Sequence:
             # Worker-side prefilled sequences intentionally omit the prompt
             # token list to avoid shipping it over shared memory every step.
             self.token_ids = []
+        if not hasattr(self, "input_tokens"):
+            self.input_tokens = []
