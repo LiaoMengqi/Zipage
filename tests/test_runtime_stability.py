@@ -683,3 +683,35 @@ def test_priority_preemption_threshold_and_per_request_limit():
     batch, is_prefill = sch.schedule()
     assert not is_prefill and low in batch
     assert high in sch.waiting and sch.preempt_count == 0
+
+
+def test_scheduler_skips_unallocatable_new_request_and_tries_next():
+    cfg = SimpleNamespace(
+        max_num_seqs=2,
+        max_concurrency=2,
+        max_num_batched_tokens=8,
+        eos=-999,
+        num_kvcache_blocks=1,
+        kvcache_block_size=4,
+        max_cache_blocks_per_seq=1,
+        enable_prefix_cache=False,
+        dynamic_cache_ratio=0.0,
+        min_cache_pages=2,
+        score_window_tokens=2,
+    )
+    sch = Scheduler(cfg)
+    sp_low = SamplingParams(temperature=1.0, max_tokens=8, priority=0)
+    sp_high = SamplingParams(temperature=1.0, max_tokens=8, priority=5)
+    active = Sequence(list(range(10)), sp_low)
+    assert sch.block_manager.ensure_prefill_blocks(active, 4)
+    active.kv_len = 2
+    active.prefill_pos = 2
+    sch.waiting.append(active)
+    assert not sch.block_manager.free_block_ids
+    blocked = Sequence([100, 101, 102, 103], sp_high)
+    sch.add(blocked)
+    batch, is_prefill = sch.schedule()
+    # The high-priority new request cannot allocate without any free page;
+    # it must be skipped for this pass so the active continuation can run.
+    assert is_prefill and batch == [active]
+    assert blocked in sch.waiting

@@ -227,6 +227,7 @@ class Scheduler:
             self.running and self.waiting and self._last_was_prefill
         )
         scheduled_ids = set()
+        skipped_ids = set()
         # max_num_seqs bounds all simultaneously active sequences: decoding
         # sequences, partially prefilled waiting sequences, and newly started
         # prefills.  Counting only the current prefill batch allowed the
@@ -240,7 +241,7 @@ class Scheduler:
             active_count = self._preempt_for_priority_waiting(active_count)
         while allow_prefill and self.waiting and len(prefilling_seqs) < self.max_num_seqs:
             picked = self._pick_waiting_for_prefill(
-                scheduled_ids, active_count
+                scheduled_ids | skipped_ids, active_count
             )
             if picked is None:
                 break
@@ -283,7 +284,10 @@ class Scheduler:
                 if not self.block_manager.may_compress(
                     seq, reserve_blocks=decode_reserve
                 ):
-                    break
+                    if is_new and self._is_active_waiting(seq):
+                        active_count += 1
+                    skipped_ids.add(seq.request_id)
+                    continue
                 need_compress = True
                 available_slots = page_capacity - (max_pages - 1) * self.block_size
             else:
@@ -308,7 +312,10 @@ class Scheduler:
                 ) * self.block_size - seq.kv_len
                 chunk_len = min(chunk_len, allocatable)
                 if chunk_len <= 0:
-                    break
+                    if is_new and self._is_active_waiting(seq):
+                        active_count += 1
+                    skipped_ids.add(seq.request_id)
+                    continue
                 if not self.block_manager.ensure_prefill_blocks(
                     seq, seq.kv_len + chunk_len
                 ):
