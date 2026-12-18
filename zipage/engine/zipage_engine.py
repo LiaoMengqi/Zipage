@@ -12,6 +12,7 @@ from zipage.config import Config, normalize_engine_kwargs
 from zipage.sampling_params import SamplingParams
 from zipage.engine.sequence import Sequence, SequenceStatus
 from zipage.engine.block_manager import BlockPrefixIndex
+from zipage.engine.prefix_state_cache import PrefixStateCoordinator
 from zipage.engine.scheduler import Scheduler
 from zipage.engine.model_runner import ModelRunner
 from zipage.engine.request import RequestHandle, StreamEvent
@@ -321,151 +322,32 @@ class LLMEngine:
             _, sid = min(candidates)
         return self.close_session(sid, reason="evicted")
 
-    def _assign_auto_prefix_boundary(self, seq) -> None:
-        """Pick an automatic snapshot boundary from shared prompt prefixes.
-
-        Common prefixes are discovered from per-block hash chains (the same
-        hashing scheme used by ``BlockManager``), independent of chat
-        templates or system/tools semantics.  Boundaries are block-aligned.
-        """
-        if not self._prefix_state_enabled():
-            return
-        chain: list[int] = []
-        cached = None
-        try:
-            chain = self._block_prefix_index.chain_hashes(seq.token_ids)
-            common = self._block_prefix_index.common_prefix_tokens_from_hashes(
-                chain
+    def _get_prefix_state(self):
+        coordinator = getattr(self, "_prefix_state", None)
+        if coordinator is None:
+            scheduler = getattr(self, "scheduler", None)
+            coordinator = PrefixStateCoordinator(
+                self.model_runner,
+                getattr(scheduler, "block_manager", None),
+                getattr(self, "_block_prefix_index", None),
+                record_event=lambda name: self.time_record.__setitem__(
+                    name, self.time_record.get(name, 0) + 1
+                ),
             )
-        except Exception:
-            common = 0
-        try:
-            # Also probe the snapshot cache directly by block-chain hash.
-            # This keeps a cached snapshot usable even after its original
-            # prompt hash chain has been evicted from the recent-prompt index.
-            lookup = getattr(self.model_runner, "lookup_state_prefix", None)
-            cached = lookup(chain) if lookup is not None else None
-            if cached is not None:
-                common = max(common, int(cached.get("prefix_len", 0) or 0))
-        except Exception:
-            pass
-        try:
-            self._block_prefix_index.add_hashes(chain)
-        except Exception:
-            pass
-        block_size = self._block_prefix_index.block_size
-        # Leave at least one token so the boundary can still be restored for
-        # an identical-length prompt.
-        common = min(
-            common,
-            max(0, (len(seq.token_ids) - 1) // block_size) * block_size,
-        )
-        min_match = int(getattr(self._block_prefix_index, "block_size", 1))
-        if common < min_match or common >= len(seq.token_ids):
-            return
-        config = getattr(self.model_runner, "config", None)
-        if not getattr(config, "is_hybrid", False) and cached is None:
-            # For full-attention models the state snapshot is an opaque
-            # compressed KV state; short uncompressed prefixes are handled by
-            # the exact block cache.  Only split at a boundary that will have
-            # gone through compression.
-            try:
-                page_capacity = (
-                    self.scheduler.block_manager.max_pages_for(seq) * block_size
-                )
-            except Exception:
-                page_capacity = 0
-            if common <= page_capacity:
-                return
-        seq.prefix_cache_len = int(common)
-        n_blocks = common // block_size
-        seq._prefix_block_hashes = chain[:n_blocks]
-        seq._prefix_cache_key = chain[n_blocks - 1]
-        seq._prefix_cache_pending = True
+            self._prefix_state = coordinator
+        return coordinator
+
+    def _assign_auto_prefix_boundary(self, seq) -> None:
+        self._get_prefix_state().assign_boundary(seq)
 
     def _prefix_state_enabled(self) -> bool:
-        config = getattr(self.model_runner, "config", None)
-        if config is None or not getattr(config, "enable_prefix_cache", False):
-            return False
-        if getattr(config, "is_hybrid", False):
-            return True
-        return bool(getattr(config, "enable_compressed_prefix_cache", False))
+        return self._get_prefix_state().enabled()
 
     def _try_restore_state_prefix(self, seq) -> bool:
-        """Attach a cached state snapshot (KV/scores and optional GDN/MTP)."""
-        if not self._prefix_state_enabled():
-            return False
-        prefix_len = int(getattr(seq, "prefix_cache_len", 0) or 0)
-        if prefix_len <= 0 or prefix_len > len(seq.token_ids):
-            return False
-        hashes = getattr(seq, "_prefix_block_hashes", None)
-        if hashes is None:
-            hashes = self._block_prefix_index.chain_hashes(seq.token_ids)
-        n_blocks = prefix_len // self._block_prefix_index.block_size
-        if n_blocks <= 0:
-            return False
-        entry = self.model_runner.lookup_state_prefix(
-            list(hashes[:n_blocks])
-        )
-        if entry is None:
-            self.time_record["prefix_cache_misses"] += 1
-            return False
-        previous_compressed = bool(getattr(seq, "compressed", False))
-        # Set this before ensure_prefill_blocks(): compressed KV pages must not
-        # be registered as ordinary token-hash blocks.
-        seq.compressed = bool(entry.get("compressed", False))
-        block_manager = self.scheduler.block_manager
-        if not block_manager.ensure_prefill_blocks(seq, entry["kv_len"]):
-            seq.compressed = previous_compressed
-            self.time_record["prefix_cache_misses"] += 1
-            return False
-        if not self.model_runner.restore_state_prefix(seq, entry):
-            block_manager.deallocate(seq)
-            seq.compressed = previous_compressed
-            self.time_record["prefix_cache_misses"] += 1
-            return False
-        seq.prefill_pos = int(entry["prefix_len"])
-        seq.kv_len = int(entry["kv_len"])
-        seq.num_cached_tokens = seq.kv_len
-        seq.compressed = bool(entry["compressed"])
-        # If this is a shorter cached boundary than the newly discovered
-        # common prefix, continue prefilling up to the new boundary and
-        # capture a longer snapshot there.
-        seq._prefix_cache_pending = bool(
-            int(getattr(seq, "prefix_cache_len", 0) or 0) > seq.prefill_pos
-        )
-        seq._prefix_cache_hit = True
-        self.time_record["prefix_cache_hits"] += 1
-        return True
+        return self._get_prefix_state().try_restore(seq)
 
     def _maybe_capture_state_prefix(self, seqs) -> None:
-        """Snapshot hybrid or compressed full-attention state at prefix end."""
-        if not self._prefix_state_enabled():
-            return
-        for seq in seqs:
-            if not getattr(seq, "_prefix_cache_pending", False):
-                continue
-            prefix_len = int(getattr(seq, "prefix_cache_len", 0) or 0)
-            if prefix_len <= 0 or seq.prefill_pos < prefix_len:
-                continue
-            seq._prefix_cache_pending = False
-            config = getattr(self.model_runner, "config", None)
-            if not getattr(config, "is_hybrid", False) and not getattr(
-                seq, "compressed", False
-            ):
-                continue
-            key = getattr(seq, "_prefix_cache_key", None)
-            if key is None:
-                key = self._block_prefix_index.hash_prefix(
-                    seq.token_ids, prefix_len
-                )
-            if (
-                seq.prefill_pos == prefix_len
-                and self.model_runner.capture_state_prefix(
-                    seq, prefix_len, key=key
-                )
-            ):
-                self.time_record["prefix_cache_captures"] += 1
+        self._get_prefix_state().maybe_capture(seqs)
 
     def abort(self, request_id: str, reason: str = "abort") -> bool:
         with self._condition:
@@ -694,7 +576,7 @@ class LLMEngine:
         if base_limit is not None and hasattr(self.scheduler, "max_num_seqs"):
             self.scheduler.max_num_seqs = base_limit
         try:
-            self._block_prefix_index.clear()
+            self._get_prefix_state().reset()
         except Exception:
             pass
         self._spec_serial_rr = 0

@@ -3,6 +3,7 @@ from collections import deque
 from zipage.config import Config
 from zipage.engine.sequence import Sequence, SequenceStatus
 from zipage.engine.block_manager import BlockManager
+from zipage.engine.scheduling_policy import SchedulingPolicy
 from typing import Optional
 import time
 
@@ -49,6 +50,7 @@ class Scheduler:
             getattr(config, "enable_mixed_chunk", False)
         )
         self.last_mixed_decode_count = 0
+        self.policy = SchedulingPolicy(self)
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -66,155 +68,19 @@ class Scheduler:
 
     @staticmethod
     def _is_active_waiting(seq: Sequence) -> bool:
-        return bool(seq.block_table or seq.prefill_pos > 0 or seq.kv_len > 0)
+        return SchedulingPolicy.is_active_waiting(seq)
 
-    @staticmethod
-    def _priority(seq) -> int:
-        return int(getattr(seq, "priority", 0) or 0)
-
-    def _cache_affinity(self, seq: Sequence) -> int:
-        return max(
-            int(getattr(seq, "num_cached_tokens", 0) or 0),
-            int(getattr(seq, "prefix_cache_len", 0) or 0),
-        )
-
-    def _pick_waiting_for_prefill(
-        self, scheduled_ids: set, active_count: int
-    ) -> tuple[int, bool] | None:
-        """Pick a waiting request; active partial prefills are never windowed out."""
-        best_idx = None
-        best_is_new = True
-        best_score = None
-        # Already-active partial prefills can have been rotated behind new
-        # requests.  Scan the whole waiting queue for them so a bounded
-        # cache-aware window can never starve an in-progress prefill.
-        for idx, candidate in enumerate(self.waiting):
-            if (
-                candidate.request_id in scheduled_ids
-                or candidate.require_compress
-                or not self._is_active_waiting(candidate)
-            ):
-                continue
-            score = (
-                self._priority(candidate),
-                1,
-                self._cache_affinity(candidate),
-            )
-            if best_score is None or score > best_score:
-                best_score = score
-                best_idx = idx
-                best_is_new = False
-        scan_limit = (
-            self.cache_aware_window if self.cache_aware_waiting else 1
-        )
-        for idx in range(min(scan_limit, len(self.waiting))):
-            candidate = self.waiting[idx]
-            if (
-                candidate.request_id in scheduled_ids
-                or candidate.require_compress
-            ):
-                continue
-            if self._is_active_waiting(candidate):
-                continue
-            if active_count >= self.max_num_seqs:
-                continue
-            score = (
-                self._priority(candidate),
-                0,
-                self._cache_affinity(candidate),
-            )
-            if best_score is None or score > best_score:
-                best_score = score
-                best_idx = idx
-                best_is_new = True
-        if best_idx is None:
-            return None
-        return best_idx, best_is_new
+    def _pick_waiting_for_prefill(self, scheduled_ids: set, active_count: int):
+        return self.policy.pick_waiting_for_prefill(scheduled_ids, active_count)
 
     def _decode_page_reserve(self) -> int:
-        """Pages kept free so every running decode covers its next step."""
-        reserve = 0
-        horizon = max(1, int(getattr(self, "speculative_tokens", 0) or 0) + 1)
-        for seq in self.running:
-            if seq.require_compress:
-                continue
-            available_slots = (
-                len(seq.block_table) * self.block_size - seq.kv_len
-            )
-            if (
-                available_slots < horizon
-                and len(seq.block_table)
-                < self.block_manager.max_pages_for(seq)
-            ):
-                reserve += 1
-        return reserve
+        return self.policy.decode_page_reserve()
 
-    def _select_preemption_victim(self, current) -> int | None:
-        """Pick the lowest-priority (then youngest) preemptible running seq."""
-        current_priority = self._priority(current)
-        best_idx = None
-        best_key = None
-        for idx, candidate in enumerate(self.running):
-            if candidate.require_compress:
-                continue
-            priority = self._priority(candidate)
-            if (
-                priority
-                > current_priority + self.priority_preemption_threshold
-            ):
-                continue
-            if (
-                self.max_preemptions_per_request
-                and int(getattr(candidate, "preemptions", 0) or 0)
-                >= self.max_preemptions_per_request
-            ):
-                continue
-            key = (priority, -idx)
-            if best_key is None or key < best_key:
-                best_key = key
-                best_idx = idx
-        return best_idx
+    def _select_preemption_victim(self, current):
+        return self.policy.select_preemption_victim(current)
 
     def _preempt_for_priority_waiting(self, active_count: int) -> int:
-        """Admit higher-priority waiting work by evicting lower-priority running."""
-        while active_count >= self.max_num_seqs:
-            candidate = None
-            for seq in self.waiting:
-                if self._is_active_waiting(seq) or seq.require_compress:
-                    continue
-                if candidate is None or self._priority(seq) > self._priority(candidate):
-                    candidate = seq
-            if candidate is None:
-                break
-            candidate_priority = self._priority(candidate)
-            victim_idx = None
-            victim_key = None
-            for idx, seq in enumerate(self.running):
-                if seq.require_compress:
-                    continue
-                priority = self._priority(seq)
-                if (
-                    priority + self.priority_preemption_threshold
-                    >= candidate_priority
-                ):
-                    continue
-                if (
-                    self.max_preemptions_per_request
-                    and int(getattr(seq, "preemptions", 0) or 0)
-                    >= self.max_preemptions_per_request
-                ):
-                    continue
-                key = (priority, -idx)
-                if victim_key is None or key < victim_key:
-                    victim_key = key
-                    victim_idx = idx
-            if victim_idx is None:
-                break
-            victim = self.running[victim_idx]
-            del self.running[victim_idx]
-            self.preempt(victim)
-            active_count -= 1
-        return active_count
+        return self.policy.preempt_for_priority_waiting(active_count)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         self.last_mixed_decode_count = 0
