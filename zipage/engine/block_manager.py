@@ -229,6 +229,10 @@ class BlockManager:
             seq.kv_len += self.block_size
             seq.prefill_pos += self.block_size
             seq.num_cached_tokens = seq.kv_len
+            seq.prefix_hit_tokens = (
+                int(getattr(seq, "prefix_hit_tokens", 0) or 0)
+                + self.block_size
+            )
         # Shared prefix blocks already have valid chain hashes.  Do not make
         # the next postprocess walk them again.
         seq.committed_blocks = max(

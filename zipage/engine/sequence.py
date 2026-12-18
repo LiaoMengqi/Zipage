@@ -48,6 +48,9 @@ class Sequence:
         self.time_prefilled=0
         self.time_finished=0
         self._metrics_recorded = False
+        self.prefix_hit_tokens = 0
+        self._recompute_tokens = 0
+        self._recompute_counted_prefill = 0
         self.finish_reason: str | None = None
         self.session_id: str | None = None
         self.persistent = False
@@ -63,6 +66,9 @@ class Sequence:
         # separate from num_prompt_tokens because session reuse/cached
         # prefixes mean the full prompt is not recomputed every turn.
         self._turn_prefill_tokens = 0
+        self.prefix_hit_tokens = 0
+        self._recompute_tokens = 0
+        self._recompute_counted_prefill = 0
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos

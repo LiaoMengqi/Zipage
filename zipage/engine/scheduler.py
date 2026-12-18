@@ -339,6 +339,17 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         assert seq.require_compress == False
         self.preempt_count += 1
+        prefill_done = int(
+            getattr(seq, "_turn_prefill_tokens", 0) or 0
+        )
+        counted = int(
+            getattr(seq, "_recompute_counted_prefill", 0) or 0
+        )
+        if prefill_done > counted:
+            seq._recompute_tokens = int(
+                getattr(seq, "_recompute_tokens", 0) or 0
+            ) + (prefill_done - counted)
+            seq._recompute_counted_prefill = prefill_done
         seq.preemptions = int(getattr(seq, "preemptions", 0) or 0) + 1
         seq.status = SequenceStatus.WAITING
         # Preemption restarts from the full token sequence; clear compressed

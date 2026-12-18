@@ -1042,3 +1042,96 @@ def test_sampler_mixed_temperature_keeps_greedy_row_exact():
     temperatures = torch.tensor([0.0, 1.0], device=device)
     out = sampler(logits, temperatures, None, greedy=False)
     assert out[0].item() == 1
+
+
+def test_engine_exit_releases_runner_and_unregisters_atexit():
+    import atexit
+    import gc
+    import weakref
+
+    class DummyRunner:
+        def call(self, method):
+            pass
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._exited = False
+    engine._exiting = False
+    engine.stop = lambda: None
+    engine.executor = SimpleNamespace(shutdown=lambda wait: None)
+    runner = DummyRunner()
+    runner_ref = weakref.ref(runner)
+    engine.model_runner = runner
+    engine.ps = []
+    engine._prefix_state = SimpleNamespace(model_runner=runner)
+    atexit.register(engine.exit)
+    engine.exit()
+    assert engine._exited is True
+    assert not hasattr(engine, "model_runner")
+    assert engine._prefix_state is None
+    del engine, runner
+    gc.collect()
+    assert runner_ref() is None
+
+
+def test_engine_exit_timeout_leaves_retryable_state():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._exited = False
+    engine._exiting = False
+
+    def timeout():
+        raise TimeoutError("Serving thread is still running")
+
+    engine.stop = timeout
+    with pytest.raises(TimeoutError):
+        engine.exit()
+    assert engine._exited is False
+    assert engine._exiting is False
+
+
+def test_engine_stop_raises_when_serve_thread_does_not_join():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._stop_event = threading.Event()
+    engine._condition = threading.Condition(threading.RLock())
+    engine._serve_thread = SimpleNamespace(
+        is_alive=lambda: True,
+        join=lambda timeout: None,
+    )
+    with pytest.raises(TimeoutError, match="Serving thread"):
+        engine.stop()
+
+
+def test_engine_rejects_new_requests_after_serve_failure():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._condition = threading.Condition(threading.RLock())
+    engine._request_handles = {}
+    engine._serve_error = RuntimeError("serve died")
+    engine._exited = False
+    with pytest.raises(RuntimeError, match="reset required"):
+        engine.add_request(
+            [1],
+            SamplingParams(temperature=1.0, max_tokens=4),
+            request_id="new",
+        )
+
+
+def test_metrics_separate_prefix_hits_compute_and_recompute():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.time_record = defaultdict(int)
+    engine._monitor_state = engine._new_monitor_state()
+    seq = Sequence(
+        list(range(10000)),
+        SamplingParams(temperature=1.0, max_tokens=4),
+    )
+    seq.prefix_hit_tokens = 8000
+    seq._turn_prefill_tokens = 12000
+    seq._recompute_tokens = 10000
+    seq.time_arrived = 1.0
+    seq.time_prefilled = 1.1
+    seq.time_finished = 2.0
+    engine._record_finished_metrics(seq, "r")
+    metrics = engine.get_monitor_metrics()
+    assert metrics["prefix_hit_tokens_total"] == 8000
+    assert metrics["prefill_compute_tokens_total"] == 12000
+    assert metrics["recompute_tokens_total"] == 10000
+    assert metrics["recent"][0]["prefix_hit_tokens"] == 8000
+    assert metrics["recent"][0]["recompute_tokens"] == 10000

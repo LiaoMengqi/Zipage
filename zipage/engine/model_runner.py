@@ -131,6 +131,7 @@ class ModelRunner:
         )
         self._state_prefix_lock = threading.Lock()
         self._state_prefix_pending: set[bytes] = set()
+        self._prefix_capture_threads: set[threading.Thread] = set()
         self._prefix_cache_epoch = 0
         self._hybrid_gdn_modules = None
         self._spec_surv = None
@@ -328,6 +329,12 @@ class ModelRunner:
                 self.loop()
 
     def exit(self):
+        # Let background D2H snapshots finish before tearing down GPU state.
+        for thread in list(
+            getattr(self, "_prefix_capture_threads", ()) or ()
+        ):
+            if thread is not threading.current_thread():
+                thread.join()
         if self.world_size > 1:
             self.shm.close()
             self.compress_shm.close()
@@ -984,7 +991,14 @@ class ModelRunner:
                 name="zipage-prefix-cache",
                 daemon=True,
             )
-            thread.start()
+            with self._state_prefix_lock:
+                self._prefix_capture_threads.add(thread)
+            try:
+                thread.start()
+            except Exception:
+                with self._state_prefix_lock:
+                    self._prefix_capture_threads.discard(thread)
+                raise
             return True
         except Exception as exc:
             if reserved_bytes:
@@ -992,6 +1006,9 @@ class ModelRunner:
             with self._state_prefix_lock:
                 if epoch == self._prefix_cache_epoch:
                     self._state_prefix_pending.discard(key)
+                threads = getattr(self, "_prefix_capture_threads", None)
+                if threads is not None:
+                    threads.discard(threading.current_thread())
             print(
                 f"[zipage] state prefix cache capture failed: {exc}",
                 flush=True,
@@ -1034,6 +1051,9 @@ class ModelRunner:
             with self._state_prefix_lock:
                 if epoch == self._prefix_cache_epoch:
                     self._state_prefix_pending.discard(key)
+                threads = getattr(self, "_prefix_capture_threads", None)
+                if threads is not None:
+                    threads.discard(threading.current_thread())
 
     @torch.inference_mode()
     def restore_state_prefix(self, seq, entry) -> bool:

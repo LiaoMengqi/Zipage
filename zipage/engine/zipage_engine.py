@@ -141,6 +141,8 @@ class LLMEngine:
         self._serve_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._serve_error: Exception | None = None
+        self._exited = False
+        self._exiting = False
         self._reset_callbacks: list = []
         self._session_evict_callbacks: list = []
         self._session_last_used: dict[str, float] = {}
@@ -148,15 +150,27 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        if getattr(self, "_exited", False):
+        if getattr(self, "_exited", False) or getattr(
+            self, "_exiting", False
+        ):
             return
-        self._exited = True
-        self.stop()
-        self.executor.shutdown(wait=True)
-        self.model_runner.call("exit")
-        del self.model_runner
-        for p in self.ps:
-            p.join()
+        self._exiting = True
+        try:
+            self.stop()
+            self.executor.shutdown(wait=True)
+            # Coordinator holds the ModelRunner (and its callback holds the
+            # engine).  Break both references before dropping the runner.
+            self._prefix_state = None
+            runner = getattr(self, "model_runner", None)
+            if runner is not None:
+                runner.call("exit")
+                del self.model_runner
+            for p in getattr(self, "ps", ()):
+                p.join()
+            atexit.unregister(self.exit)
+            self._exited = True
+        finally:
+            self._exiting = False
 
     def add_request(
         self,
@@ -182,6 +196,12 @@ class LLMEngine:
         if request_id is None:
             request_id = str(next(self._request_counter))
         with self._condition:
+            if getattr(self, "_exited", False):
+                raise RuntimeError("Engine has exited")
+            if getattr(self, "_serve_error", None) is not None:
+                raise RuntimeError(
+                    "Engine serving loop failed; reset required"
+                ) from self._serve_error
             if stream and request_id in self._request_handles:
                 raise ValueError(f"duplicate request_id: {request_id}")
             replay_manager = getattr(self.model_runner, "_replay_manager", None)
@@ -793,6 +813,8 @@ class LLMEngine:
             and thread is not threading.current_thread()
         ):
             thread.join(timeout=10)
+            if thread.is_alive():
+                raise TimeoutError("Serving thread is still running")
 
     def _serve_loop(self):
         try:
@@ -1129,6 +1151,9 @@ class LLMEngine:
             "prompt_tokens": 0,
             "prefill_tokens_total": 0,
             "reused_prompt_tokens_total": 0,
+            "prefix_hit_tokens_total": 0,
+            "prefill_compute_tokens_total": 0,
+            "recompute_tokens_total": 0,
             "generation_tokens": 0,
         }
 
@@ -1152,6 +1177,13 @@ class LLMEngine:
             getattr(seq, "_turn_prefill_tokens", 0) or 0
         )
         reused_tokens = max(0, prompt_tokens - prefill_tokens)
+        prefix_hit_tokens = int(
+            getattr(seq, "prefix_hit_tokens", 0) or 0
+        )
+        prefill_compute_tokens = prefill_tokens
+        recompute_tokens = int(
+            getattr(seq, "_recompute_tokens", 0) or 0
+        )
         ttft = (
             max(0.0, first - arrival)
             if arrival > 0.0 and first > 0.0
@@ -1172,6 +1204,9 @@ class LLMEngine:
             "prompt_tokens": prompt_tokens,
             "prefill_tokens": prefill_tokens,
             "reused_prompt_tokens": reused_tokens,
+            "prefix_hit_tokens": prefix_hit_tokens,
+            "prefill_compute_tokens": prefill_compute_tokens,
+            "recompute_tokens": recompute_tokens,
             "output_tokens": output_tokens,
             "ttft_ms": round(ttft * 1000.0, 3) if ttft is not None else None,
             "tpot_ms": round(tpot * 1000.0, 3) if tpot is not None else None,
@@ -1186,6 +1221,9 @@ class LLMEngine:
             state["prompt_tokens"] += prompt_tokens
             state["prefill_tokens_total"] += prefill_tokens
             state["reused_prompt_tokens_total"] += reused_tokens
+            state["prefix_hit_tokens_total"] += prefix_hit_tokens
+            state["prefill_compute_tokens_total"] += prefill_compute_tokens
+            state["recompute_tokens_total"] += recompute_tokens
             state["generation_tokens"] += output_tokens
             if ttft is not None:
                 state["ttft_count"] += 1
@@ -1233,6 +1271,11 @@ class LLMEngine:
             prompt_tokens = state["prompt_tokens"]
             prefill_tokens_total = state["prefill_tokens_total"]
             reused_prompt_tokens_total = state["reused_prompt_tokens_total"]
+            prefix_hit_tokens_total = state["prefix_hit_tokens_total"]
+            prefill_compute_tokens_total = state[
+                "prefill_compute_tokens_total"
+            ]
+            recompute_tokens_total = state["recompute_tokens_total"]
             generation_tokens = state["generation_tokens"]
         ttft_vals = sorted(
             e["ttft_ms"] for e in recent if e.get("ttft_ms") is not None
@@ -1248,6 +1291,9 @@ class LLMEngine:
             "prompt_tokens_total": prompt_tokens,
             "prefill_tokens_total": prefill_tokens_total,
             "reused_prompt_tokens_total": reused_prompt_tokens_total,
+            "prefix_hit_tokens_total": prefix_hit_tokens_total,
+            "prefill_compute_tokens_total": prefill_compute_tokens_total,
+            "recompute_tokens_total": recompute_tokens_total,
             "generation_tokens_total": generation_tokens,
             "ttft": {
                 "count": ttft_count,

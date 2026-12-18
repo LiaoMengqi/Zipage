@@ -129,6 +129,10 @@ class PrefixStateCoordinator:
             int(getattr(seq, "prefix_cache_len", 0) or 0) > seq.prefill_pos
         )
         seq._prefix_cache_hit = True
+        seq.prefix_hit_tokens = (
+            int(getattr(seq, "prefix_hit_tokens", 0) or 0)
+            + int(entry["prefix_len"])
+        )
         self._record("prefix_cache_hits")
         return True
 
