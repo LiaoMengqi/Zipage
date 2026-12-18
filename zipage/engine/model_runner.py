@@ -1030,6 +1030,9 @@ class ModelRunner:
                 "prefix_len": int(prefix_len),
                 "kv_len": int(seq.kv_len),
                 "compressed": bool(seq.compressed),
+                "history_pages": int(
+                    getattr(seq, "history_pages", 0) or 0
+                ),
                 "k": k,
                 "v": v,
                 "scores": scores,
@@ -1144,6 +1147,10 @@ class ModelRunner:
                     seq.request_id, mtp_snap
                 ):
                     self.mtp_runner.free_requests([seq.request_id])
+            seq.history_pages = min(
+                int(entry.get("history_pages", 0) or 0),
+                n_pages,
+            )
             torch.cuda.synchronize()
             return True
         except Exception as exc:

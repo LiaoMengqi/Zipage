@@ -1521,22 +1521,43 @@ class LLMEngine:
             counter = count()
             self._request_counter = counter
         condition = getattr(self, "_condition", None)
-        if condition is not None:
+        batch_ids = []
+        batch_seq_ids = []
+        if condition is not None and hasattr(self, "_pending_commands"):
             with condition:
+                start = len(self._pending_commands)
                 batch_ids = [
                     str(next(counter)) for _ in range(len(prompts))
                 ]
+                for request_id, prompt, sp in zip(
+                    batch_ids, prompts, sampling_params
+                ):
+                    self.add_request(
+                        prompt, sp, request_id=request_id, stream=False
+                    )
+                new_commands = list(self._pending_commands)[start:]
+                add_seqs = [
+                    command[1]
+                    for command in new_commands
+                    if command and command[0] == "add"
+                ]
+                if len(add_seqs) == len(batch_ids):
+                    batch_seq_ids = [seq.request_id for seq in add_seqs]
         else:
             batch_ids = [str(next(counter)) for _ in range(len(prompts))]
-        for request_id, prompt, sp in zip(
-            batch_ids, prompts, sampling_params
-        ):
-            self.add_request(
-                prompt, sp, request_id=request_id, stream=False
-            )
+            for request_id, prompt, sp in zip(
+                batch_ids, prompts, sampling_params
+            ):
+                self.add_request(
+                    prompt, sp, request_id=request_id, stream=False
+                )
+        if not batch_seq_ids:
+            # Compatibility for lightweight engine fakes that do not enqueue
+            # commands through the real add_request path.
+            batch_seq_ids = list(batch_ids)
         self._apply_pending_commands()
         outputs = {}
-        pending = set(batch_ids)
+        pending = set(batch_seq_ids)
         prefill_throughput = decode_throughput = 0.0
         start_time = perf_counter()
         self.reset_logger()
@@ -1573,7 +1594,7 @@ class LLMEngine:
                 pending.remove(request_id)
                 if use_tqdm:
                     pbar.update(1)
-        ordered = [outputs[request_id] for request_id in batch_ids]
+        ordered = [outputs[seq_id] for seq_id in batch_seq_ids]
         results = [
             {
                 "text": self.tokenizer.decode(token_ids),

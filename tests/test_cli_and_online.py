@@ -168,6 +168,32 @@ def test_online_add_abort_and_session_commands(bare_engine):
     assert eng.scheduler.is_finished()
 
 
+def test_generate_maps_batch_to_internal_sequence_ids(bare_engine):
+    eng = bare_engine
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    eng.enable_async_compress = False
+    eng.tokenizer = SimpleNamespace(
+        decode=lambda tokens: ",".join(map(str, tokens)),
+        encode=lambda text: [1],
+    )
+    eng.reset_logger = lambda: None
+    eng.log_step = lambda *args, **kwargs: None
+
+    def fake_step():
+        output = []
+        for seq in list(eng.scheduler.waiting):
+            eng.scheduler.waiting.remove(seq)
+            seq.append_token(7)
+            seq.status = SequenceStatus.FINISHED
+            seq.time_finished = time.time()
+            output.append((seq.request_id, seq.completion_token_ids[:], 0.1))
+        return output, 1
+
+    eng.step = fake_step
+    results = eng.generate(["a", "b"], [sp, sp], use_tqdm=False)
+    assert [item["token_ids"] for item in results] == [[7], [7]]
+
+
 def test_finished_handle_cannot_abort_recreated_request(bare_engine):
     eng = bare_engine
     sp = SamplingParams(temperature=1.0, max_tokens=4)

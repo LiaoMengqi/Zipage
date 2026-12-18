@@ -2037,3 +2037,35 @@ def test_mtp_kv_only_helper_does_not_call_full_decoder_layer(monkeypatch):
     assert k.shape == (3, 1, 4)
     assert v.shape == (3, 1, 4)
     assert torch.equal(used_slots, slots)
+
+
+def test_prefix_restore_preserves_global_score_history_pages(monkeypatch):
+    from zipage.engine.model_runner import ModelRunner
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.kv_cache = torch.zeros(2, 1, 2, 2, 1, 2)
+    runner.attn_score_cache = torch.zeros(1, 2, 2, 1)
+    runner.score_cache = None
+    runner.mtp_runner = None
+    runner._gdn_state_modules = lambda: []
+    seq = SimpleNamespace(
+        block_table=[0],
+        score_block_table=[0],
+        request_id=1,
+        history_pages=0,
+    )
+    entry = {
+        "prefix_len": 2,
+        "kv_len": 2,
+        "compressed": True,
+        "history_pages": 1,
+        "k": torch.zeros(1, 1, 2, 1, 2),
+        "v": torch.zeros(1, 1, 2, 1, 2),
+        "scores": torch.zeros(1, 1, 2, 1),
+        "global_scores": None,
+        "gdn": {},
+        "mtp": None,
+    }
+    assert runner.restore_state_prefix(seq, entry)
+    assert seq.history_pages == 1
