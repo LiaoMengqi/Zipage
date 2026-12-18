@@ -2101,3 +2101,13 @@ def test_mtp_failed_page_allocation_releases_partial_pages():
     assert state.block_table == []
     assert runner.used_pages == set()
     assert sorted(runner.free_pages) == [1, 5]
+
+
+def test_dynamic_kv_planning_clamps_configured_max_to_capacity():
+    from zipage.config import planning_dynamic_pages
+
+    # 50 physical pages fit after reserving linear state.
+    assert planning_dynamic_pages(1_000_000, 6000, 100, 1000) == 50
+    assert planning_dynamic_pages(80, 6000, 100, 1000) == 50
+    assert planning_dynamic_pages(20, 6000, 100, 1000) == 20
+    assert planning_dynamic_pages(0, 6000, 100, 1000) == 0

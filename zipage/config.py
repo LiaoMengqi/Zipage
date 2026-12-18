@@ -102,6 +102,27 @@ def dynamic_kv_page_limit(
     return max(lower, min(upper, dynamic_pages))
 
 
+def planning_dynamic_pages(
+    configured_max: int,
+    available_bytes: int,
+    block_bytes: int,
+    linear_state_bytes: int,
+) -> int:
+    """Clamp the planning upper bound before computing concurrency.
+
+    Explicit max_cache_pages values above physical capacity must not make
+    allocation planning reserve more pages than can ever be allocated.
+    """
+    if int(configured_max) <= 0:
+        return 0
+    max_fit = max(
+        1,
+        (int(available_bytes) - int(linear_state_bytes))
+        // max(1, int(block_bytes)),
+    )
+    return min(int(configured_max), max_fit)
+
+
 def score_cache_extra_blocks(config) -> int:
     """Extra request-local score slots for shared prefix KV blocks.
 

@@ -16,6 +16,7 @@ from zipage.layers.linear import local_kv_head_count
 from zipage.config import (
     Config,
     dynamic_kv_page_limit,
+    planning_dynamic_pages,
     score_cache_extra_blocks,
 )
 from zipage.engine.sequence import Sequence
@@ -599,7 +600,15 @@ class ModelRunner:
                 getattr(config, "max_cache_pages", 0) or 0
             )
             if configured_max > 0:
-                kv_pages_per_seq = max(kv_pages_per_seq, configured_max)
+                kv_pages_per_seq = max(
+                    kv_pages_per_seq,
+                    planning_dynamic_pages(
+                        configured_max,
+                        available_bytes,
+                        block_bytes,
+                        linear_state_bytes,
+                    ),
+                )
         max_concurrency = available_bytes // (
             block_bytes * kv_pages_per_seq + linear_state_bytes
         )
@@ -673,10 +682,16 @@ class ModelRunner:
         # Extra score pages consumed KV-block budget above.  Recompute the
         # number of complete per-request budgets that now fit and keep the
         # scheduler's admission limit consistent with the final allocation.
-        config.max_concurrency = min(
-            config.max_concurrency,
-            config.num_kvcache_blocks // kv_pages_per_seq,
-        )
+        if config.num_kvcache_blocks > 0:
+            effective_pages = min(
+                kv_pages_per_seq, config.num_kvcache_blocks
+            )
+            config.max_concurrency = min(
+                config.max_concurrency,
+                max(1, config.num_kvcache_blocks // effective_pages),
+            )
+        else:
+            config.max_concurrency = 0
         if config.max_concurrency < 1:
             raise RuntimeError(
                 "Insufficient KV capacity after score reservation: "
