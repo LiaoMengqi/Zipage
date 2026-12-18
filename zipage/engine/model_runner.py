@@ -789,17 +789,17 @@ class ModelRunner:
             for rid in request_ids:
                 self._state_refs_cache.pop(rid, None)
         if self._real_linear_order_cache is not None:
-            self._real_linear_order_cache.clear()
-        if self._slot_commit_dst_cache is not None:
-            self._slot_commit_dst_cache.clear()
+            for rid in request_ids:
+                self._real_linear_order_cache.pop(rid, None)
         if self._slot_synced_rids is not None:
             for rid in request_ids:
                 for i, s in enumerate(self._slot_synced_rids):
                     if s == rid:
                         self._slot_synced_rids[i] = None
         if self._commit_src_cache is not None:
-            # Source lists index verify buffers by ps only; independent of
-            # requests, so they stay valid across request churn.
+            # Commit source refs are indexed by (verify slot, accepted length),
+            # so their size is bounded by B*(K+1) and is independent of
+            # request churn / permutations.
             pass
         if hasattr(self.model, "model") and hasattr(
             self.model.model, "clear_request_states"
@@ -1663,8 +1663,48 @@ class ModelRunner:
                 if not getattr(module, "replayssm_enabled", False) and "recurrent" in state:
                     rec.append(state["recurrent"])
             refs = (conv, rec)
-            self._state_refs_cache[rid] = refs
+        self._state_refs_cache[rid] = refs
         return refs
+
+    def _get_real_linear_state_refs(self, rid):
+        refs = self._real_linear_order_cache.get(rid)
+        if refs is None:
+            rec, conv = [], []
+            device = torch.device("cuda")
+            dtype = self.config.hf_config.dtype
+            for module in self._linear_state_modules:
+                state = module._states.get(rid)
+                if state is None:
+                    state = module._init_state(rid, device, dtype)
+                if (
+                    not getattr(module, "replayssm_enabled", False)
+                    and "recurrent" in state
+                ):
+                    rec.append(state["recurrent"])
+                conv.append(state["conv"])
+            refs = (rec, conv)
+            self._real_linear_order_cache[rid] = refs
+        return refs
+
+    def _get_verify_commit_src_refs(self, ps):
+        rec_src, conv_src = [], []
+        vbuf_rec = self._verify_buffers["rec"]
+        vbuf_conv = self._verify_buffers["conv"]
+        for i, p_i in enumerate(ps):
+            key = (i, int(p_i))
+            refs = self._commit_src_cache.get(key)
+            if refs is None:
+                rec, conv = [], []
+                for module in self._linear_state_modules:
+                    idx = module.layer_idx
+                    if not getattr(module, "replayssm_enabled", False):
+                        rec.append(vbuf_rec[idx][i][p_i - 1])
+                    conv.append(vbuf_conv[idx][i][p_i - 1])
+                refs = (rec, conv)
+                self._commit_src_cache[key] = refs
+            rec_src.extend(refs[0])
+            conv_src.extend(refs[1])
+        return rec_src, conv_src
 
     def _graph_copy_states(
         self, real_ids: list[int], slot_ids: list[int], copy_in: bool
@@ -1848,6 +1888,11 @@ class ModelRunner:
             )
         real_ids = [seq.request_id for seq in seqs]
         slot_ids = self.graph_slot_ids[:bs]
+        # Graph fast decode reuses the same physical slots as speculative
+        # verify.  Invalidate the verify-side slot ownership cache before
+        # mutating those slots below.
+        if self._slot_synced_rids is not None:
+            self._slot_synced_rids[:] = [None] * len(self._slot_synced_rids)
         self._graph_copy_states(real_ids, slot_ids, True)
         graph.replay()
         self._graph_copy_states(real_ids, slot_ids, False)
@@ -2890,62 +2935,27 @@ class ModelRunner:
 
         if self._linear_state_modules:
             real_key = tuple(seq.request_id for seq in seqs)
-            dst_lists = self._real_linear_order_cache.get(real_key)
-            if dst_lists is None:
-                rec_dst, conv_dst = [], []
-                device = torch.device("cuda")
-                dtype = self.config.hf_config.dtype
-                for rid in real_key:
-                    for module in self._linear_state_modules:
-                        state = module._states.get(rid)
-                        if state is None:
-                            state = module._init_state(rid, device, dtype)
-                        if (
-                            not getattr(module, "replayssm_enabled", False)
-                            and "recurrent" in state
-                        ):
-                            rec_dst.append(state["recurrent"])
-                        conv_dst.append(state["conv"])
-                dst_lists = (rec_dst, conv_dst)
-                self._real_linear_order_cache[real_key] = dst_lists
-            ps_key = tuple(ps)
-            src_lists = self._commit_src_cache.get(ps_key)
-            if src_lists is None:
-                rec_src, conv_src = [], []
-                vbuf_rec = self._verify_buffers["rec"]
-                vbuf_conv = self._verify_buffers["conv"]
-                for i, p_i in enumerate(ps):
-                    for module in self._linear_state_modules:
-                        idx = module.layer_idx
-                        if not getattr(module, "replayssm_enabled", False):
-                            rec_src.append(vbuf_rec[idx][i][p_i - 1])
-                        conv_src.append(vbuf_conv[idx][i][p_i - 1])
-                src_lists = (rec_src, conv_src)
-                self._commit_src_cache[ps_key] = src_lists
+            rec_dst, conv_dst = [], []
+            for rid in real_key:
+                rec, conv = self._get_real_linear_state_refs(rid)
+                rec_dst.extend(rec)
+                conv_dst.extend(conv)
+            slot_rec_dst, slot_conv_dst = [], []
+            for i in range(B):
+                slot_conv, slot_rec = self._get_state_refs(slot_ids[i])
+                slot_rec_dst.extend(slot_rec)
+                slot_conv_dst.extend(slot_conv)
+            rec_src, conv_src = self._get_verify_commit_src_refs(ps)
             # Copy snapshots into both the real request states and the verify
             # slot states so the next verify step can skip its copy-in.
-            comb_key = (real_key, B)
-            comb_dst = self._slot_commit_dst_cache.get(comb_key)
-            if comb_dst is None:
-                real_rec_dst, real_conv_dst = dst_lists
-                slot_rec_dst, slot_conv_dst = [], []
-                for i in range(B):
-                    slot_conv, slot_rec = self._get_state_refs(slot_ids[i])
-                    slot_rec_dst.extend(slot_rec)
-                    slot_conv_dst.extend(slot_conv)
-                comb_dst = (
-                    list(real_rec_dst) + slot_rec_dst,
-                    list(real_conv_dst) + slot_conv_dst,
-                )
-                self._slot_commit_dst_cache[comb_key] = comb_dst
-            comb_src = self._slot_commit_src_cache.get(ps_key)
-            if comb_src is None:
-                rec_src, conv_src = src_lists
-                comb_src = (
-                    list(rec_src) + list(rec_src),
-                    list(conv_src) + list(conv_src),
-                )
-                self._slot_commit_src_cache[ps_key] = comb_src
+            comb_dst = (
+                list(rec_dst) + slot_rec_dst,
+                list(conv_dst) + slot_conv_dst,
+            )
+            comb_src = (
+                list(rec_src) + list(rec_src),
+                list(conv_src) + list(conv_src),
+            )
             rec_dst, conv_dst = comb_dst
             rec_src, conv_src = comb_src
             if conv_dst:

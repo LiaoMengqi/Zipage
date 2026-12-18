@@ -1135,3 +1135,51 @@ def test_metrics_separate_prefix_hits_compute_and_recompute():
     assert metrics["recompute_tokens_total"] == 10000
     assert metrics["recent"][0]["prefix_hit_tokens"] == 8000
     assert metrics["recent"][0]["recompute_tokens"] == 10000
+
+
+def test_verify_commit_source_cache_is_per_slot_and_length():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._linear_state_modules = [
+        SimpleNamespace(layer_idx=0, replayssm_enabled=False)
+    ]
+    runner._verify_buffers = {
+        "rec": [torch.zeros(8, 8, 1)],
+        "conv": [torch.zeros(8, 8, 1)],
+    }
+    runner._commit_src_cache = {}
+    ps_a = [1, 3, 2, 5, 4, 1, 2, 3]
+    rec_a, conv_a = runner._get_verify_commit_src_refs(ps_a)
+    assert len(rec_a) == len(conv_a) == len(ps_a)
+    assert set(runner._commit_src_cache) == {
+        (i, p) for i, p in enumerate(ps_a)
+    }
+    # A different acceptance permutation reuses per-slot entries instead of
+    # creating a cache entry for the whole combination.
+    ps_b = [3, 1, 2, 4, 5, 1, 3, 2]
+    runner._get_verify_commit_src_refs(ps_b)
+    assert len(runner._commit_src_cache) <= 8 + 8
+    assert all(
+        isinstance(key, tuple) and len(key) == 2
+        for key in runner._commit_src_cache
+    )
+
+
+def test_free_request_states_only_evicts_that_request_cache():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._state_refs_cache = {"a": ((), ()), "b": ((), ())}
+    runner._real_linear_order_cache = {"a": ((), ()), "b": ((), ())}
+    runner._slot_synced_rids = ["a", "b"]
+    runner._commit_src_cache = {(0, 1): ((), ())}
+    runner._slot_commit_dst_cache = {}
+    runner.model = SimpleNamespace()
+    runner.mtp_runner = None
+    runner._replay_manager = None
+    runner.free_request_states(["a"])
+    assert set(runner._state_refs_cache) == {"b"}
+    assert set(runner._real_linear_order_cache) == {"b"}
+    assert runner._slot_synced_rids == [None, "b"]
+    assert (0, 1) in runner._commit_src_cache
