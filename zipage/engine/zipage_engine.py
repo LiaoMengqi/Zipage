@@ -329,9 +329,10 @@ class LLMEngine:
         hashing scheme used by ``BlockManager``), independent of chat
         templates or system/tools semantics.  Boundaries are block-aligned.
         """
-        if not self._hybrid_prefix_enabled():
+        if not self._prefix_state_enabled():
             return
         chain: list[int] = []
+        cached = None
         try:
             chain = self._block_prefix_index.chain_hashes(seq.token_ids)
             common = self._block_prefix_index.common_prefix_tokens_from_hashes(
@@ -361,27 +362,39 @@ class LLMEngine:
             max(0, (len(seq.token_ids) - 1) // block_size) * block_size,
         )
         min_match = int(getattr(self._block_prefix_index, "block_size", 1))
-        if (
-            common >= min_match
-            and common < len(seq.token_ids)
-        ):
-            seq.prefix_cache_len = int(common)
-            n_blocks = common // block_size
-            seq._prefix_block_hashes = chain[:n_blocks]
-            seq._prefix_cache_key = chain[n_blocks - 1]
-            seq._prefix_cache_pending = True
-
-    def _hybrid_prefix_enabled(self) -> bool:
+        if common < min_match or common >= len(seq.token_ids):
+            return
         config = getattr(self.model_runner, "config", None)
-        return bool(
-            config is not None
-            and getattr(config, "is_hybrid", False)
-            and getattr(config, "enable_prefix_cache", False)
-        )
+        if not getattr(config, "is_hybrid", False) and cached is None:
+            # For full-attention models the state snapshot is an opaque
+            # compressed KV state; short uncompressed prefixes are handled by
+            # the exact block cache.  Only split at a boundary that will have
+            # gone through compression.
+            try:
+                page_capacity = (
+                    self.scheduler.block_manager.max_pages_for(seq) * block_size
+                )
+            except Exception:
+                page_capacity = 0
+            if common <= page_capacity:
+                return
+        seq.prefix_cache_len = int(common)
+        n_blocks = common // block_size
+        seq._prefix_block_hashes = chain[:n_blocks]
+        seq._prefix_cache_key = chain[n_blocks - 1]
+        seq._prefix_cache_pending = True
+
+    def _prefix_state_enabled(self) -> bool:
+        config = getattr(self.model_runner, "config", None)
+        if config is None or not getattr(config, "enable_prefix_cache", False):
+            return False
+        if getattr(config, "is_hybrid", False):
+            return True
+        return bool(getattr(config, "enable_compressed_prefix_cache", False))
 
     def _try_restore_hybrid_prefix(self, seq) -> bool:
-        """Attach a cached hybrid KV/GDN/MTP state for a new session prompt."""
-        if not self._hybrid_prefix_enabled():
+        """Attach a cached state snapshot (KV/scores and optional GDN/MTP)."""
+        if not self._prefix_state_enabled():
             return False
         prefix_len = int(getattr(seq, "prefix_cache_len", 0) or 0)
         if prefix_len <= 0 or prefix_len > len(seq.token_ids):
@@ -398,12 +411,18 @@ class LLMEngine:
         if entry is None:
             self.time_record["prefix_cache_misses"] += 1
             return False
+        previous_compressed = bool(getattr(seq, "compressed", False))
+        # Set this before ensure_prefill_blocks(): compressed KV pages must not
+        # be registered as ordinary token-hash blocks.
+        seq.compressed = bool(entry.get("compressed", False))
         block_manager = self.scheduler.block_manager
         if not block_manager.ensure_prefill_blocks(seq, entry["kv_len"]):
+            seq.compressed = previous_compressed
             self.time_record["prefix_cache_misses"] += 1
             return False
         if not self.model_runner.restore_hybrid_prefix(seq, entry):
             block_manager.deallocate(seq)
+            seq.compressed = previous_compressed
             self.time_record["prefix_cache_misses"] += 1
             return False
         seq.prefill_pos = int(entry["prefix_len"])
@@ -421,8 +440,8 @@ class LLMEngine:
         return True
 
     def _maybe_capture_hybrid_prefix(self, seqs) -> None:
-        """Snapshot the hybrid state when a new session reaches its prefix end."""
-        if not self._hybrid_prefix_enabled():
+        """Snapshot hybrid or compressed full-attention state at prefix end."""
+        if not self._prefix_state_enabled():
             return
         for seq in seqs:
             if not getattr(seq, "_prefix_cache_pending", False):
@@ -431,6 +450,11 @@ class LLMEngine:
             if prefix_len <= 0 or seq.prefill_pos < prefix_len:
                 continue
             seq._prefix_cache_pending = False
+            config = getattr(self.model_runner, "config", None)
+            if not getattr(config, "is_hybrid", False) and not getattr(
+                seq, "compressed", False
+            ):
+                continue
             key = getattr(seq, "_prefix_cache_key", None)
             if key is None:
                 key = self._block_prefix_index.hash_prefix(

@@ -799,8 +799,6 @@ class ModelRunner:
         block-aligned prefix without re-hashing prompt tokens or scanning
         unrelated cache entries.
         """
-        if not self.is_hybrid:
-            return None
         for key in reversed(list(block_hashes)):
             entry = self.memory_manager.get(key)
             if entry is not None:
@@ -825,9 +823,11 @@ class ModelRunner:
         block on the D2H transfer.  GDN/MTP per-request state is small and is
         snapshotted synchronously before the next prefill step can modify it.
         """
-        if not self.is_hybrid or prefix_len <= 0:
+        if prefix_len <= 0:
             return False
         if prefix_len > len(seq.token_ids):
+            return False
+        if not self.is_hybrid and not getattr(seq, "compressed", False):
             return False
         if key is None:
             from zipage.engine.block_manager import BlockManager
@@ -942,8 +942,6 @@ class ModelRunner:
     @torch.inference_mode()
     def restore_hybrid_prefix(self, seq, entry) -> bool:
         """Restore a cached hybrid prefix into a freshly allocated sequence."""
-        if not self.is_hybrid:
-            return False
         k = entry["k"]
         n_pages = int(k.shape[1])
         if n_pages > len(seq.block_table):
@@ -962,7 +960,7 @@ class ModelRunner:
                     self.score_cache[:, page].copy_(
                         entry["global_scores"][:, i]
                     )
-            gdn = entry["gdn"]
+            gdn = entry.get("gdn") or {}
             for module in self._gdn_state_modules():
                 snap = gdn.get(module.layer_idx)
                 if snap is None:

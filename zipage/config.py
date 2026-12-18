@@ -52,6 +52,8 @@ class Config:
     enable_hybrid_engine: bool = False
     strict_max_blocks: bool = False
     enable_prefix_cache: bool = False
+    # Full-attention models: cache compressed prefix states as opaque snapshots.
+    enable_compressed_prefix_cache: bool = False
     # CPU memory budget for offloaded hybrid prefix snapshots, and GPU budget
     # for temporary GPU clones while snapshots are being copied out.
     prefix_cache_cpu_mb: int = 2048

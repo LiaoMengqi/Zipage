@@ -376,6 +376,12 @@ claude
   GPU staging buffers used while copying snapshots. `/stats.memory` and the
   Prometheus `zipage_cpu_offload_*` / `zipage_gpu_transient_bytes` metrics
   report usage, budgets, peaks, evictions and rejections.
+- `--enable-compressed-prefix-cache` (with `--enable-prefix-cache`, for
+  full-attention models) treats a compressed KV + attention-score state as an
+  opaque reusable snapshot keyed by the original token block-chain hash at a
+  block-aligned common prefix. Short uncompressed prefixes continue to use the
+  zero-copy exact block cache; long compressed prefixes can be restored from
+  the state snapshot and then continue prefilling.
 - `--enable-mixed-chunk`: opt-in mixed prefill/decode batches. Running decode
   requests take one token from the prefill token budget and run as 1-token
   queries in the same eager forward as chunked prefills; speculative decoding

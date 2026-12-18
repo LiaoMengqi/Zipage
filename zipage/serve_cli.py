@@ -211,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-async-compress", action="store_true")
     parser.add_argument("--enable-hybrid-engine", action="store_true")
     parser.add_argument("--enable-prefix-cache", action="store_true")
+    parser.add_argument("--enable-compressed-prefix-cache", action="store_true")
     parser.add_argument("--enable-mixed-chunk", action="store_true")
     parser.add_argument("--use-global-score", action="store_true")
     parser.add_argument("--decay-factor", type=float, default=0.8)
@@ -361,6 +362,7 @@ def main(argv=None):
         enable_async_compress=args.enable_async_compress,
         enable_hybrid_engine=args.enable_hybrid_engine,
         enable_prefix_cache=args.enable_prefix_cache,
+        enable_compressed_prefix_cache=args.enable_compressed_prefix_cache,
         enable_mixed_chunk=args.enable_mixed_chunk,
         prefix_cache_cpu_mb=args.prefix_cache_cpu_mb,
         prefix_cache_gpu_mb=args.prefix_cache_gpu_mb,

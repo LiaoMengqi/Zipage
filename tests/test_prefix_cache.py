@@ -1,5 +1,5 @@
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
 
 from zipage.engine.block_manager import BlockPrefixIndex
@@ -81,6 +81,69 @@ def test_engine_probes_cached_block_hash_even_without_recent_prompt_chain():
     engine._assign_auto_prefix_boundary(seq)
     assert seq.prefix_cache_len == 8
     assert seq._prefix_cache_key == chain[1]
+
+
+def test_full_attention_compressed_boundary_requires_exceeding_page_capacity():
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            is_hybrid=False,
+            enable_prefix_cache=True,
+            enable_compressed_prefix_cache=True,
+        )
+    )
+    engine._block_prefix_index = BlockPrefixIndex(
+        block_size=4, max_prompts=4, window_tokens=1024
+    )
+    engine.scheduler = SimpleNamespace(
+        block_manager=SimpleNamespace(max_pages_for=lambda seq: 2)
+    )
+    sp = SamplingParams(temperature=1.0, max_tokens=4)
+    first = Sequence(list(range(16)), sp)
+    engine._assign_auto_prefix_boundary(first)
+    short = Sequence(list(range(8)) + [99, 98], sp)
+    engine._assign_auto_prefix_boundary(short)
+    assert short.prefix_cache_len == 0
+    long = Sequence(list(range(12)) + [77], sp)
+    engine._assign_auto_prefix_boundary(long)
+    assert long.prefix_cache_len == 12
+    assert long._prefix_cache_pending is True
+
+
+def test_state_restore_sets_compressed_before_block_allocation():
+    engine = LLMEngine.__new__(LLMEngine)
+    entry = {"prefix_len": 12, "kv_len": 8, "compressed": True}
+    engine.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            is_hybrid=False,
+            enable_prefix_cache=True,
+            enable_compressed_prefix_cache=True,
+        ),
+        lookup_hybrid_prefix=lambda hashes: entry,
+        restore_hybrid_prefix=lambda seq, e: calls.append(("restore", seq.compressed)) or True,
+    )
+    engine._block_prefix_index = BlockPrefixIndex(
+        block_size=4, max_prompts=4, window_tokens=1024
+    )
+    calls = []
+    engine.scheduler = SimpleNamespace(
+        block_manager=SimpleNamespace(
+            ensure_prefill_blocks=lambda seq, kv_len: calls.append(
+                ("ensure", seq.compressed)
+            )
+            or True,
+            deallocate=lambda seq: calls.append(("deallocate", seq.compressed)),
+        )
+    )
+    engine.time_record = defaultdict(int)
+    seq = Sequence(list(range(16)), SamplingParams(temperature=1.0, max_tokens=4))
+    seq.prefix_cache_len = 12
+    seq._prefix_block_hashes = [1, 2, 3]
+    assert engine._try_restore_hybrid_prefix(seq) is True
+    assert calls[0] == ("ensure", True)
+    assert calls[1] == ("restore", True)
+    assert seq.compressed is True
+    assert seq.prefill_pos == 12 and seq.kv_len == 8
 
 
 def _runner_with_entries(tokens, lengths):
