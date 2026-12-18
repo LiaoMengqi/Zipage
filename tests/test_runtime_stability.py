@@ -1360,3 +1360,17 @@ def test_graph_buckets_include_max_batch_size():
     assert ModelRunner._graph_buckets(5) == [1, 2, 4, 5]
     assert ModelRunner._graph_buckets(7) == [1, 2, 4, 7]
     assert ModelRunner._graph_buckets(8) == [1, 2, 4, 8]
+
+
+def test_score_block_bytes_accounts_for_global_score_cache():
+    from zipage.engine.model_runner import ModelRunner
+
+    dtype = torch.bfloat16
+    base = 32 * 256 * 8 * 4
+    assert (
+        ModelRunner._score_block_bytes(32, 256, 8, False, dtype) == base
+    )
+    assert (
+        ModelRunner._score_block_bytes(32, 256, 8, True, dtype)
+        == base + 32 * 256 * 8 * 2
+    )

@@ -114,7 +114,7 @@ def compress_kv_gather_kernel(
 
     block_id = tl.load(
         block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn
-    )
+    ).to(tl.int64)
     if not block_id == -1:
         if block_id < 0:
             block_id = -block_id - 2
@@ -218,7 +218,7 @@ def compress_kv_scatter_kernel(
 
     target_block_id = tl.load(
         target_block_table_ptr + batch_idx * stride_ttb + page_idx * stride_ttn
-    )
+    ).to(tl.int64)
     if not target_block_id == -1:
         total_kept = tl.load(
             prefix_ptr
@@ -315,14 +315,16 @@ def compress_kv_sequential_kernel(
         flag_ptr + batch_idx * stride_fz + head_idx * stride_fh + layer_id * stride_fy
     )
 
-    block_id = tl.load(target_block_table_ptr + batch_idx * stride_ttb)
+    block_id = tl.load(target_block_table_ptr + batch_idx * stride_ttb).to(
+        tl.int64
+    )
     key_save_ptr = key_base + block_id * stride_kb
     value_save_ptr = value_base + block_id * stride_vb
     pos = 0
     for block_idx in range(max_num_blocks_per_seq):
         block_id = tl.load(
             block_table_ptr + block_idx * stride_tn + batch_idx * stride_tb
-        )
+        ).to(tl.int64)
         if not block_id == -1:
             if block_id < 0:
                 block_id = -block_id - 2
@@ -351,7 +353,7 @@ def compress_kv_sequential_kernel(
                             target_block_table_ptr
                             + (pos // block_size) * stride_ttn
                             + batch_idx * stride_ttb
-                        )
+                        ).to(tl.int64)
                         key_save_ptr = key_base + next_block_id * stride_kb
                         value_save_ptr = value_base + next_block_id * stride_vb
                     else:
@@ -385,11 +387,12 @@ def compress_kv(
     if num_target_pages == 0:
         return
 
-    scratch_bytes = (
-        2 * batch_size * num_target_pages * block_size * num_kv_heads * head_dim
+    scratch_budget = 256 * 1024 * 1024
+    bytes_per_seq = (
+        2 * num_target_pages * block_size * num_kv_heads * head_dim
         * key.element_size()
     )
-    if scratch_bytes > 256 * 1024 * 1024:
+    if bytes_per_seq > scratch_budget:
         grid = (batch_size * num_kv_heads * num_d_chunks, num_layers)
         compress_kv_sequential_kernel[grid](
             key,
@@ -412,84 +415,95 @@ def compress_kv(
         )
         return
 
-    prefix = torch.empty(
-        (num_layers, batch_size, num_kv_heads, max_num_blocks_per_seq + 1),
-        dtype=torch.int32,
-        device=key.device,
-    )
-    compress_kv_prefix_kernel[(batch_size * num_kv_heads, num_layers)](
-        flag,
-        block_table,
-        prefix,
-        **_strides(flag, "fy", "fz", "fh", "fb", "fs"),
-        **_strides(block_table, "tb", "tn"),
-        **_strides(prefix, "py", "pz", "ph", "pb"),
-        BLOCK_S=BLOCK_S,
-        block_size=block_size,
-        max_num_blocks_per_seq=max_num_blocks_per_seq,
-        batch_size=batch_size,
-        num_warps=1,
+    chunk_bs = max(
+        1, min(batch_size, scratch_budget // max(bytes_per_seq, 1))
     )
     max_dest_tokens = num_target_pages * block_size
     scratch_k = torch.empty(
-        (batch_size, max_dest_tokens, num_kv_heads, head_dim),
+        (chunk_bs, max_dest_tokens, num_kv_heads, head_dim),
         dtype=key.dtype,
         device=key.device,
     )
     scratch_v = torch.empty_like(scratch_k)
-    for layer in range(num_layers):
-        key_l = key[layer]
-        value_l = value[layer]
-        flag_l = flag[layer]
-        prefix_l = prefix[layer]
-        compress_kv_gather_kernel[
-            (batch_size * num_kv_heads * num_d_chunks * max_num_blocks_per_seq,)
-        ](
-            key_l,
-            value_l,
-            flag_l,
-            block_table,
-            prefix_l,
-            scratch_k,
-            scratch_v,
-            **_strides(key_l, "kb", "ks", "kh", "kd"),
-            **_strides(value_l, "vb", "vs", "vh", "vd"),
-            **_strides(flag_l, "fz", "fh", "fb", "fs"),
-            **_strides(block_table, "tb", "tn"),
-            **_strides(prefix_l, "pz", "ph", "pb"),
-            **_strides(scratch_k, "skz", "skt", "skh", "skd"),
-            **_strides(scratch_v, "svz", "svt", "svh", "svd"),
-            BLOCK_D=BLOCK_D,
-            MODEL_D=head_dim,
-            NUM_D_CHUNKS=num_d_chunks,
+    for b0 in range(0, batch_size, chunk_bs):
+        b1 = min(b0 + chunk_bs, batch_size)
+        bs = b1 - b0
+        flag_chunk = flag[:, b0:b1]
+        block_table_chunk = block_table[b0:b1]
+        target_block_table_chunk = target_block_table[b0:b1]
+        prefix = torch.empty(
+            (num_layers, bs, num_kv_heads, max_num_blocks_per_seq + 1),
+            dtype=torch.int32,
+            device=key.device,
+        )
+        compress_kv_prefix_kernel[(bs * num_kv_heads, num_layers)](
+            flag_chunk,
+            block_table_chunk,
+            prefix,
+            **_strides(flag_chunk, "fy", "fz", "fh", "fb", "fs"),
+            **_strides(block_table_chunk, "tb", "tn"),
+            **_strides(prefix, "py", "pz", "ph", "pb"),
             BLOCK_S=BLOCK_S,
             block_size=block_size,
-            num_kv_heads=num_kv_heads,
             max_num_blocks_per_seq=max_num_blocks_per_seq,
-            num_warps=4,
+            batch_size=bs,
+            num_warps=1,
         )
-        compress_kv_scatter_kernel[
-            (batch_size * num_kv_heads * num_d_chunks * num_target_pages,)
-        ](
-            key_l,
-            value_l,
-            target_block_table,
-            prefix_l,
-            scratch_k,
-            scratch_v,
-            **_strides(key_l, "kb", "ks", "kh", "kd"),
-            **_strides(value_l, "vb", "vs", "vh", "vd"),
-            **_strides(target_block_table, "ttb", "ttn"),
-            **_strides(prefix_l, "pz", "ph", "pb"),
-            **_strides(scratch_k, "skz", "skt", "skh", "skd"),
-            **_strides(scratch_v, "svz", "svt", "svh", "svd"),
-            BLOCK_D=BLOCK_D,
-            MODEL_D=head_dim,
-            NUM_D_CHUNKS=num_d_chunks,
-            BLOCK_S=BLOCK_S,
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            max_num_blocks_per_seq=max_num_blocks_per_seq,
-            num_target_pages=num_target_pages,
-            num_warps=4,
-        )
+        scratch_k_chunk = scratch_k[:bs]
+        scratch_v_chunk = scratch_v[:bs]
+        for layer in range(num_layers):
+            key_l = key[layer]
+            value_l = value[layer]
+            flag_l = flag_chunk[layer]
+            prefix_l = prefix[layer]
+            compress_kv_gather_kernel[
+                (bs * num_kv_heads * num_d_chunks * max_num_blocks_per_seq,)
+            ](
+                key_l,
+                value_l,
+                flag_l,
+                block_table_chunk,
+                prefix_l,
+                scratch_k_chunk,
+                scratch_v_chunk,
+                **_strides(key_l, "kb", "ks", "kh", "kd"),
+                **_strides(value_l, "vb", "vs", "vh", "vd"),
+                **_strides(flag_l, "fz", "fh", "fb", "fs"),
+                **_strides(block_table_chunk, "tb", "tn"),
+                **_strides(prefix_l, "pz", "ph", "pb"),
+                **_strides(scratch_k_chunk, "skz", "skt", "skh", "skd"),
+                **_strides(scratch_v_chunk, "svz", "svt", "svh", "svd"),
+                BLOCK_D=BLOCK_D,
+                MODEL_D=head_dim,
+                NUM_D_CHUNKS=num_d_chunks,
+                BLOCK_S=BLOCK_S,
+                block_size=block_size,
+                num_kv_heads=num_kv_heads,
+                max_num_blocks_per_seq=max_num_blocks_per_seq,
+                num_warps=4,
+            )
+            compress_kv_scatter_kernel[
+                (bs * num_kv_heads * num_d_chunks * num_target_pages,)
+            ](
+                key_l,
+                value_l,
+                target_block_table_chunk,
+                prefix_l,
+                scratch_k_chunk,
+                scratch_v_chunk,
+                **_strides(key_l, "kb", "ks", "kh", "kd"),
+                **_strides(value_l, "vb", "vs", "vh", "vd"),
+                **_strides(target_block_table_chunk, "ttb", "ttn"),
+                **_strides(prefix_l, "pz", "ph", "pb"),
+                **_strides(scratch_k_chunk, "skz", "skt", "skh", "skd"),
+                **_strides(scratch_v_chunk, "svz", "svt", "svh", "svd"),
+                BLOCK_D=BLOCK_D,
+                MODEL_D=head_dim,
+                NUM_D_CHUNKS=num_d_chunks,
+                BLOCK_S=BLOCK_S,
+                block_size=block_size,
+                num_kv_heads=num_kv_heads,
+                max_num_blocks_per_seq=max_num_blocks_per_seq,
+                num_target_pages=num_target_pages,
+                num_warps=4,
+            )

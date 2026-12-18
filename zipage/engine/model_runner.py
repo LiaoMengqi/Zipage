@@ -618,8 +618,12 @@ class ModelRunner:
         # Request-local score slots are only needed for shared KV prefix
         # blocks.  Reserve their memory before choosing the KV block count so
         # allocation never overcommits the GPU budget.
-        score_block_bytes = (
-            num_kv_layers * self.block_size * num_kv_heads * 4
+        score_block_bytes = self._score_block_bytes(
+            num_kv_layers,
+            self.block_size,
+            num_kv_heads,
+            self.use_global_score,
+            hf_config.dtype,
         )
         extra_score_blocks = score_cache_extra_blocks(config)
         if extra_score_blocks:
@@ -635,6 +639,19 @@ class ModelRunner:
             )
         else:
             extra = 0
+        # Extra score pages consumed KV-block budget above.  Recompute the
+        # number of complete per-request budgets that now fit and keep the
+        # scheduler's admission limit consistent with the final allocation.
+        config.max_concurrency = min(
+            config.max_concurrency,
+            config.num_kvcache_blocks // kv_pages_per_seq,
+        )
+        if config.max_concurrency < 1:
+            raise RuntimeError(
+                "Insufficient KV capacity after score reservation: "
+                f"num_kvcache_blocks={config.num_kvcache_blocks}, "
+                f"kv_pages_per_seq={kv_pages_per_seq}."
+            )
         config.num_score_blocks = config.num_kvcache_blocks + extra
         self.num_score_blocks = config.num_score_blocks
 
@@ -2089,6 +2106,17 @@ class ModelRunner:
         return sorted(
             {b for b in (1, 2, 4, 8) if b <= max_bs} | {max_bs}
         )
+
+    @staticmethod
+    def _score_block_bytes(
+        num_kv_layers: int,
+        block_size: int,
+        num_kv_heads: int,
+        use_global_score: bool,
+        dtype,
+    ) -> int:
+        score_slot_bytes = 4 + int(use_global_score) * dtype.itemsize
+        return num_kv_layers * block_size * num_kv_heads * score_slot_bytes
 
     @torch.inference_mode()
     def capture_cudagraph(self):
