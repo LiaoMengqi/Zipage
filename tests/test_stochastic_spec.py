@@ -255,6 +255,41 @@ def test_choose_spec_k_adapts_and_updates_survival():
     assert runner._choose_spec_k(6) >= 4
 
 
+def test_spec_acceptance_skips_draft_positions_after_eos_stop():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = object.__new__(ModelRunner)
+    runner.config = SimpleNamespace(speculative_tokens=4)
+    runner.mtp_runner = object()
+    runner._spec_surv = None
+    runner._spec_last_k = 0
+    runner._spec_steps = 0
+    # Accepted=4 drafts, but EOS at the first kept token: only position 1 was
+    # actually observed; positions 2..4 must not be counted as failures.
+    runner._update_spec_acceptance(4, [1], [1])
+    assert runner._spec_succ[1] == 1.0
+    assert runner._spec_fail[1] == 0.0
+    assert runner._spec_fail[2] == 0.0
+    assert runner._spec_fail[3] == 0.0
+    assert runner._spec_fail[4] == 0.0
+
+
+def test_spec_acceptance_still_counts_normal_rejection():
+    from zipage.engine.model_runner import ModelRunner
+
+    runner = object.__new__(ModelRunner)
+    runner.config = SimpleNamespace(speculative_tokens=4)
+    runner.mtp_runner = object()
+    runner._spec_surv = None
+    runner._spec_last_k = 0
+    runner._spec_steps = 0
+    # One accepted draft followed by a real rejection at position 2; no stop.
+    runner._update_spec_acceptance(4, [1], [2])
+    assert runner._spec_succ[1] == 1.0
+    assert runner._spec_fail[2] == 1.0
+    assert runner._spec_fail[3] == 0.0
+
+
 def test_stochastic_spec_single_step_matches_target_distribution():
     import math
     import random

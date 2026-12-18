@@ -2734,7 +2734,12 @@ class ModelRunner:
             best_k = eff_max
         return best_k
 
-    def _update_spec_acceptance(self, k: int, accepted_list: list[int]) -> None:
+    def _update_spec_acceptance(
+        self,
+        k: int,
+        accepted_list: list[int],
+        observed_list: list[int] | None = None,
+    ) -> None:
         if self.mtp_runner is None or not accepted_list:
             return
         if self._spec_surv is None:
@@ -2764,7 +2769,16 @@ class ModelRunner:
         for j in range(1, k + 1):
             n_reach = 0
             n_succ = 0
-            for a in accepted_list:
+            for idx, a in enumerate(accepted_list):
+                observed = (
+                    observed_list[idx]
+                    if observed_list is not None
+                    else k
+                )
+                # A request stopped by EOS/stop/max-length never evaluated
+                # later draft positions; do not count those as failures.
+                if j > observed:
+                    continue
                 if a >= j - 1:
                     n_reach += 1
                     if a >= j:
@@ -2999,6 +3013,7 @@ class ModelRunner:
 
         kept_batch = []
         accepted_list = []
+        observed_list = []
         eos = getattr(self.config, "eos", -1)
         for i, seq in enumerate(seqs):
             yi = y_flat[i * T : i * T + T]
@@ -3044,9 +3059,12 @@ class ModelRunner:
             if not kept:
                 return None
             kept_batch.append(kept)
-            accepted_list.append(accepted)
+            observed_list.append(min(k, len(kept)))
+            accepted_list.append(min(accepted, len(kept)))
         if self.mtp_runner is not None:
-            self._update_spec_acceptance(k, accepted_list)
+            self._update_spec_acceptance(
+                k, accepted_list, observed_list
+            )
         ps = [len(k) for k in kept_batch]
         if self._replay_manager is not None:
             for seq, p_i in zip(seqs, ps):
