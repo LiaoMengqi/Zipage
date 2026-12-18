@@ -262,3 +262,55 @@ def test_service_concurrent_requests_and_health_under_load(zipage_service):
     assert stats.get("status") == "ok"
     assert int(stats.get("latency", {}).get("completed_requests", 0) or 0) >= 1
     _reset(base)
+
+
+@pytest.mark.skipif(
+    os.environ.get("ZIPAGE_SCALE_MIXED") != "1",
+    reason="set ZIPAGE_SCALE_MIXED=1 and pass --enable-mixed-chunk to test mixed batches",
+)
+def test_service_mixed_chunk_under_concurrent_load(zipage_service):
+    base = zipage_service["base"]
+    model = zipage_service["model"]
+    _reset(base)
+    count = int(os.environ.get("ZIPAGE_SCALE_MIXED_REQUESTS", "32"))
+    wave = min(4, count)
+
+    def one(i: int):
+        return _http(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": f"Write a short paragraph about topic {i}."}
+                ],
+                "max_tokens": 48,
+                "temperature": 0,
+                "stream": False,
+            },
+            timeout=600,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(max(count, 1), 32)
+    ) as pool:
+        first = [pool.submit(one, i) for i in range(wave)]
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            sc = _stats(base).get("scheduler") or {}
+            if int(sc.get("running_seqs", 0) or 0) >= 2:
+                break
+            time.sleep(0.05)
+        rest = [pool.submit(one, wave + i) for i in range(count - wave)]
+        results = [f.result() for f in first + rest]
+    statuses = [status for status, _ in results]
+    assert all(status == 200 for status in statuses), statuses
+    stats = _stats(base)
+    timings = stats.get("timings") or {}
+    assert int(timings.get("mixed_steps", 0) or 0) >= 1, timings
+    assert int(timings.get("mixed_tokens", 0) or 0) >= 1, timings
+    health_status, health = _http(base, "GET", "/health", timeout=10)
+    assert health_status == 200, health
+    assert isinstance(health, dict) and health.get("status") == "ok"
+    _reset(base)
