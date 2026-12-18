@@ -1,6 +1,6 @@
 from collections import deque
 
-from zipage.config import Config
+from zipage.config import Config, score_cache_extra_blocks
 from zipage.engine.sequence import Sequence, SequenceStatus
 from zipage.engine.block_manager import BlockManager
 from zipage.engine.scheduling_policy import SchedulingPolicy
@@ -17,19 +17,21 @@ class Scheduler:
         self.max_num_seqs = max(1, max_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
+        num_score_blocks = getattr(config, "num_score_blocks", None)
+        if num_score_blocks is None:
+            num_score_blocks = (
+                int(config.num_kvcache_blocks)
+                + score_cache_extra_blocks(config)
+            )
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
             config.max_cache_blocks_per_seq + 1,
-            # Attention-score state is indexed by physical block and is
-            # request-local.  Sharing a physical block would also share and
-            # mutate that score state across requests, so zero-copy block
-            # prefix sharing is disabled until scores have private COW
-            # ownership.  State snapshots (PrefixStateCoordinator) remain
-            # enabled because they copy a private KV/score snapshot.
-            False,
+            config.enable_prefix_cache
+            and not getattr(config, "is_hybrid", False),
             dynamic_ratio=config.dynamic_cache_ratio,
             min_cache_pages=config.min_cache_pages,
+            num_score_blocks=num_score_blocks,
         )
         self.enable_prefix_cache = config.enable_prefix_cache
         self.waiting: deque[Sequence] = deque()
@@ -308,6 +310,7 @@ class Scheduler:
             if seq.new_block_table:
                 seq.block_table = seq.new_block_table
                 seq.new_block_table = []
+            self.block_manager.commit_compression_score_table(seq)
             seq.require_compress = False
         for queue in (self.waiting, self.running):
             try:
@@ -335,6 +338,7 @@ class Scheduler:
                 self.block_manager.deallocate_block_to_release(seq)
                 seq.block_table = seq.new_block_table
                 seq.new_block_table = []
+                self.block_manager.commit_compression_score_table(seq)
                 # Compression keeps block_size * (max_blocks_per_seq - 1)
                 # tokens in the first blocks, leaving the last page active.
                 seq.kv_len = (len(seq.block_table) - 1) * self.block_size

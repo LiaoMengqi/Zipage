@@ -12,7 +12,7 @@ from collections import defaultdict, OrderedDict
 
 
 from zipage.layers.sampler import Sampler
-from zipage.config import Config
+from zipage.config import Config, score_cache_extra_blocks
 from zipage.engine.sequence import Sequence
 from zipage.engine.memory_manager import MemoryManager, tensor_nbytes
 from zipage.models import AutoModelForCausalLM
@@ -578,6 +578,29 @@ class ModelRunner:
                 f"block_bytes={block_bytes / 2**20:.1f} MiB."
             )
 
+        # Request-local score slots are only needed for shared KV prefix
+        # blocks.  Reserve their memory before choosing the KV block count so
+        # allocation never overcommits the GPU budget.
+        score_block_bytes = (
+            num_kv_layers * self.block_size * num_kv_heads * 4
+        )
+        extra_score_blocks = score_cache_extra_blocks(config)
+        if extra_score_blocks:
+            extra = min(config.num_kvcache_blocks, extra_score_blocks)
+            reserve_blocks = (
+                extra * score_block_bytes + block_bytes - 1
+            ) // block_bytes
+            config.num_kvcache_blocks = max(
+                0, config.num_kvcache_blocks - reserve_blocks
+            )
+            extra = min(
+                config.num_kvcache_blocks, extra_score_blocks
+            )
+        else:
+            extra = 0
+        config.num_score_blocks = config.num_kvcache_blocks + extra
+        self.num_score_blocks = config.num_score_blocks
+
         self.kv_cache = torch.empty(
             2,
             num_kv_layers,
@@ -589,7 +612,7 @@ class ModelRunner:
         self.attn_score_cache = torch.zeros(
             (
                 num_kv_layers,
-                config.num_kvcache_blocks,
+                config.num_score_blocks,
                 self.block_size,
                 num_kv_heads,
             ),
@@ -599,7 +622,7 @@ class ModelRunner:
         if self.use_global_score:
             self.score_cache = torch.empty(
                 num_kv_layers,
-                config.num_kvcache_blocks,
+                config.num_score_blocks,
                 self.block_size,
                 num_kv_heads,
             )
@@ -651,6 +674,7 @@ class ModelRunner:
                 k_dummy,
                 score_dummy,
                 bt,
+                bt,
                 row_q,
                 row_batch,
                 row_slots,
@@ -665,6 +689,7 @@ class ModelRunner:
                 k_dummy,
                 score_dummy,
                 cl,
+                bt,
                 bt,
                 sm,
                 scale,
@@ -855,15 +880,19 @@ class ModelRunner:
                 self._state_prefix_pending.discard(key)
             return False
         pages = list(seq.block_table[:n_pages])
+        score_table = getattr(seq, "score_block_table", None)
+        if not score_table:
+            score_table = seq.block_table
+        score_pages = list(score_table[:n_pages])
         staging_bytes = 0
         try:
             torch.cuda.synchronize()
             k = self.kv_cache[0][:, pages].detach()
             v = self.kv_cache[1][:, pages].detach()
-            scores = self.attn_score_cache[:, pages].detach()
+            scores = self.attn_score_cache[:, score_pages].detach()
             global_scores = None
             if self.score_cache is not None:
-                global_scores = self.score_cache[:, pages].detach()
+                global_scores = self.score_cache[:, score_pages].detach()
             staging_bytes = (
                 tensor_nbytes(k)
                 + tensor_nbytes(v)
@@ -952,17 +981,21 @@ class ModelRunner:
         if n_pages > len(seq.block_table):
             return False
         pages = list(seq.block_table[:n_pages])
+        score_table = getattr(seq, "score_block_table", None)
+        if not score_table:
+            score_table = seq.block_table
+        score_pages = list(score_table[:n_pages])
         try:
             torch.cuda.synchronize()
-            for i, page in enumerate(pages):
+            for i, (page, score_page) in enumerate(zip(pages, score_pages)):
                 self.kv_cache[0][:, page].copy_(k[:, i])
                 self.kv_cache[1][:, page].copy_(entry["v"][:, i])
-                self.attn_score_cache[:, page].copy_(entry["scores"][:, i])
+                self.attn_score_cache[:, score_page].copy_(entry["scores"][:, i])
                 if (
                     entry.get("global_scores") is not None
                     and self.score_cache is not None
                 ):
-                    self.score_cache[:, page].copy_(
+                    self.score_cache[:, score_page].copy_(
                         entry["global_scores"][:, i]
                     )
             gdn = entry.get("gdn") or {}
@@ -1003,6 +1036,22 @@ class ModelRunner:
             block_tables, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         return block_tables
+
+    def prepare_score_block_tables(self, seqs: list[Sequence]):
+        max_len = max(
+            max(len(getattr(seq, "score_block_table", ())) for seq in seqs),
+            1,
+        )
+        score_tables = []
+        for seq in seqs:
+            table = getattr(seq, "score_block_table", None)
+            if not table:
+                table = seq.block_table
+            rows = list(table) + [-1] * (max_len - len(table))
+            score_tables.append(rows)
+        return torch.tensor(
+            score_tables, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -1090,12 +1139,14 @@ class ModelRunner:
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # cached prefix / earlier chunk
             block_tables = self.prepare_block_tables(seqs)
         score_block_tables = None
+        score_kv_block_tables = None
         if score_row_q:
-            score_block_tables = (
+            score_kv_block_tables = (
                 block_tables
                 if block_tables is not None
                 else self.prepare_block_tables(seqs)
             )
+            score_block_tables = self.prepare_score_block_tables(seqs)
             score_row_q = torch.tensor(
                 score_row_q, dtype=torch.int32, pin_memory=True
             ).cuda(non_blocking=True)
@@ -1136,6 +1187,7 @@ class ModelRunner:
             block_tables=block_tables,
             seq_ids=[seq.request_id for seq in seqs],
             score_block_tables=score_block_tables,
+            score_kv_block_tables=score_kv_block_tables,
             score_row_q=score_row_q,
             score_row_batch=score_row_batch,
             score_row_slots=score_row_slots,
@@ -1150,12 +1202,19 @@ class ModelRunner:
         # prepare
         max_len_block_table = 0
         block_tables = []
+        score_block_tables = []
         compressed = []
         target_block_tables = []
         for seq in seqs:
             max_len_block_table = max(max_len_block_table, len(seq.block_table))
             # < 0 and !=-1 means the last block
             block_tables.append(seq.block_table[:-1] + [-seq.block_table[-1] - 2])
+            score_table = getattr(seq, "score_block_table", None)
+            if not score_table:
+                score_table = seq.block_table
+            score_block_tables.append(
+                score_table[:-1] + [-score_table[-1] - 2]
+            )
             compressed.append(seq.compressed)
             target_block_tables.append(seq.new_block_table)
         max_len_target_table = max(len(t) for t in target_block_tables)
@@ -1176,8 +1235,14 @@ class ModelRunner:
             block_tables[i] = block_tables[i] + [-1] * (
                 max_len_block_table - len(block_tables[i])
             )
+            score_block_tables[i] = score_block_tables[i] + [-1] * (
+                max_len_block_table - len(score_block_tables[i])
+            )
         block_tables = torch.tensor(
             block_tables, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        score_block_tables = torch.tensor(
+            score_block_tables, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         # self.compress_stream.synchronize()
 
@@ -1192,7 +1257,7 @@ class ModelRunner:
             st, ed, name = record("attention_score")
             scores = read_attn_scores(
                 score_cache,
-                block_tables,
+                score_block_tables,
                 self.score_window_tokens,
                 k_cache.dtype,
             )
@@ -1213,7 +1278,7 @@ class ModelRunner:
                 scores = global_score(
                     scores,
                     self.score_cache[layer_id : layer_id + self.layer_stride],
-                    block_tables,
+                    score_block_tables,
                     compressed,
                     self.decay_factor,
                 )
@@ -1339,7 +1404,7 @@ class ModelRunner:
                 compress_score(
                     self.score_cache[layer_id : layer_id + self.layer_stride],
                     keep_flag,
-                    block_tables,
+                    score_block_tables,
                     target_block_tables,
                 )
                 ed.record(self.compress_stream)
@@ -1413,6 +1478,7 @@ class ModelRunner:
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
+        score_block_tables = self.prepare_score_block_tables(seqs)
         replay_kwargs = {}
         if self._replay_manager is not None:
             rows = [self._replay_manager.cursor(seq.request_id) for seq in seqs]
@@ -1442,6 +1508,7 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            score_block_tables=score_block_tables,
             seq_ids=[seq.request_id for seq in seqs],
             **replay_kwargs,
         )
@@ -1583,6 +1650,9 @@ class ModelRunner:
             block_tables=torch.zeros(
                 (max_bs, width), dtype=torch.int32, pin_memory=True
             ),
+            score_block_tables=torch.zeros(
+                (max_bs, width), dtype=torch.int32, pin_memory=True
+            ),
             temperatures=torch.zeros(max_bs, dtype=torch.float32, pin_memory=True),
             replay_indices=torch.zeros(max_bs, dtype=torch.int32, pin_memory=True),
             replay_write_pos=torch.zeros(
@@ -1609,8 +1679,10 @@ class ModelRunner:
             host["slot_mapping"][bs:bucket].fill_(-1)
             host["context_lens"][bs:bucket].fill_(1)
             host["block_tables"][bs:bucket].zero_()
+            host["score_block_tables"][bs:bucket].zero_()
             host["temperatures"][bs:bucket].zero_()
         host["block_tables"][:bs].zero_()
+        host["score_block_tables"][:bs].zero_()
         consumed_tokens = []
         for i, seq in enumerate(seqs):
             consumed_tokens.append(seq.last_token)
@@ -1624,6 +1696,12 @@ class ModelRunner:
             row = host["block_tables"][i]
             for j, page in enumerate(seq.block_table):
                 row[j] = page
+            score_row = host["score_block_tables"][i]
+            score_table = getattr(seq, "score_block_table", None)
+            if not score_table:
+                score_table = seq.block_table
+            for j, score_slot in enumerate(score_table):
+                score_row[j] = score_slot
             host["temperatures"][i] = seq.temperature
             seq.kv_len = logical + 1
             seq.prefill_pos = len(seq)
@@ -1633,6 +1711,9 @@ class ModelRunner:
         gv["slot_mapping"][:bucket].copy_(host["slot_mapping"][:bucket], non_blocking=True)
         gv["context_lens"][:bucket].copy_(host["context_lens"][:bucket], non_blocking=True)
         gv["block_tables"][:bucket].copy_(host["block_tables"][:bucket], non_blocking=True)
+        gv["score_block_tables"][:bucket].copy_(
+            host["score_block_tables"][:bucket], non_blocking=True
+        )
         gv["temperatures"][:bucket].copy_(host["temperatures"][:bucket], non_blocking=True)
         mgr = self._replay_manager
         if mgr is not None:
@@ -1709,10 +1790,15 @@ class ModelRunner:
         context = get_context()
         bs = input_ids.size(0)
         block_tables = context.block_tables
+        score_block_tables = context.score_block_tables
         if (
             block_tables is None
+            or score_block_tables is None
             or block_tables.size(0) != bs
+            or score_block_tables.size(0) != bs
             or block_tables.size(1) > self.graph_vars["block_tables"].size(1)
+            or score_block_tables.size(1)
+            > self.graph_vars["score_block_tables"].size(1)
             or context.slot_mapping is None
             or context.context_lens is None
         ):
@@ -1731,6 +1817,8 @@ class ModelRunner:
         gv["block_tables"].zero_()
         width = block_tables.size(1)
         gv["block_tables"][:bs, :width].copy_(block_tables)
+        gv["score_block_tables"].zero_()
+        gv["score_block_tables"][:bs, :width].copy_(score_block_tables)
         if self._replay_manager is not None and context.replay_indices is not None:
             gv["replay_indices"][:bs].copy_(context.replay_indices)
             gv["replay_write_pos"][:bs].copy_(context.replay_write_pos)
@@ -1837,6 +1925,7 @@ class ModelRunner:
         block_tables = torch.zeros(
             max_bs, max_num_blocks, dtype=torch.int32, device=device
         )
+        score_block_tables = torch.zeros_like(block_tables)
         outputs = torch.zeros(
             max_bs, hf_config.hidden_size, dtype=hf_config.dtype, device=device
         )
@@ -1886,6 +1975,7 @@ class ModelRunner:
                 slot_mapping=slot_mapping[:bs],
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
+                score_block_tables=score_block_tables[:bs],
                 seq_ids=self.graph_slot_ids[:bs],
                 replay_indices=replay_indices[:bs],
                 replay_write_pos=replay_write_pos[:bs],
@@ -1916,6 +2006,7 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            score_block_tables=score_block_tables,
             outputs=outputs,
             temperatures=temperatures,
             replay_indices=replay_indices,
@@ -2118,6 +2209,7 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            score_block_tables=torch.zeros_like(block_tables),
             logits=logits,
             hidden=hidden_out,
             temperatures=temperatures,
@@ -2198,6 +2290,9 @@ class ModelRunner:
             block_tables=torch.zeros(
                 (max_bs, width), dtype=torch.int32, pin_memory=True
             ),
+            score_block_tables=torch.zeros(
+                (max_bs, width), dtype=torch.int32, pin_memory=True
+            ),
             temperatures=torch.zeros(
                 rows_max, dtype=torch.float32, pin_memory=True
             ),
@@ -2264,12 +2359,18 @@ class ModelRunner:
         row_slots_t = torch.tensor(row_slots, dtype=torch.int32, device=device)
         scale = float(q_capture.shape[-1]) ** -0.5
         block_tables = vv["block_tables"][: len(seqs)]
+        score_block_tables = vv.get("score_block_tables")
+        if score_block_tables is None:
+            score_block_tables = block_tables
+        else:
+            score_block_tables = score_block_tables[: len(seqs)]
         for layer in range(self.num_kv_layers):
             attn_score_rows_apply(
                 q_capture[layer],
                 self.kv_cache[0, layer],
                 self.attn_score_cache[layer],
                 block_tables,
+                score_block_tables,
                 row_q,
                 row_b,
                 row_slots_t,
@@ -2508,6 +2609,12 @@ class ModelRunner:
             host["block_tables"][i].zero_()
             for j, page in enumerate(seq.block_table):
                 host["block_tables"][i, j] = page
+            host["score_block_tables"][i].zero_()
+            score_table = getattr(seq, "score_block_table", None)
+            if not score_table:
+                score_table = seq.block_table
+            for j, score_slot in enumerate(score_table):
+                host["score_block_tables"][i, j] = score_slot
             host["context_lens"][i] = kv0 + T
         vv["input_ids"][:rows].copy_(host["input_ids"][:rows], non_blocking=True)
         vv["positions"][:rows].copy_(host["positions"][:rows], non_blocking=True)
@@ -2522,6 +2629,9 @@ class ModelRunner:
         )
         vv["block_tables"][:B].copy_(
             host["block_tables"][:B], non_blocking=True
+        )
+        vv["score_block_tables"][:B].copy_(
+            host["score_block_tables"][:B], non_blocking=True
         )
         mgr = self._replay_manager
         if mgr is not None:

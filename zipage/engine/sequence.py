@@ -31,6 +31,9 @@ class Sequence:
         self.prefill_chunk_len = 0
         self.num_cached_tokens = 0
         self.block_table = []
+        # Logical block -> score-cache slot.  KV blocks may be shared by the
+        # prefix cache while each request keeps private attention-score slots.
+        self.score_block_table = []
         self.block_hashes = []
         self.new_block_table = []
         self.block_to_release = []

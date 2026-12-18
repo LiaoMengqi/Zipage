@@ -84,6 +84,28 @@ def normalize_engine_kwargs(kwargs: dict, config_fields: set[str]) -> dict:
     }
 
 
+def score_cache_extra_blocks(config) -> int:
+    """Extra request-local score slots for shared prefix KV blocks.
+
+    Hybrid models use copied state snapshots and do not share KV blocks, so
+    they need no score sidecar slots.  For full-attention models bound the
+    sidecar by the KV cache size; if the sidecar is exhausted the block
+    manager simply stops sharing more blocks, which is always safe.
+    """
+    if getattr(config, "is_hybrid", False):
+        return 0
+    if not getattr(config, "enable_prefix_cache", False):
+        return 0
+    num_blocks = int(getattr(config, "num_kvcache_blocks", 0) or 0)
+    if num_blocks <= 0:
+        return 0
+    max_seqs = int(getattr(config, "max_num_seqs", 0) or 0)
+    max_blocks = int(
+        getattr(config, "max_cache_blocks_per_seq", 0) or 0
+    )
+    return min(num_blocks, max(0, max_seqs * max_blocks))
+
+
 @dataclass
 class Config:
     model: str

@@ -17,6 +17,7 @@ class Context:
     verify_buffers: object | None = None
     # Forward-time attention score accumulation metadata (prefill path).
     score_block_tables: torch.Tensor | None = None
+    score_kv_block_tables: torch.Tensor | None = None
     score_row_q: torch.Tensor | None = None
     score_row_batch: torch.Tensor | None = None
     score_row_slots: torch.Tensor | None = None
@@ -49,6 +50,7 @@ def set_context(
     is_spec_verify=False,
     verify_buffers=None,
     score_block_tables=None,
+    score_kv_block_tables=None,
     score_row_q=None,
     score_row_batch=None,
     score_row_slots=None,
@@ -72,6 +74,7 @@ def set_context(
         is_spec_verify,
         verify_buffers,
         score_block_tables,
+        score_kv_block_tables,
         score_row_q,
         score_row_batch,
         score_row_slots,

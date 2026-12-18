@@ -38,6 +38,7 @@ def test_rows_scores_match_attention_score():
             k[layer],
             score_cache[layer],
             block_table,
+            block_table,
             rows,
             batches,
             slots,
@@ -47,6 +48,50 @@ def test_rows_scores_match_attention_score():
         )
     out = read_attn_scores(score_cache, block_table, QCL, torch.bfloat16)
     torch.testing.assert_close(out.float(), ref.float(), atol=2e-4, rtol=2e-2)
+
+
+def test_rows_scores_use_request_local_score_block_table():
+    torch.manual_seed(3)
+    L, NB, BS, Hkv, Hq, D, QCL = 1, 20, 64, 2, 8, 128, 8
+    k = torch.randn(L, NB, BS, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    block_table = torch.tensor([[2, -6]], device="cuda", dtype=torch.int32)
+    score_block_table = torch.tensor(
+        [[15, -18]], device="cuda", dtype=torch.int32
+    )
+    q = torch.randn(L, QCL, Hq, D, device="cuda", dtype=torch.bfloat16)
+    score_cache = torch.zeros(L, NB, BS, Hkv, device="cuda", dtype=torch.float32)
+    rows = torch.arange(QCL, device="cuda", dtype=torch.int32)
+    batches = torch.zeros(QCL, device="cuda", dtype=torch.int32)
+    slots = torch.tensor(
+        [BS + BS - QCL + i for i in range(QCL)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    attn_score_rows_apply(
+        q[0],
+        k[0],
+        score_cache[0],
+        block_table,
+        score_block_table,
+        rows,
+        batches,
+        slots,
+        D ** -0.5,
+        BS,
+        BS - QCL,
+    )
+    out = read_attn_scores(
+        score_cache, score_block_table, QCL, torch.bfloat16
+    )
+    ref = attention_score(
+        k,
+        q.unsqueeze(1),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        block_table,
+    )
+    torch.testing.assert_close(out.float(), ref.float(), atol=2e-4, rtol=2e-2)
+    # The physical KV block's score slots were not written.
+    assert torch.count_nonzero(score_cache[:, [2, 4]]) == 0
 
 
 def test_decode_incremental_and_block_reset():
@@ -69,6 +114,7 @@ def test_decode_incremental_and_block_reset():
             score_cache[0],
             context_lens,
             block_table,
+            block_table,
             slot_mapping,
             D ** -0.5,
             BS,
@@ -89,6 +135,7 @@ def test_decode_incremental_and_block_reset():
             k[0],
             score_cache[0],
             context_lens,
+            block_table2,
             block_table2,
             slot_mapping,
             D ** -0.5,
@@ -115,6 +162,7 @@ def test_decode_incremental_and_block_reset():
         k[0],
         score_cache[0],
         context_lens,
+        block_table2,
         block_table2,
         slot_mapping,
         D ** -0.5,

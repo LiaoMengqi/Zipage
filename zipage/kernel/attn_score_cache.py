@@ -21,6 +21,7 @@ def _score_row_update(
     k_cache_ptr,
     score_cache_ptr,
     bt_row_ptr,
+    sbt_row_ptr,
     slot,
     kv_head,
     stride_qh,
@@ -33,6 +34,7 @@ def _score_row_update(
     stride_ss,
     stride_sh,
     stride_tn,
+    stride_stn,
     scale: tl.float32,
     block_size: tl.constexpr,
     tail_start: tl.constexpr,
@@ -48,11 +50,11 @@ def _score_row_update(
         if slot_in_block == tail_start:
             num_blocks = slot // block_size + 1
             for b in range(0, num_blocks):
-                bid = tl.load(bt_row_ptr + b * stride_tn)
-                if bid != -1:
-                    if bid < 0:
-                        bid = -bid - 2
-                    base = score_cache_ptr + bid * stride_sb + kv_head * stride_sh
+                sbid = tl.load(sbt_row_ptr + b * stride_stn)
+                if sbid != -1:
+                    if sbid < 0:
+                        sbid = -sbid - 2
+                    base = score_cache_ptr + sbid * stride_sb + kv_head * stride_sh
                     for s0 in range(0, block_size, 64):
                         so = s0 + tl.arange(0, 64)
                         tl.store(
@@ -73,15 +75,15 @@ def _score_row_update(
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
     # Pass 1: online softmax LSE per query head.
     for b in range(0, num_blocks):
-        bid = tl.load(bt_row_ptr + b * stride_tn)
-        if bid != -1:
-            if bid < 0:
-                bid = -bid - 2
+        kv_bid = tl.load(bt_row_ptr + b * stride_tn)
+        if kv_bid != -1:
+            if kv_bid < 0:
+                kv_bid = -kv_bid - 2
             block_start = b * block_size
             valid_slots = slot + 1 - block_start
             if valid_slots > block_size:
                 valid_slots = block_size
-            k_block = k_cache_ptr + bid * stride_kb + kv_head * stride_kh
+            k_block = k_cache_ptr + kv_bid * stride_kb + kv_head * stride_kh
             for s0 in range(0, valid_slots, BLOCK_K):
                 offs_k = s0 + tl.arange(0, BLOCK_K)
                 kmask = offs_k < valid_slots
@@ -113,16 +115,19 @@ def _score_row_update(
 
     # Pass 2: recompute probabilities, max over query heads, accumulate.
     for b in range(0, num_blocks):
-        bid = tl.load(bt_row_ptr + b * stride_tn)
-        if bid != -1:
-            if bid < 0:
-                bid = -bid - 2
+        kv_bid = tl.load(bt_row_ptr + b * stride_tn)
+        sbid = tl.load(sbt_row_ptr + b * stride_stn)
+        if kv_bid != -1 and sbid != -1:
+            if kv_bid < 0:
+                kv_bid = -kv_bid - 2
+            if sbid < 0:
+                sbid = -sbid - 2
             block_start = b * block_size
             valid_slots = slot + 1 - block_start
             if valid_slots > block_size:
                 valid_slots = block_size
-            k_block = k_cache_ptr + bid * stride_kb + kv_head * stride_kh
-            s_block = score_cache_ptr + bid * stride_sb + kv_head * stride_sh
+            k_block = k_cache_ptr + kv_bid * stride_kb + kv_head * stride_kh
+            s_block = score_cache_ptr + sbid * stride_sb + kv_head * stride_sh
             for s0 in range(0, valid_slots, BLOCK_K):
                 offs_k = s0 + tl.arange(0, BLOCK_K)
                 kmask = offs_k < valid_slots
@@ -162,6 +167,7 @@ def decode_attn_score_kernel(
     score_cache_ptr,
     context_lens_ptr,
     block_table_ptr,
+    score_bt_ptr,
     slot_mapping_ptr,
     stride_ql,
     stride_qh,
@@ -175,6 +181,8 @@ def decode_attn_score_kernel(
     stride_sh,
     stride_tb,
     stride_tn,
+    stride_stb,
+    stride_stn,
     scale: tl.float32,
     block_size: tl.constexpr,
     tail_start: tl.constexpr,
@@ -196,6 +204,7 @@ def decode_attn_score_kernel(
             k_cache_ptr,
             score_cache_ptr,
             block_table_ptr + row * stride_tb,
+            score_bt_ptr + row * stride_stb,
             slot,
             kv_head,
             stride_qh,
@@ -208,6 +217,7 @@ def decode_attn_score_kernel(
             stride_ss,
             stride_sh,
             stride_tn,
+            stride_stn,
             scale,
             block_size,
             tail_start,
@@ -226,6 +236,7 @@ def accumulate_attn_score_kernel(
     k_cache_ptr,
     score_cache_ptr,
     block_table_ptr,
+    score_bt_ptr,
     row_q_ptr,
     row_batch_ptr,
     row_slots_ptr,
@@ -241,6 +252,8 @@ def accumulate_attn_score_kernel(
     stride_sh,
     stride_tb,
     stride_tn,
+    stride_stb,
+    stride_stn,
     scale: tl.float32,
     block_size: tl.constexpr,
     tail_start: tl.constexpr,
@@ -260,6 +273,7 @@ def accumulate_attn_score_kernel(
         k_cache_ptr,
         score_cache_ptr,
         block_table_ptr + batch * stride_tb,
+        score_bt_ptr + batch * stride_stb,
         slot,
         kv_head,
         stride_qh,
@@ -272,6 +286,7 @@ def accumulate_attn_score_kernel(
         stride_ss,
         stride_sh,
         stride_tn,
+        stride_stn,
         scale,
         block_size,
         tail_start,
@@ -288,6 +303,7 @@ def accumulate_attn_score_kernel(
 def reset_attn_score_kernel(
     score_cache_ptr,
     block_table_ptr,
+    score_bt_ptr,
     row_batch_ptr,
     row_slots_ptr,
     stride_sb,
@@ -295,6 +311,8 @@ def reset_attn_score_kernel(
     stride_sh,
     stride_tb,
     stride_tn,
+    stride_stb,
+    stride_stn,
     block_size: tl.constexpr,
     tail_start: tl.constexpr,
 ):
@@ -304,9 +322,9 @@ def reset_attn_score_kernel(
     if slot % block_size == tail_start:
         batch = tl.load(row_batch_ptr + i)
         num_blocks = slot // block_size + 1
-        bt_row_ptr = block_table_ptr + batch * stride_tb
+        bt_row_ptr = score_bt_ptr + batch * stride_stb
         for b in range(0, num_blocks):
-            bid = tl.load(bt_row_ptr + b * stride_tn)
+            bid = tl.load(bt_row_ptr + b * stride_stn)
             if bid != -1:
                 if bid < 0:
                     bid = -bid - 2
@@ -392,6 +410,7 @@ def attn_score_decode_step(
     score_cache: torch.Tensor,
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
+    score_block_tables: torch.Tensor,
     slot_mapping: torch.Tensor,
     scale: float,
     block_size: int,
@@ -402,7 +421,8 @@ def attn_score_decode_step(
     q: [batch, H_q, D]; k_cache: [num_blocks, block_size, H_kv, D];
     score_cache: [num_blocks, block_size, H_kv] float32 (one layer);
     context_lens: [batch] logical kv length including current token;
-    block_tables: [batch, max_blocks].
+    block_tables: [batch, max_blocks] physical KV table;
+    score_block_tables: [batch, max_blocks] request-local score table.
     """
     if score_cache.numel() == 0 or q.numel() == 0:
         return
@@ -415,11 +435,13 @@ def attn_score_decode_step(
         score_cache,
         context_lens,
         block_tables,
+        score_block_tables,
         slot_mapping,
         **_strides(q, "ql", "qh", "qd"),
         **_strides(k_cache, "kb", "ks", "kh", "kd"),
         **_strides(score_cache, "sb", "ss", "sh"),
         **_strides(block_tables, "tb", "tn"),
+        **_strides(score_block_tables, "stb", "stn"),
         scale=float(scale),
         block_size=block_size,
         tail_start=tail_start,
@@ -440,6 +462,7 @@ def attn_score_rows_apply(
     k_cache: torch.Tensor,
     score_cache: torch.Tensor,
     block_tables: torch.Tensor,
+    score_block_tables: torch.Tensor,
     row_q: torch.Tensor,
     row_batch: torch.Tensor,
     row_slots: torch.Tensor,
@@ -462,10 +485,12 @@ def attn_score_rows_apply(
     reset_attn_score_kernel[(num_rows, num_kv_heads)](
         score_cache,
         block_tables,
+        score_block_tables,
         row_batch,
         row_slots,
         **_strides(score_cache, "sb", "ss", "sh"),
         **_strides(block_tables, "tb", "tn"),
+        **_strides(score_block_tables, "stb", "stn"),
         block_size=block_size,
         tail_start=tail_start,
         num_warps=1,
@@ -475,6 +500,7 @@ def attn_score_rows_apply(
         k_cache,
         score_cache,
         block_tables,
+        score_block_tables,
         row_q,
         row_batch,
         row_slots,
@@ -482,6 +508,7 @@ def attn_score_rows_apply(
         **_strides(k_cache, "kb", "ks", "kh", "kd"),
         **_strides(score_cache, "sb", "ss", "sh"),
         **_strides(block_tables, "tb", "tn"),
+        **_strides(score_block_tables, "stb", "stn"),
         scale=float(scale),
         block_size=block_size,
         tail_start=tail_start,

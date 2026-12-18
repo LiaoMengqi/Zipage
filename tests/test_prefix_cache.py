@@ -249,8 +249,8 @@ def test_monitor_metrics_track_actual_prefill_vs_reused_tokens():
     assert metrics["recent"][0]["reused_prompt_tokens"] == 60
 
 
-def test_scheduler_disables_block_sharing_while_score_state_is_per_request():
-    """Block sharing would alias mutable per-request attention-score state."""
+def test_scheduler_shares_kv_prefix_but_uses_private_score_slots():
+    """Shared KV pages must use separate per-request attention-score slots."""
     from zipage.engine.scheduler import Scheduler
     from zipage.engine.sequence import Sequence
     from zipage.sampling_params import SamplingParams
@@ -287,11 +287,29 @@ def test_scheduler_disables_block_sharing_while_score_state_is_per_request():
     sch.waiting.remove(first)
     batch, is_prefill = sch.schedule()
     assert is_prefill and second in batch
-    # The KV blocks must be private to second; otherwise its score updates
-    # would mutate first's score cache for the same physical blocks.
     assert len(second.block_table) == 3
-    assert second.prefill_chunk_len == 12
+    assert second.prefill_chunk_len == 4
     bm = sch.block_manager
-    assert bm.enable_prefix_cache is False
-    assert not (set(first.block_table) & set(second.block_table))
-    assert all(bm.blocks[bid].ref_count == 1 for bid in second.block_table)
+    assert bm.enable_prefix_cache is True
+    assert second.block_table[:2] == first.block_table[:2]
+    assert all(bm.blocks[bid].ref_count > 1 for bid in second.block_table[:2])
+    assert bm.blocks[second.block_table[-1]].ref_count == 1
+    # Score slots for the shared KV blocks are fresh sidecar slots; the
+    # private tail block can use its own physical block id.
+    assert second.score_block_table[:2] != first.score_block_table[:2]
+    assert all(
+        slot >= bm.num_kvcache_blocks for slot in second.score_block_table[:2]
+    )
+    assert second.score_block_table[-1] == second.block_table[-1]
+    assert first.score_block_table == first.block_table
+    # Compressing the shared-prefix request releases its sidecar score slots
+    # and gives the private target blocks ordinary physical score slots.
+    free_score_before = len(bm.free_score_block_ids)
+    assert bm.may_compress(second)
+    assert second.require_compress and len(second.new_block_table) == 3
+    bm.deallocate_block_to_release(second)
+    second.block_table = second.new_block_table
+    second.new_block_table = []
+    bm.commit_compression_score_table(second)
+    assert second.score_block_table == second.block_table
+    assert len(bm.free_score_block_ids) == free_score_before + 2

@@ -101,11 +101,22 @@ class Attention(nn.Module):
                 and context.score_row_q is not None
                 and context.score_row_q.numel() > 0
             ):
+                score_kv_tables = (
+                    context.score_kv_block_tables
+                    if context.score_kv_block_tables is not None
+                    else context.block_tables
+                )
+                score_tables = (
+                    context.score_block_tables
+                    if context.score_block_tables is not None
+                    else context.block_tables
+                )
                 attn_score_rows_apply(
                     q,
                     k_cache,
                     self.score_cache,
-                    context.score_block_tables,
+                    score_kv_tables,
+                    score_tables,
                     context.score_row_q,
                     context.score_row_batch,
                     context.score_row_slots,
@@ -134,12 +145,18 @@ class Attention(nn.Module):
             ).reshape(rows, self.num_heads, self.head_dim)
         else:  # decode
             if self.score_cache.numel() and self.score_block_size:
+                score_tables = (
+                    context.score_block_tables
+                    if context.score_block_tables is not None
+                    else context.block_tables
+                )
                 attn_score_decode_step(
                     q,
                     k_cache,
                     self.score_cache,
                     context.context_lens,
                     context.block_tables,
+                    score_tables,
                     context.slot_mapping,
                     self.scale,
                     self.score_block_size,

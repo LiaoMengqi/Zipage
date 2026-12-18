@@ -33,14 +33,25 @@ class BlockManager:
         enable_prefix_cache: bool = False,
         dynamic_ratio: float = 0.0,
         min_cache_pages: int = 0,
+        num_score_blocks: int | None = None,
     ):
         self.block_size = block_size
+        self.num_kvcache_blocks = num_blocks
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: OrderedDict[int, int] = OrderedDict()
         # Bound the token-block prefix hash registry on long-running servers.
         self.max_hash_entries = max(1024, num_blocks * 4)
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
+        self.num_score_blocks = (
+            num_blocks if num_score_blocks is None else int(num_score_blocks)
+        )
+        assert self.num_score_blocks >= num_blocks
+        # Extra score slots beyond the KV block ids are request-local sidecar
+        # storage used only when a prefix block is shared by multiple requests.
+        self.free_score_block_ids: deque[int] = deque(
+            range(num_blocks, self.num_score_blocks)
+        )
 
         self.max_blocks_per_seq = max_blocks_per_seq
         self.dynamic_ratio = float(dynamic_ratio)
@@ -74,6 +85,9 @@ class BlockManager:
             self.blocks = [Block(i) for i in range(len(self.blocks))]
             self.hash_to_block_id.clear()
             self.free_block_ids = deque(range(len(self.blocks)))
+            self.free_score_block_ids = deque(
+                range(len(self.blocks), self.num_score_blocks)
+            )
             self.used_block_ids.clear()
 
     def _allocate_block(self, block_id: int) -> Block:
@@ -181,14 +195,19 @@ class BlockManager:
             ):
                 break
             if block_id in self.used_block_ids:
+                if not self.free_score_block_ids:
+                    break
+                score_block_id = self.free_score_block_ids.popleft()
                 block = self.blocks[block_id]
                 block.ref_count += 1
             else:
                 if block_id not in self.free_block_ids:
                     break
                 block = self._allocate_block(block_id)
+                score_block_id = block_id
             block.update(h, token_ids)
             seq.block_table.append(block_id)
+            seq.score_block_table.append(score_block_id)
             seq.block_hashes.append(h)
             seq.kv_len += self.block_size
             seq.prefill_pos += self.block_size
@@ -205,6 +224,7 @@ class BlockManager:
             block_id = self.free_block_ids[0]
             self._allocate_block(block_id)
             seq.block_table.append(block_id)
+            seq.score_block_table.append(block_id)
             seq.block_hashes.append(-1)
             idx = len(seq.block_table) - 1
             # Register hashes for full blocks as soon as their token ids are
@@ -219,6 +239,7 @@ class BlockManager:
 
     def deallocate(self, seq: Sequence):
         self.deallocate_blocks(reversed(seq.block_table))
+        self._release_extra_score_slots(seq)
         seq.num_cached_tokens = 0
         seq.kv_len = 0
         seq.prefill_pos = 0
@@ -226,6 +247,19 @@ class BlockManager:
         seq.prefilled = False
         seq.block_table.clear()
         seq.block_hashes.clear()
+
+    def _release_extra_score_slots(self, seq: Sequence) -> None:
+        base = len(self.blocks)
+        for score_block_id in getattr(seq, "score_block_table", ()) or ():
+            if score_block_id >= base:
+                self.free_score_block_ids.append(score_block_id)
+        if hasattr(seq, "score_block_table"):
+            seq.score_block_table.clear()
+
+    def commit_compression_score_table(self, seq: Sequence) -> None:
+        """After compression, all target KV blocks are private; use their ids."""
+        self._release_extra_score_slots(seq)
+        seq.score_block_table = list(seq.block_table)
 
     def deallocate_block_to_release(self, seq: Sequence):
         self.deallocate_blocks(reversed(seq.block_to_release))
@@ -297,6 +331,7 @@ class BlockManager:
             block_id = self.free_block_ids[0]
             self._allocate_block(block_id)
             seq.block_table.append(block_id)
+            seq.score_block_table.append(block_id)
             seq.block_hashes.append(-1)
             if block_idx > 0:
                 self._register_block_hash(seq, block_idx - 1)
