@@ -50,6 +50,26 @@ def test_rows_scores_match_attention_score():
     torch.testing.assert_close(out.float(), ref.float(), atol=2e-4, rtol=2e-2)
 
 
+def test_read_attn_scores_normalizes_current_segment_by_visible_queries():
+    L, NB, BS, Hkv, QCL = 1, 8, 64, 2, 8
+    block_table = torch.tensor([[2, 5, -9]], device="cuda", dtype=torch.int32)
+    score_cache = torch.ones(
+        L, NB, BS, Hkv, device="cuda", dtype=torch.float32
+    )
+    out = read_attn_scores(score_cache, block_table, QCL, torch.float32)
+    # Older blocks and the pre-window prefix of the last block are visible to
+    # all QCL tail queries.
+    old_scores = torch.full((BS,), 1.0 / QCL, device="cuda")
+    assert torch.allclose(out[0, 0, 0, 0], old_scores)
+    assert torch.allclose(out[0, 0, 0, 1], old_scores)
+    assert torch.allclose(
+        out[0, 0, 0, 2, : BS - QCL], old_scores[: BS - QCL]
+    )
+    # The last QCL keys are only visible from their own slot onward.
+    tail = torch.arange(QCL, 0, -1, dtype=torch.float32, device="cuda")
+    assert torch.allclose(out[0, 0, 0, 2, BS - QCL :], 1.0 / tail)
+
+
 def test_rows_scores_use_request_local_score_block_table():
     torch.manual_seed(3)
     L, NB, BS, Hkv, Hq, D, QCL = 1, 20, 64, 2, 8, 128, 8

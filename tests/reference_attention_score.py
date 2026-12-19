@@ -298,6 +298,32 @@ def attention_score(
     G_q = num_attention_heads // num_kv_heads
     IS_GQA = G_q > 1
 
+    def normalize_current_segment(scores, block_table, qcl):
+        """Divide current-segment keys by the queries that can see them."""
+        bs = scores.shape[-1]
+        tail_start = bs - qcl
+        valid_blocks = (block_table != -1).sum(dim=1)
+        last_valid = valid_blocks - 1
+        if int(valid_blocks.max()) <= 0:
+            return scores
+        max_blocks = scores.shape[-2]
+        block_idx = torch.arange(max_blocks, device=scores.device)
+        slot = torch.arange(bs, device=scores.device)
+        is_last = block_idx[None, :, None] == last_valid[:, None, None]
+        is_tail = is_last & (slot[None, None, :] >= tail_start)
+        denom = torch.where(
+            slot >= tail_start,
+            (bs - slot).float(),
+            torch.full_like(slot, float(qcl), dtype=torch.float32),
+        )
+        factor = torch.ones(
+            (scores.shape[1], max_blocks, bs),
+            device=scores.device,
+            dtype=torch.float32,
+        )
+        factor = torch.where(is_tail, qcl / denom[None, None, :], factor)
+        return (scores.float() * factor[None, None]).to(scores.dtype)
+
     assert k_cache.is_contiguous()
     assert query_cache.is_contiguous()
     assert seq_idx.is_contiguous()
@@ -420,7 +446,9 @@ def attention_score(
             BLOCK_K=256,
             num_warps=4,
         )
-        return reduced_scores
+        return normalize_current_segment(
+            reduced_scores, block_table, query_cache_len
+        )
 
     if return_logits:
         logits = qk_buffer.clone()
@@ -447,6 +475,10 @@ def attention_score(
         reduced_scores = reduced_scores.mean(dim=3)
     else:
         reduced_scores = reduced_scores.max(dim=3).values
+    if reduced == "mean":
+        reduced_scores = normalize_current_segment(
+            reduced_scores, block_table, query_cache_len
+        )
     if return_logits:
         return reduced_scores, logits
     return reduced_scores

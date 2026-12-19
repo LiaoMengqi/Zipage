@@ -342,6 +342,7 @@ def reset_attn_score_kernel(
 def read_attn_score_kernel(
     score_cache_ptr,
     block_table_ptr,
+    valid_blocks_ptr,
     out_ptr,
     stride_sy,
     stride_sb,
@@ -356,6 +357,7 @@ def read_attn_score_kernel(
     stride_os,
     inv_qcl: tl.float32,
     block_size: tl.constexpr,
+    tail_start: tl.constexpr,
     BLOCK_S: tl.constexpr,
     batch_size: tl.int32,
     max_num_blocks_per_seq: tl.int32,
@@ -376,6 +378,7 @@ def read_attn_score_kernel(
     bid = tl.load(
         block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn
     ).to(tl.int64)
+    valid_blocks = tl.load(valid_blocks_ptr + batch_idx).to(tl.int32)
     for s0 in range(0, block_size, BLOCK_S):
         offs = s0 + tl.arange(0, BLOCK_S)
         mask = offs < block_size
@@ -393,9 +396,20 @@ def read_attn_score_kernel(
                 mask=mask,
                 other=0.0,
             )
+        # Query-window scores are accumulated over the QCL tail queries.
+        # Keys inside that tail window are only visible to the queries from
+        # their own slot onward; older keys are visible to all QCL queries.
+        old_key_score = vals * inv_qcl
+        tail_key_score = vals / (block_size - offs).to(tl.float32)
+        is_tail_key = (
+            (block_idx == valid_blocks - 1)
+            & (offs >= tail_start)
+            & (bid != -1)
+        )
+        out_vals = tl.where(is_tail_key, tail_key_score, old_key_score)
         tl.store(
             out_base + offs * stride_os,
-            (vals * inv_qcl).to(out_ptr.dtype.element_ty),
+            out_vals.to(out_ptr.dtype.element_ty),
             mask=mask,
         )
 
@@ -549,15 +563,20 @@ def read_attn_scores(
     )
     BLOCK_S = 256
     grid = (batch_size * num_kv_heads * max_num_blocks_per_seq, num_layers)
+    valid_blocks = (block_tables != -1).sum(dim=1).to(
+        device=score_cache.device, dtype=torch.int32
+    )
     read_attn_score_kernel[grid](
         score_cache,
         block_tables,
+        valid_blocks,
         out,
         **_strides(score_cache, "sy", "sb", "ss", "sh"),
         **_strides(block_tables, "tb", "tn"),
         **_strides(out, "oy", "ob", "oh", "obl", "os"),
         inv_qcl=1.0 / float(score_window_tokens),
         block_size=block_size,
+        tail_start=block_size - int(score_window_tokens),
         BLOCK_S=BLOCK_S,
         batch_size=batch_size,
         max_num_blocks_per_seq=max_num_blocks_per_seq,
