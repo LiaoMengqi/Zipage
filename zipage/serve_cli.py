@@ -238,10 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable redundancy scoring for compression (default: enabled)",
     )
     parser.add_argument(
-        "--lightning-redundancy",
+        "--linear-redundancy",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Use the lightning redundancy kernel (default: enabled)",
+        help="Use threshold-free DSA linear cosine redundancy (default: enabled)",
+    )
+    parser.add_argument(
+        "--lightning-redundancy",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use the legacy lightning redundancy kernel (default: disabled)",
     )
     parser.add_argument("--redundancy-lambda", type=float, default=0.2)
     parser.add_argument("--redundancy-temperature", type=float, default=0.4)

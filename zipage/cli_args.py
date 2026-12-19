@@ -29,6 +29,7 @@ def compression_from_args(args):
         decay_factor=args.decay_factor,
         max_norm=args.max_norm,
         use_redundancy=args.use_redundancy,
+        linear_redundancy=getattr(args, "linear_redundancy", True),
         lightning_redundancy=args.lightning_redundancy,
         redundancy_lambda=args.redundancy_lambda,
         redundancy_temperature=args.redundancy_temperature,

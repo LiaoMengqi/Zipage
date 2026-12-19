@@ -30,7 +30,8 @@ def test_cli_parser_defaults():
     assert args.kv_ratio == pytest.approx(0.2)
     assert args.min_pages is None
     assert args.use_redundancy is True
-    assert args.lightning_redundancy is True
+    assert args.linear_redundancy is True
+    assert args.lightning_redundancy is False
     assert args.debug is False
     assert args.color == "auto"
     assert parser.parse_args(

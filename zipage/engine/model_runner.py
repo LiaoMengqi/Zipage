@@ -35,6 +35,7 @@ from zipage.kernel.attn_score_cache import (
 from zipage.kernel.spec_sample import spec_verify_sample
 from zipage.kernel.raw_redudancy_score import raw_redudancy_score
 from zipage.kernel.lightning_redudancy_score import lightning_redudancy_score
+from zipage.kernel.linear_redudancy_score import linear_redudancy_score
 from zipage.kernel.global_score import global_score
 from zipage.kernel.window_mask import window_mask
 from zipage.kernel.utils import topk_mask
@@ -183,6 +184,9 @@ class ModelRunner:
         self.score_cache = None
 
         self.use_redundancy = compression.use_redundancy
+        self.linear_redundancy = getattr(
+            compression, "linear_redundancy", False
+        )
         self.lightning_redundancy = compression.lightning_redundancy
         self.redundancy_lambda = compression.redundancy_lambda
         self.redundancy_temperature = compression.redundancy_temperature
@@ -825,6 +829,10 @@ class ModelRunner:
                 topk_mask(flat_scores, BS * (width - 1))
                 if self.lightning_redundancy:
                     lightning_redudancy_score(
+                        k_comp, bt, temperature=self.redundancy_temperature
+                    )
+                elif getattr(self, "linear_redundancy", False):
+                    linear_redudancy_score(
                         k_comp, bt, temperature=self.redundancy_temperature
                     )
                 else:
@@ -1524,6 +1532,12 @@ class ModelRunner:
                 st, ed, name = record("redudancy_score")
                 if self.lightning_redundancy:
                     redudancy = lightning_redudancy_score(
+                        k_cache,
+                        block_tables,
+                        temperature=self.redundancy_temperature,
+                    )
+                elif getattr(self, "linear_redundancy", False):
+                    redudancy = linear_redudancy_score(
                         k_cache,
                         block_tables,
                         temperature=self.redundancy_temperature,

@@ -11,6 +11,9 @@ class CompressionConfig:
     decay_factor: float = 0.8
     max_norm: bool = False
     use_redundancy: bool = False
+    # Default redundancy score is the threshold-free DSA linear cosine sum.
+    # The legacy lightning kernel remains available explicitly.
+    linear_redundancy: bool = True
     lightning_redundancy: bool = False
     redundancy_lambda: float = 0.2
     redundancy_temperature: float = 0.4
@@ -37,6 +40,8 @@ _LEGACY_COMPRESSION_KWARGS = {
     "use_redundancy": "use_redundancy",
     "lightning_redudancy": "lightning_redundancy",
     "lightning_redundancy": "lightning_redundancy",
+    "linear_redudancy": "linear_redundancy",
+    "linear_redundancy": "linear_redundancy",
     "redudancy_lambda": "redundancy_lambda",
     "redundancy_lambda": "redundancy_lambda",
     "redudancy_temperature": "redundancy_temperature",
