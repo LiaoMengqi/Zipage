@@ -15,9 +15,6 @@ class CompressionConfig:
     # The legacy lightning kernel remains available explicitly.
     linear_redundancy: bool = True
     lightning_redundancy: bool = False
-    # 0=global candidate cosine sum; >0=local sum per contiguous block
-    # (must divide block_size).  Maps to DSA selection_block=redundancy_block_size.
-    redundancy_block_size: int = 0
     redundancy_lambda: float = 0.2
     redundancy_temperature: float = 0.4
     enable_pooling: bool = False
@@ -45,7 +42,6 @@ _LEGACY_COMPRESSION_KWARGS = {
     "lightning_redundancy": "lightning_redundancy",
     "linear_redudancy": "linear_redundancy",
     "linear_redundancy": "linear_redundancy",
-    "redundancy_block_size": "redundancy_block_size",
     "redudancy_lambda": "redundancy_lambda",
     "redundancy_lambda": "redundancy_lambda",
     "redudancy_temperature": "redundancy_temperature",

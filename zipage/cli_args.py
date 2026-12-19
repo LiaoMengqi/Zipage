@@ -31,7 +31,6 @@ def compression_from_args(args):
         use_redundancy=args.use_redundancy,
         linear_redundancy=getattr(args, "linear_redundancy", True),
         lightning_redundancy=args.lightning_redundancy,
-        redundancy_block_size=getattr(args, "redundancy_block_size", 0),
         redundancy_lambda=args.redundancy_lambda,
         redundancy_temperature=args.redundancy_temperature,
         enable_pooling=args.enable_pooling,
