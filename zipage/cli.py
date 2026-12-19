@@ -381,6 +381,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--redundancy-lambda", type=float, default=0.2)
     parser.add_argument("--redundancy-temperature", type=float, default=0.4)
+    parser.add_argument(
+        "--redundancy-block-size",
+        type=int,
+        default=0,
+        help="Local cosine-sum block size for linear redundancy "
+             "(0=global; >0 must divide block-size)",
+    )
     parser.add_argument("--enable-pooling", action="store_true")
     parser.add_argument("--continues-pooling", action="store_true")
     parser.add_argument("--use-attention-sink", action="store_true")
@@ -530,6 +537,7 @@ def main(argv=None):
         f"{style('Compression:', 'bold', 'magenta')} "
         f"use_redundancy={style(str(args.use_redundancy), 'bright_magenta')}, "
         f"linear_redundancy={style(str(args.linear_redundancy), 'bright_magenta')}, "
+        f"redundancy_block_size={style(str(args.redundancy_block_size), 'bright_magenta')}, "
         f"lightning_redundancy={style(str(args.lightning_redundancy), 'bright_magenta')}, "
         f"redudancy_lambda={style(str(args.redundancy_lambda), 'magenta')}, "
         f"redudancy_temperature={style(str(args.redundancy_temperature), 'magenta')}"

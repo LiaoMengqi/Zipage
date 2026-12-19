@@ -257,6 +257,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--redundancy-lambda", type=float, default=0.2)
     parser.add_argument("--redundancy-temperature", type=float, default=0.4)
+    parser.add_argument(
+        "--redundancy-block-size",
+        type=int,
+        default=0,
+        help="Local cosine-sum block size for linear redundancy "
+             "(0=global; >0 must divide block-size)",
+    )
     parser.add_argument("--enable-pooling", action="store_true")
     parser.add_argument("--continues-pooling", action="store_true")
     parser.add_argument("--use-attention-sink", action="store_true")

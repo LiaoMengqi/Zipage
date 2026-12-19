@@ -187,6 +187,9 @@ class ModelRunner:
         self.linear_redundancy = getattr(
             compression, "linear_redundancy", False
         )
+        self.redundancy_block_size = int(
+            getattr(compression, "redundancy_block_size", 0)
+        )
         self.lightning_redundancy = compression.lightning_redundancy
         self.redundancy_lambda = compression.redundancy_lambda
         self.redundancy_temperature = compression.redundancy_temperature
@@ -833,7 +836,8 @@ class ModelRunner:
                     )
                 elif getattr(self, "linear_redundancy", False):
                     linear_redudancy_score(
-                        k_comp, bt, temperature=self.redundancy_temperature
+                        k_comp, bt, temperature=self.redundancy_temperature,
+                        block_r=getattr(self, "redundancy_block_size", 0),
                     )
                 else:
                     raw_redudancy_score(
@@ -1541,6 +1545,7 @@ class ModelRunner:
                         k_cache,
                         block_tables,
                         temperature=self.redundancy_temperature,
+                        block_r=getattr(self, "redundancy_block_size", 0),
                     )
                 else:
                     redudancy = raw_redudancy_score(
