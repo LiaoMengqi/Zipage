@@ -1401,6 +1401,49 @@ class ModelRunner:
             for i, bid in enumerate(score_table)
         ]
 
+    def _dynamic_decay_table(self):
+        """Optional per-layer/per-KV sigmoid decay from model parameters.
+
+        Zipage falls back to the scalar ``decay_factor`` for any layer that
+        does not expose a compatible ``attn_decay_logit``.
+        """
+        if not self.use_global_score:
+            return None
+        modules = [
+            m for m in self.model.modules()
+            if hasattr(m, "k_cache") and hasattr(m, "v_cache")
+        ]
+        if not modules:
+            return None
+        any_dynamic = False
+        rows = []
+        for module in modules[: self.num_kv_layers]:
+            hkv = getattr(module, "num_kv_heads", None)
+            if hkv is None:
+                hkv = (getattr(self.config.hf_config, "num_key_value_heads", None)
+                       or getattr(self.config.hf_config, "num_attention_heads"))
+            hkv = int(hkv)
+            fallback = torch.full(
+                (hkv,), float(self.decay_factor),
+                device=next(module.parameters()).device,
+                dtype=torch.float32,
+            ) if any(p.requires_grad for p in module.parameters()) else torch.full(
+                (hkv,), float(self.decay_factor), device="cuda",
+                dtype=torch.float32,
+            )
+            logit = getattr(module, "attn_decay_logit", None)
+            if logit is not None:
+                alpha = torch.sigmoid(logit.detach().float().reshape(-1))
+                if alpha.numel() == 1:
+                    alpha = alpha.expand(hkv)
+                if alpha.numel() == hkv:
+                    fallback = alpha.to(device=fallback.device)
+                    any_dynamic = True
+            rows.append(fallback)
+        if not any_dynamic:
+            return None
+        return torch.stack(rows, 0)
+
     def _compress_group(
         self, seqs: list[Sequence], max_pages: int, record
     ):
@@ -1425,6 +1468,7 @@ class ModelRunner:
         assert max_len_target_table >= max_pages
 
         times = []
+        decay_table = self._dynamic_decay_table()
         compressed = torch.tensor(
             compressed, dtype=torch.bool, pin_memory=True
         ).cuda(non_blocking=True)
@@ -1485,6 +1529,8 @@ class ModelRunner:
                     score_block_tables,
                     compressed,
                     self.decay_factor,
+                    decay=(decay_table[layer_id:layer_id + num_layers]
+                           if decay_table is not None else None),
                 )
                 ed.record(self.compress_stream)
                 times.append((name, st, ed))

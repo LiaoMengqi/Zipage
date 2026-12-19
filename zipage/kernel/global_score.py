@@ -10,6 +10,7 @@ def global_score_kernel(
     score_cache_ptr,
     block_table_ptr,
     compressed_ptr,
+    decay_ptr,
     H_kv: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MAX_BLOCKS_PER_SEQ: tl.int32,
@@ -27,6 +28,7 @@ def global_score_kernel(
     stride_ch,
     stride_tb,
     stride_tn,
+    HAS_DECAY: tl.constexpr,
 ):
     pid = tl.program_id(0)
     layer_id = tl.program_id(1)
@@ -41,6 +43,12 @@ def global_score_kernel(
         block_table_ptr + batch_idx * stride_tb + block_idx * stride_tn
     ).to(tl.int64)
     if not block_id == -1:
+        if HAS_DECAY:
+            step_decay = tl.load(
+                decay_ptr + layer_id * H_kv + kv_head_idx
+            )
+        else:
+            step_decay = decay_factor
         if block_id < 0:
             block_id = -block_id - 2
             compressed = False
@@ -66,9 +74,9 @@ def global_score_kernel(
             if compressed:
                 cache_vals = tl.load(cache_ptr, mask=mask, other=0)
                 if activate_method == "max":
-                    out = tl.maximum(reduced_vals, cache_vals * decay_factor)
+                    out = tl.maximum(reduced_vals, cache_vals * step_decay)
                 elif activate_method == "sum":
-                    out = reduced_vals + cache_vals * decay_factor
+                    out = reduced_vals + cache_vals * step_decay
                 out = out.to(reduced_vals.dtype)
             else:
                 out = reduced_vals
@@ -83,6 +91,7 @@ def global_score(
     compressed: torch.Tensor,
     decay_factor: float = 0.5,
     activate_method: str = "sum",
+    decay: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     calculate reduced_scores + decay_factor * score_cache (sum) by default,
@@ -103,12 +112,28 @@ def global_score(
     assert activate_method in ["max", "sum"]
     num_layers, _, block_size, num_kv_heads = score_cache.shape
     batch_size, max_num_blocks_per_seq = block_table.shape
+    has_decay = decay is not None
+    if has_decay:
+        if not torch.is_tensor(decay):
+            raise TypeError("decay must be a tensor")
+        if decay.numel() == 1:
+            decay = decay.reshape(1, 1).expand(num_layers, num_kv_heads)
+        elif decay.ndim == 1 and decay.numel() == num_layers:
+            decay = decay[:, None].expand(num_layers, num_kv_heads)
+        elif decay.shape != (num_layers, num_kv_heads):
+            raise ValueError(
+                "decay must have shape [layers, kv_heads], [layers], or [1]; "
+                f"got {tuple(decay.shape)}"
+            )
+        decay = decay.to(device=score_cache.device, dtype=torch.float32)
+        decay = decay.contiguous()
     grid_store = (batch_size * num_kv_heads * max_num_blocks_per_seq, num_layers)
     global_score_kernel[grid_store](
         reduced_scores,
         score_cache,
         block_table,
         compressed,
+        decay if has_decay else score_cache,
         num_kv_heads,
         BLOCK_N,
         max_num_blocks_per_seq,
@@ -118,6 +143,7 @@ def global_score(
         **_strides(reduced_scores, "sy", "sb", "sh", "slb", "sp"),
         **_strides(score_cache, "cy", "cb", "cp", "ch"),
         **_strides(block_table, "tb", "tn"),
+        HAS_DECAY=has_decay,
         num_warps=1,
     )
     return reduced_scores

@@ -480,6 +480,36 @@ def test_global_score_default_sum_update_and_cache():
             )
 
 
+def test_global_score_optional_per_kv_decay():
+    torch.manual_seed(9)
+    layers, batch, heads, blocks, block_size, num_blocks = 1, 1, 2, 2, 16, 4
+    scores = torch.randn(
+        layers, batch, heads, blocks, block_size,
+        device="cuda", dtype=torch.float32,
+    )
+    score_cache = torch.randn(
+        layers, num_blocks, block_size, heads,
+        device="cuda", dtype=torch.float32,
+    )
+    block_table = torch.tensor([[0, 2]], device="cuda", dtype=torch.int32)
+    compressed = torch.tensor([True], device="cuda", dtype=torch.bool)
+    decay = torch.tensor([[0.2, 0.7]], device="cuda", dtype=torch.float32)
+    scores_before = scores.clone()
+    cache_before = score_cache.clone()
+    from zipage.kernel.global_score import global_score
+
+    out = global_score(
+        scores, score_cache, block_table, compressed, decay=decay
+    )
+    for b in range(batch):
+        for m in range(blocks):
+            bid = int(block_table[b, m])
+            expected = scores_before[0, b, :, m, :] + cache_before[
+                0, bid
+            ].T * decay[0, :, None]
+            torch.testing.assert_close(out[0, b, :, m, :], expected)
+
+
 def test_prepare_prefill_slot_and_score_row_mapping():
     from zipage.engine.model_runner import ModelRunner
     from zipage.engine.sequence import Sequence
