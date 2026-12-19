@@ -81,11 +81,12 @@ def global_score(
     score_cache: torch.Tensor,
     block_table: torch.Tensor,
     compressed: torch.Tensor,
-    decay_factor: float = 0.9,
-    activate_method: str = "max",
+    decay_factor: float = 0.5,
+    activate_method: str = "sum",
 ) -> torch.Tensor:
     """
-    calculate max(reduced_scores, score_cache)
+    calculate reduced_scores + decay_factor * score_cache (sum) by default,
+    matching DSA's accumulating attention-score recurrence.
     save the result to score_cache, return the result
 
     Arguments:

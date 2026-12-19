@@ -228,8 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_prefix_cache_args(parser)
     parser.add_argument("--enable-mixed-chunk", action="store_true")
-    parser.add_argument("--use-global-score", action="store_true")
-    parser.add_argument("--decay-factor", type=float, default=0.8)
+    parser.add_argument(
+        "--use-global-score",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Carry attention scores across compressions with decay "
+             "(default: enabled)",
+    )
+    parser.add_argument("--decay-factor", type=float, default=0.5)
     parser.add_argument("--max-norm", action="store_true")
     parser.add_argument(
         "--use-redundancy",

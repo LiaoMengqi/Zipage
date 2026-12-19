@@ -7,8 +7,8 @@ from transformers import AutoConfig
 @dataclass
 class CompressionConfig:
     score_window_tokens: int = 16
-    use_global_score: bool = False
-    decay_factor: float = 0.8
+    use_global_score: bool = True
+    decay_factor: float = 0.5
     max_norm: bool = False
     use_redundancy: bool = False
     # Default redundancy score is the threshold-free DSA linear cosine sum.

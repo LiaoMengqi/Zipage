@@ -32,6 +32,8 @@ def test_cli_parser_defaults():
     assert args.use_redundancy is True
     assert args.linear_redundancy is True
     assert args.lightning_redundancy is False
+    assert args.use_global_score is True
+    assert args.decay_factor == pytest.approx(0.5)
     assert args.debug is False
     assert args.color == "auto"
     assert parser.parse_args(
